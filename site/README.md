@@ -14,14 +14,28 @@ apply the CSP; that is expected.
 
 ## Deploy to Cloudflare Pages
 
-Direct upload, no repository connection needed. The first run prompts to create the project:
+The release workflow (`.github/workflows/release.yml`) publishes this directory on every `v*` tag,
+from the tagged commit. It deploys with `--branch main`, the project's production branch, and it
+checks the tag against `index.html` first: a tag whose page still declares another
+`softwareVersion` fails before the build starts. Only the newest `v*` tag deploys, so re-running an
+older release does not overwrite a newer page.
+
+One-time setup:
+
+- Create a Cloudflare API token with **Account → Cloudflare Pages → Edit** and save it as the
+  `CLOUDFLARE_API_TOKEN` repository secret.
+- Save the account id as the `CLOUDFLARE_ACCOUNT_ID` repository variable.
+
+A manual upload is still useful for a preview or an emergency, and takes the same path:
 
 ```bash
-npx wrangler pages deploy site --project-name kian-site
+npx wrangler pages deploy site --project-name kian-site --branch main
 ```
 
-Or connect the repository in the dashboard: framework preset **None**, build command empty, build
-output directory `site`. `_headers` applies the CSP, HSTS and cache policy on every deploy.
+Without `--branch main` the upload becomes a preview deployment instead of production.
+
+Do not connect the repository in the Cloudflare dashboard: that deploys on every push and bypasses
+the tag and version checks.
 
 Bind a custom domain under **Custom domains** once DNS points at Cloudflare.
 
@@ -29,7 +43,7 @@ Bind a custom domain under **Custom domains** once DNS points at Cloudflare.
 
 <https://kian-site.pages.dev/> (Cloudflare Pages, project `kian-site`). Every deploy uploads `site/`
 as-is; `_headers` supplies the CSP, HSTS and cache policy. There is no GitHub Pages mirror — the
-Cloudflare project is the only deployment, and no workflow publishes this directory.
+Cloudflare project is the only deployment, published by the release workflow on every `v*` tag.
 
 ## Before going live
 
@@ -48,6 +62,8 @@ Cloudflare project is the only deployment, and no workflow publishes this direct
 - The page mirrors the claims in the root `README.md`; when the README's features or quickstart
   change, update `index.html` in the same change. The recorded demo GIF stays in the README rather
   than being duplicated here.
+- A release commit bumps `softwareVersion` in `index.html`. The release workflow refuses a tag whose
+  page still names another version, so the live page cannot lag the release it documents.
 - Repository convention: all text is English.
 - Unknown nested paths (`/a/b`) get `404.html`, whose relative assets resolve against the requested
   path; the site is a single page, so this trade-off is accepted.

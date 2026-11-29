@@ -1,5 +1,6 @@
-# On a `v*` tag: publish prebuilt binaries and a container image, so the first
-# experience does not require a Rust toolchain.
+# On a `v*` tag: publish prebuilt binaries, a container image and the landing
+# page, so the first experience does not require a Rust toolchain and the site
+# names the release it documents.
 #
 # The binaries are the two entry points (`kian` and `kiand`); the container image
 # is the same pair on a slim base, pushed to GHCR.
@@ -15,8 +16,28 @@ permissions:
   packages: write
 
 jobs:
+  # A tag can name a version the landing page has not caught up with. Fail
+  # before building anything, so a release never publishes stale claims.
+  version:
+    name: release version guard
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: The landing page names the released version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          if ! grep -qF "\"softwareVersion\": \"${version}\"" site/index.html; then
+            echo "::error::site/index.html does not declare softwareVersion ${version}; bump it in the release commit."
+            exit 1
+          fi
+
   binaries:
     name: ${{ matrix.target }}
+    needs: version
     strategy:
       fail-fast: false
       matrix:
@@ -59,6 +80,7 @@ jobs:
 
   image:
     name: container image (ghcr.io)
+    needs: version
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -88,3 +110,48 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  # The tag is the only ref where the page and the release are the same bytes;
+  # deploying from a branch would publish unversioned edits and re-create the
+  # drift this job exists to prevent.
+  site:
+    name: landing page (Cloudflare Pages)
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [binaries, image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      # Re-running an old release must not overwrite a newer site.
+      - name: Check this is the latest release tag
+        id: latest
+        run: |
+          set -euo pipefail
+          latest=$(git tag -l 'v*' --sort=-v:refname | head -n1)
+          echo "latest=${latest}"
+          if [ "$latest" = "$GITHUB_REF_NAME" ]; then
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::${GITHUB_REF_NAME} is not the latest release (${latest}); the site stays on ${latest}."
+          fi
+      - name: Check the deploy credentials exist
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          [ -n "$CLOUDFLARE_API_TOKEN" ] || { echo "::error::CLOUDFLARE_API_TOKEN is not set"; exit 1; }
+          [ -n "$CLOUDFLARE_ACCOUNT_ID" ] || { echo "::error::CLOUDFLARE_ACCOUNT_ID is not set"; exit 1; }
+      - name: Deploy to Cloudflare Pages
+        if: steps.latest.outputs.deploy == 'true'
+        uses: cloudflare/wrangler-action@v4
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          wranglerVersion: "4"
+          command: pages deploy site --project-name kian-site --branch main
