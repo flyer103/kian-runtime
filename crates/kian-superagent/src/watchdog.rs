@@ -463,9 +463,11 @@ impl WatchdogTools {
 
         let enforced = self.im.enforce(text);
         let delivery = kian_core::seams::ChannelDelivery {
+            delivery_key: None,
             channel: channel.to_string(),
             target: target.clone(),
             content: json!({"text": enforced.text}),
+            attachment: None,
         };
         let receipt = adapter
             .send(delivery)

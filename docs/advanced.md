@@ -804,6 +804,158 @@ refused rather than repeated; a step that is not proven done makes the run `unve
 `succeeded`; and a run's outcome is written before the run ends, so the settlement sweep, the alert
 and `kian job status` all read the same fact.
 
+### Structured output
+
+An agent step may declare `output_schema`; admission adds the parameterless
+`report_matches_schema` check after the default checks. The schema uses the roster's closed
+vocabulary and is bounded to 8 KiB of canonical JSON. An empty final message, text that is not one
+JSON value, or a value that misses the schema settles the attempt `invalid_output` with no
+artifact; a valid value is stored byte-for-byte as the step's result artifact.
+
+```yaml
+          - id: triage
+            action: agent
+            prompt: |
+              Reply with one JSON object: {"decision": "accept" | "reject", "reason": string}.
+            output_schema:
+              type: object
+              required: [decision, reason]
+              properties:
+                decision: {type: string, enum: [accept, reject]}
+                reason: {type: string, minLength: 1}
+              additionalProperties: false
+```
+
+### Timeouts, cancellation and one-shot resume
+
+A step's `timeout_ms` is enforced by the parent: the conductor settles the attempt `timed_out`,
+writes a terminal child-cancel intent into the child's inbox and never appends to the child stream.
+`kian job cancel <run>` does the same for every outstanding child and commits exactly one
+`cancelled` run verdict after the intents. A write whose external effect is unknown settles
+`needs_operator` and leaves the run interrupted with no verdict; once the operator has verified
+that the effect did not happen, one explicit assumption authorizes one continuation.
+
+```bash
+target/debug/kian job cancel digest@manual:01JBQ4Z7Q9K3YV6N8M2X0T5R4E
+target/debug/kian job resume digest@manual:01JBQ4Z7Q9K3YV6N8M2X0T5R4E \
+  --step compose --assume-no-effect --reason "verified no write reached the remote" \
+  --config kian.yaml
+```
+
+### Reading a run over the wire
+
+The committed-prefix status read is also served over HTTP, JSON-RPC and SSE. The stream sends
+exactly one `status` frame, then `done`; an unknown run is `-32009`, an archived run
+`-32007`, a malformed run id `-32602`, and a malformed stored marker `-32000`.
+
+```bash
+target/debug/kian serve --config kian.yaml
+curl -s  http://127.0.0.1:7400/jobs/digest@manual:01JBQ4Z7Q9K3YV6N8M2X0T5R4E
+curl -sN http://127.0.0.1:7400/jobs/digest@manual:01JBQ4Z7Q9K3YV6N8M2X0T5R4E/events
+```
+
+The same envelope is the JSON-RPC result of `job_status` with `{"run": "<job>@<slot>"}`.
+
+### Inline plans
+
+A run can be admitted from a local document instead of `superagent.jobs`: the file supplies exactly
+`{id, limits, steps}`, its `id` must equal the requested job id, and provenance records
+`inline`/`operator`. Inline and config plans go through the same admission primitive (validation,
+secret scan, canonical digest, identity-conflict check, inbox admission).
+
+```bash
+target/debug/kian job run digest --plan ./digest-plan.yaml --config kian.yaml
+```
+
+### Binary artifacts
+
+A binary artifact is a disposable blob cache entry referenced by a content-addressed id in the
+event stream. The producer must be an agent step declaring a frozen receipt selector: exactly one
+successful child-side tool call/result pair carrying
+`{"name": <artifact>, "artifact": {"id", "size", "media_type"}}`. A missing, ambiguous or
+mismatched receipt is `artifact_unavailable`; a vanished blob is never empty bytes and never
+success. Binary artifacts feed `deliver` steps only, not agent prompts.
+
+```yaml
+          - id: render
+            action: agent
+            requires: [media.render]
+            prompt: "Render the chart with the chart tool; reply with its receipt."
+            produces:
+              name: chart
+              media: binary
+              max_bytes: 8388608
+              selector: { tool: chart_render, artifact_name: chart }
+          - id: send-chart
+            action: deliver
+            depends_on: [render]
+            channel: lark
+            target: { topic: ops }
+            content: { from_artifact: { step: render, name: chart } }
+```
+
+The target adapter must declare media support; a non-capable adapter is refused before any intent
+or send is written.
+
+### Parent and event triggers
+
+Besides cron, a trigger may observe a committed source-run verdict (`parent`) or a channel/session
+event (`event`). Both resolve a canonical occurrence identity before admission, so observing the
+same occurrence twice converges on the same `(job, slot)`, and an ancestry cycle admits no run.
+
+```yaml
+    triggers:
+      - id: digest-after-source
+        job: digest
+        kind: parent
+        parent:
+          job: source-digest
+          outcomes: [succeeded, failed]
+      - id: digest-after-github
+        job: digest
+        kind: event
+        event:
+          source: channel
+          channel: github
+          match: { topic: main }
+      - id: digest-after-session
+        job: digest
+        kind: event
+        event:
+          source: session
+          session: 3f2c9e7b-6a4d-4c1e-9b2a-0d5f8e7c1a2b
+          kinds: [assistant/message, session/ended]
+```
+
+A channel trigger observes events after the admission-class and hook decisions, and a session
+trigger tails committed durable events; neither owns a schedule or a second scheduler.
+
+### Parallel fan-out and cross-run gates
+
+`max_parallel` accepts 1..=32 (default 1). Only read-only agent attempts overlap; every write agent
+attempt and every deliver attempt is an exclusive work slot, and a committed reservation, a live
+child and an outstanding delivery intent each occupy one slot once.
+
+```yaml
+        limits: { deadline_ms: 900000, max_parallel: 4 }
+```
+
+`depends_on_runs` gates a step on one exact upstream `(job, slot, step)`; there is no latest-run,
+version or wildcard lookup. It is a readiness gate only: no artifact, budget or cancellation crosses
+the edge. The consumer waits at most `defer_budget_ms`, then settles failed with a
+`dependency_failed` check naming the reason; `accept_unverified: true` additionally lets an
+unverified target run and step satisfy the edge.
+
+```yaml
+          - id: publish-digest
+            action: agent
+            depends_on_runs:
+              - job: source-digest
+                slot: manual:01JBQ4Z7Q9K3YV6N8M2X0T5R4E
+                step: publish
+            prompt: "Publish the digest now that the upstream publish is proven."
+```
+
 Semantics: [design/JOB-MODEL.md](../design/JOB-MODEL.md); decision:
 [ADR-052](../design/decisions/ADR-052-job-model.md).
 
@@ -1464,7 +1616,22 @@ target/debug/kian cost --config kian.yaml --json
 ```
 
 Unpriced models are counted, never priced at zero; an absent `pricing:` section reports no cost.
-Semantics: [ADR-053](../design/decisions/ADR-053-economics-cost-projection.md).
+
+A job run carries the same projection scoped to its child turns: `kian job status <run> --json`
+adds a `cost` object to the run, every step and every settled attempt, with token components,
+request counts (`with_usage`, `usage_unknown`, `unpriced`, `priced`), usage/pricing coverage, the
+priced subtotal and a total estimate that is present only when every included request has complete
+usage and a matching price. Attempt cost stops at the attempt's first committed verdict; a `deliver`
+action costs nothing, and unknown usage stays unknown instead of becoming zero.
+
+```bash
+target/debug/kian job status digest@manual:01JBQ4Z7Q9K3YV6N8M2X0T5R4E --json
+```
+
+Semantics: [JOB-MODEL §15](../design/JOB-MODEL.md#15-status-and-the-cli),
+[ADR-053](../design/decisions/ADR-053-economics-cost-projection.md),
+[ADR-093](../design/decisions/ADR-093-job-scoped-cost-accounting.md).
+
 ## Operator surfaces
 
 | Surface | What it does |

@@ -355,6 +355,15 @@ fn api_contract_method_catalog_matches_dispatch() {
 
     let mut documented = catalog_methods(&contract, "### 3.1 Method catalog");
     documented.extend(catalog_methods(&contract, "### 4.1 Method catalog"));
+    let job_status = "### 5.5 Job status — `GET /jobs/{run}`, `job_status`";
+    let job_status_start = contract
+        .find(job_status)
+        .unwrap_or_else(|| panic!("missing `{job_status}` in design/API-CONTRACT.md"));
+    assert!(
+        contract[job_status_start..].contains("| `job_status` |"),
+        "API-CONTRACT job-status method row is missing"
+    );
+    documented.insert("job_status".to_string());
 
     let mut coded: BTreeSet<String> = BTreeSet::new();
     for file in ["crates/kian-cli/src/api.rs", "crates/kian-cli/src/ops.rs"] {
@@ -365,8 +374,8 @@ fn api_contract_method_catalog_matches_dispatch() {
 
     assert_eq!(
         coded.len(),
-        14,
-        "expected 14 JSON-RPC methods (9 control + 5 ops), got {coded:?}"
+        15,
+        "expected 15 JSON-RPC methods (10 control + 5 ops), got {coded:?}"
     );
     assert_eq!(
         documented,

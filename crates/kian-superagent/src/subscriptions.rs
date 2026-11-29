@@ -51,6 +51,7 @@
 use std::sync::{Arc, RwLock};
 
 use futures::StreamExt;
+use futures::future::BoxFuture;
 use kian_core::model::SessionId;
 use kian_core::seams::{ChannelAdapter, ChannelEvent};
 use tracing::info;
@@ -145,6 +146,13 @@ pub struct FanoutAdmission {
 /// so the Router's tool surface (the `spawn_worker` ownership check)
 /// and the fan-out path read the *same* projection — one ownership
 /// truth, still disposable.
+/// Observes one channel event that has passed the admission-class gate,
+/// independently of whether any subscription rule or subscriber accepts it
+/// (ADR-094). The sink never mutates intake: it only admits job runs.
+pub trait ChannelEventObserver: Send + Sync {
+    fn observe(&self, event: ChannelEvent) -> BoxFuture<'_, ()>;
+}
+
 pub struct SubscriptionService {
     /// ADR-040 binding: the `router` route resolves the live session at
     /// dispatch time, so a rotation re-points every fallback.
@@ -189,6 +197,10 @@ pub struct SubscriptionService {
     /// default) keeps the intake byte-identical: no channel may answer
     /// a pending `ask` and no interceptor runs.
     answers: Option<crate::answers::AnswerSurface>,
+    /// ADR-094: the channel-event job-trigger sink, consulted after the
+    /// admission-class gate and (for a routed event) after the hook veto.
+    /// `None` (the default) observes nothing.
+    channel_observer: Option<Arc<dyn ChannelEventObserver>>,
 }
 
 impl SubscriptionService {
@@ -210,6 +222,7 @@ impl SubscriptionService {
             inbox,
             hooks: None,
             answers: None,
+            channel_observer: None,
         }
     }
 
@@ -235,6 +248,7 @@ impl SubscriptionService {
             inbox,
             hooks: None,
             answers: None,
+            channel_observer: None,
         }
     }
 
@@ -244,6 +258,14 @@ impl SubscriptionService {
     /// `admit/post` fires per admitted target after its row is durable.
     pub fn with_hook_bus(mut self, hooks: kian_plugin::hooks::HookBus) -> Self {
         self.hooks = Some(hooks);
+        self
+    }
+
+    /// Mounts the ADR-094 channel-event trigger sink: a class-admitted
+    /// event reaches it even when no rule matches, and a routed event
+    /// reaches it only after the hook bus admits it.
+    pub fn with_channel_observer(mut self, observer: Arc<dyn ChannelEventObserver>) -> Self {
+        self.channel_observer = Some(observer);
         self
     }
 
@@ -500,6 +522,12 @@ impl SubscriptionService {
     /// per-session idempotency (cross-session on the Router route) means
     /// the adapter's retry fills only the gap) and the first error is
     /// returned.
+    async fn observe_channel_event(&self, event: &ChannelEvent) {
+        if let Some(observer) = self.channel_observer.as_ref() {
+            observer.observe(event.clone()).await;
+        }
+    }
+
     pub async fn handle_event(
         &self,
         event: ChannelEvent,
@@ -548,6 +576,10 @@ impl SubscriptionService {
         }
 
         let Some(rule) = self.rules.first_match(&event) else {
+            // ADR-094: a job trigger is independent of the ordinary route,
+            // so a class-admitted event with no matching rule still reaches
+            // the trigger sink.
+            self.observe_channel_event(&event).await;
             info!(
                 target: "kian::subscriptions",
                 channel = %event.channel,
@@ -721,6 +753,7 @@ impl SubscriptionService {
                 return Ok(RoutingOutcome::RefusedByHook { plugin, reason });
             }
         }
+        self.observe_channel_event(&event).await;
         // Invariant 1 per subscriber: the admit future resolves only
         // on commit, and that subscriber's wake strictly after. The
         // set is sorted, so a fan-out admits in deterministic order.
@@ -926,10 +959,13 @@ mod tests {
     use std::sync::Arc;
     use std::sync::Mutex;
 
-    use super::{RoutingOutcome, SubscriptionService};
+    use super::{ChannelEventObserver, RoutingOutcome, SubscriptionService};
     use crate::inbox::{AdmitReceipt, InboxWriteError, InboxWriter};
     use crate::registry::PassthroughRegistry;
-    use crate::rules::{CorrelateBy, Route, RuleMatcher, SubscriptionRule, SubscriptionRuleSet};
+    use crate::rules::{
+        AdmissionClass, AdmissionClassRule, AdmissionClassTable, CorrelateBy, Route, RuleMatcher,
+        SubscriptionRule, SubscriptionRuleSet,
+    };
     use futures::future::BoxFuture;
     use kian_core::model::SessionId;
     use kian_core::seams::ChannelEvent;
@@ -2086,5 +2122,79 @@ mod tests {
             inbox.admits.lock().unwrap().clone(),
             vec![(sid(7), Some("chan:ci:evt-default".to_string()))]
         );
+    }
+
+    struct RecordingObserver {
+        seen: Mutex<Vec<String>>,
+    }
+
+    impl RecordingObserver {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                seen: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl ChannelEventObserver for RecordingObserver {
+        fn observe(&self, event: ChannelEvent) -> BoxFuture<'_, ()> {
+            Box::pin(async move {
+                self.seen.lock().unwrap().push(event.event_id);
+            })
+        }
+    }
+
+    /// ADR-094 decision 4: a channel-event job trigger observes the
+    /// class-admitted event through the subscription service, whether or
+    /// not an ordinary route claims it — the trigger is independent of
+    /// the route. No inbox row is written for the unrouted event.
+    #[tokio::test]
+    async fn channel_observer_sees_class_admitted_events_even_without_a_rule() {
+        let inbox = ScriptedInbox::new();
+        let observer = RecordingObserver::new();
+        let service = SubscriptionService::new(
+            crate::binding::ResidentBinding::new(sid(1)),
+            rules(),
+            Arc::clone(&inbox) as Arc<dyn InboxWriter>,
+        )
+        .with_channel_observer(Arc::clone(&observer) as Arc<dyn ChannelEventObserver>);
+        let outcome = service
+            .handle_event(event("unrouted", "evt-unrouted", None))
+            .await
+            .unwrap();
+        assert_eq!(outcome, RoutingOutcome::DroppedNoRule);
+        assert!(inbox.admits.lock().unwrap().is_empty());
+        assert_eq!(
+            observer.seen.lock().unwrap().clone(),
+            vec!["evt-unrouted".to_string()]
+        );
+    }
+
+    /// The admission-class gate is decided before the observer: an
+    /// `ignore` event never reaches the trigger coordinator.
+    #[tokio::test]
+    async fn channel_observer_skips_events_dropped_by_admission_class() {
+        let inbox = ScriptedInbox::new();
+        let observer = RecordingObserver::new();
+        let classes = AdmissionClassTable::new(vec![AdmissionClassRule {
+            channel: "noisy".into(),
+            topic: None,
+            sender: None,
+            class: AdmissionClass::Ignore,
+        }]);
+        let service = SubscriptionService::with_classes(
+            crate::binding::ResidentBinding::new(sid(1)),
+            rules(),
+            classes,
+            Arc::clone(&inbox) as Arc<dyn InboxWriter>,
+        )
+        .with_channel_observer(Arc::clone(&observer) as Arc<dyn ChannelEventObserver>);
+        let outcome = service
+            .handle_event(event("noisy", "evt-noisy", None))
+            .await
+            .unwrap();
+        assert_eq!(outcome, RoutingOutcome::DroppedIgnored);
+        assert!(inbox.admits.lock().unwrap().is_empty());
+        assert!(observer.seen.lock().unwrap().is_empty());
     }
 }

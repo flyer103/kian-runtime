@@ -15,9 +15,10 @@
 //!    conductor therefore *parks*: it sleeps, yields `TurnDone` and writes
 //!    nothing. The engine keeps consuming the same stream, so the drain
 //!    stays claimed and the run stays resumable.
-//! 2. **A tick writes at most one state transition** (one settlement, one
-//!    dispatch, one run verdict). Everything it writes is keyed or derived,
-//!    so re-running a tick after a crash changes nothing.
+//! 2. **A tick advances each step at most once** (one settlement, one first
+//!    dispatch, or one retry), while independent read steps may advance in
+//!    parallel. Everything it writes is keyed or derived, so re-running a
+//!    tick after a crash changes nothing.
 //! 3. **It uses only legal ports**: its own [`RunPort`] (its drain), the
 //!    read-only [`WorkerStreamsPort`](crate::worker::WorkerStreamsPort), the
 //!    [`WorkerSpawner`], the [`WorkerDirectoryPort`], a deliver port and an
@@ -28,14 +29,16 @@
 //! `evidence/verdict` with gate `run`** written here *before* the driver
 //! yields its final outcome (§11.1, §14 A3).
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use kian_core::events::{EndReason, Event, EventKind};
 use kian_core::model::SessionId;
 use kian_core::seams::{
-    ChannelDelivery, ChannelError, LoopDriver, LoopOutcome, SendReceipt,
+    ChannelAttachment, ChannelDelivery, ChannelError, LoopDriver, LoopOutcome, SendReceipt,
     TERMINAL_CANCEL_STOP_REASON,
 };
 use kian_loop::evidence::{CheckOutcome, CheckSpec, GateVerdict, evaluate_evidence_gate};
@@ -45,6 +48,10 @@ use uuid::Uuid;
 
 use crate::directory::WorkerDirectoryPort;
 use crate::job::alert::{self, AlertFacts, AlertSpec};
+use crate::job::artifact::{ArtifactBlobPort, ArtifactBlobRef, UnmountedArtifactBlobPort};
+use crate::job::dependency::{
+    DependencyFailure, DependencyGate, RunLookupPort, UnmountedRunLookupPort, evaluate_all,
+};
 use crate::job::outcome::{
     ArtifactFact, AttemptFact, AttemptOutcome, EffectGate, EffectSignals, Retry, RunFacts,
     RunOutcome, StepFacts, attempt_outcome, effect_gate, effective_effect, readiness,
@@ -135,11 +142,25 @@ pub const DISPATCH_CHECK: &str = "dispatch";
 /// The check a delivery records (§13.2).
 pub const DELIVERY_CHECK: &str = "delivery_receipt";
 
+/// The closed refusal a keyed delivery records when its adapter is static
+/// incapable of honoring the key (ADR-089).
+pub const DELIVERY_KEY_UNSUPPORTED_CHECK: &str = "delivery_key_unsupported";
+
+/// The closed refusal for a channel that cannot carry the frozen media class.
+pub const DELIVERY_MEDIA_UNSUPPORTED_CHECK: &str = "delivery_media_unsupported";
+
 /// The check an input that cannot be inlined records (§12.2).
 pub const INPUT_CHECK: &str = "input";
 
 /// The check a consumed cancel records on each abandoned attempt (§5.6).
 pub const CANCELLED_CHECK: &str = "cancelled";
+
+/// The ledger check every cutoff and effect-gated settlement records (§10.4).
+pub const EFFECT_GATE_CHECK: &str = "effect_gate";
+
+/// The conductor-added check for an exact cross-run edge that cannot be
+/// satisfied (ADR-096).
+pub const DEPENDENCY_FAILED_CHECK: &str = "dependency_failed";
 
 /// The port the conductor writes its own stream through (§5.3).
 ///
@@ -175,6 +196,17 @@ pub type RunPortFor<Ctx> = Arc<dyn Fn(&Ctx) -> Arc<dyn RunPort> + Send + Sync>;
 /// the plan froze, and an unmounted channel is an honest
 /// `Unavailable` — never a silently dropped message.
 pub trait DeliverPort: Send + Sync {
+    /// Whether the adapter behind `channel` accepts a logical delivery key
+    /// (ADR-089). An unmounted channel or an unkeyed adapter answers false.
+    fn supports_delivery_idempotency(&self, _channel: &str) -> bool {
+        false
+    }
+
+    /// Whether the adapter behind `channel` carries this exact media class.
+    fn supports_media(&self, _channel: &str, _media_type: &str) -> bool {
+        false
+    }
+
     /// Send `content` to `target` on `channel`.
     fn send(
         &self,
@@ -182,9 +214,56 @@ pub trait DeliverPort: Send + Sync {
         target: Value,
         content: Value,
     ) -> futures::future::BoxFuture<'static, Result<SendReceipt, ChannelError>>;
+
+    /// Send one message with a caller-chosen logical delivery key. The
+    /// adapter must deduplicate a repeated key; an adapter without the
+    /// capability refuses instead of dropping the key.
+    fn send_keyed(
+        &self,
+        channel: &str,
+        target: Value,
+        content: Value,
+        delivery_key: String,
+    ) -> futures::future::BoxFuture<'static, Result<SendReceipt, ChannelError>> {
+        let name = channel.to_string();
+        Box::pin(async move {
+            let _ = (target, content, delivery_key);
+            Err(ChannelError::DeliveryFailed(format!(
+                "channel {name} does not accept a delivery key"
+            )))
+        })
+    }
+
+    /// Send one keyed delivery with exact bytes.
+    fn send_keyed_media(
+        &self,
+        channel: &str,
+        target: Value,
+        content: Value,
+        delivery_key: String,
+        attachment: ChannelAttachment,
+    ) -> futures::future::BoxFuture<'static, Result<SendReceipt, ChannelError>> {
+        let name = channel.to_string();
+        Box::pin(async move {
+            let _ = (target, content, delivery_key, attachment);
+            Err(ChannelError::DeliveryFailed(format!(
+                "channel {name} does not accept binary attachments"
+            )))
+        })
+    }
 }
 
 impl DeliverPort for crate::router::ChannelRegistry {
+    fn supports_delivery_idempotency(&self, channel: &str) -> bool {
+        self.get(channel)
+            .is_some_and(|adapter| adapter.supports_delivery_idempotency())
+    }
+
+    fn supports_media(&self, channel: &str, media_type: &str) -> bool {
+        self.get(channel)
+            .is_some_and(|adapter| adapter.supports_media(media_type))
+    }
+
     fn send(
         &self,
         channel: &str,
@@ -197,10 +276,85 @@ impl DeliverPort for crate::router::ChannelRegistry {
             channel: name.clone(),
             target,
             content,
+            delivery_key: None,
+            attachment: None,
         };
         Box::pin(async move {
             match adapter {
                 Some(adapter) => adapter.send(delivery).await,
+                None => Err(ChannelError::Unavailable(format!(
+                    "channel {name} is not mounted"
+                ))),
+            }
+        })
+    }
+
+    fn send_keyed(
+        &self,
+        channel: &str,
+        target: Value,
+        content: Value,
+        delivery_key: String,
+    ) -> futures::future::BoxFuture<'static, Result<SendReceipt, ChannelError>> {
+        let adapter = self.get(channel);
+        let name = channel.to_string();
+        Box::pin(async move {
+            match adapter {
+                Some(adapter) if adapter.supports_delivery_idempotency() => {
+                    let delivery = ChannelDelivery {
+                        channel: name,
+                        target,
+                        content,
+                        delivery_key: Some(delivery_key),
+                        attachment: None,
+                    };
+                    adapter.send(delivery).await
+                }
+                Some(_) => Err(ChannelError::DeliveryFailed(format!(
+                    "channel {name} does not accept a delivery key"
+                ))),
+                None => Err(ChannelError::Unavailable(format!(
+                    "channel {name} is not mounted"
+                ))),
+            }
+        })
+    }
+
+    fn send_keyed_media(
+        &self,
+        channel: &str,
+        target: Value,
+        content: Value,
+        delivery_key: String,
+        attachment: ChannelAttachment,
+    ) -> futures::future::BoxFuture<'static, Result<SendReceipt, ChannelError>> {
+        let adapter = self.get(channel);
+        let name = channel.to_string();
+        Box::pin(async move {
+            match adapter {
+                Some(adapter)
+                    if adapter.supports_delivery_idempotency()
+                        && adapter.supports_media(&attachment.media_type) =>
+                {
+                    adapter
+                        .send(ChannelDelivery {
+                            channel: name,
+                            target,
+                            content,
+                            delivery_key: Some(delivery_key),
+                            attachment: Some(attachment),
+                        })
+                        .await
+                }
+                Some(adapter) if !adapter.supports_media(&attachment.media_type) => {
+                    Err(ChannelError::DeliveryFailed(format!(
+                        "channel {name} does not accept media type {}",
+                        attachment.media_type
+                    )))
+                }
+                Some(_) => Err(ChannelError::DeliveryFailed(format!(
+                    "channel {name} does not accept a delivery key"
+                ))),
                 None => Err(ChannelError::Unavailable(format!(
                     "channel {name} is not mounted"
                 ))),
@@ -406,6 +560,59 @@ pub trait Clock: Send + Sync {
     fn now_ms(&self) -> u64;
 }
 
+/// One parent-authorised terminal child cancellation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildCancelRequest {
+    /// The stable job run id.
+    pub run: String,
+    /// The step whose attempt is being cut off.
+    pub step: String,
+    /// The 1-based attempt.
+    pub attempt: u32,
+    /// The derived child session, when the dispatch created one.
+    pub child: SessionId,
+    /// The child episode observed at cutoff, when readable.
+    pub target_epoch: Option<u64>,
+    /// Audit identity for the parent request.
+    pub requested_by: String,
+    /// Unix epoch milliseconds at the parent's cutoff decision.
+    pub requested_at_ms: u64,
+    /// Why the parent cut off the child.
+    pub reason: String,
+}
+
+/// Completion status of one child-cancel obligation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChildCancelOutcome {
+    /// A new durable row was admitted.
+    Accepted,
+    /// The same idempotency key was already durable.
+    Deduplicated,
+    /// The child's committed end is already terminal.
+    AlreadyTerminal,
+    /// A dispatch reservation has no child execution to cancel.
+    SatisfiedNoChild,
+}
+
+/// Writes only the child inbox; the child's own drain writes its stream.
+pub trait ChildCancelPort: Send + Sync {
+    fn cancel(
+        &self,
+        request: ChildCancelRequest,
+    ) -> BoxFuture<'static, Result<ChildCancelOutcome, String>>;
+}
+
+struct UnmountedChildCancel;
+
+impl ChildCancelPort for UnmountedChildCancel {
+    fn cancel(
+        &self,
+        _request: ChildCancelRequest,
+    ) -> BoxFuture<'static, Result<ChildCancelOutcome, String>> {
+        Box::pin(async { Err("job child-cancel port is not mounted".to_string()) })
+    }
+}
+
 /// What the conductor needs from the process around it (§5.3).
 pub struct JobDeps {
     /// Read-only cross-session stream access (children, producers).
@@ -420,6 +627,12 @@ pub struct JobDeps {
     pub publish: Arc<dyn PublishPort>,
     /// Alerts, as runs of a synthetic job (§13.3).
     pub alerts: Arc<dyn AlertPort>,
+    /// Durable terminal cancellation for job children (ADR-091).
+    pub child_cancel: Arc<dyn ChildCancelPort>,
+    /// Disposable content-addressed bytes for binary artifacts (ADR-092).
+    pub artifact_blobs: Arc<dyn ArtifactBlobPort>,
+    /// Read-only exact cross-run lookup (ADR-096).
+    pub run_lookup: Arc<dyn RunLookupPort>,
     /// The clock every comparison uses.
     pub clock: Arc<dyn Clock>,
     /// The floor of a park (§5.4).
@@ -446,6 +659,9 @@ impl JobDeps {
             deliver,
             publish: Arc::new(UnconfiguredPublish),
             alerts,
+            child_cancel: Arc::new(UnmountedChildCancel),
+            artifact_blobs: Arc::new(UnmountedArtifactBlobPort),
+            run_lookup: Arc::new(UnmountedRunLookupPort),
             clock,
             tick_floor_ms: JOB_TICK_MIN_MS,
             tick_ceiling_ms: JOB_TICK_MAX_MS,
@@ -456,6 +672,27 @@ impl JobDeps {
     #[must_use]
     pub fn with_publish(mut self, publish: Arc<dyn PublishPort>) -> Self {
         self.publish = publish;
+        self
+    }
+
+    /// Mount terminal child cancellation.
+    #[must_use]
+    pub fn with_child_cancel(mut self, child_cancel: Arc<dyn ChildCancelPort>) -> Self {
+        self.child_cancel = child_cancel;
+        self
+    }
+
+    /// Mount the assembly edge's disposable blob store.
+    #[must_use]
+    pub fn with_artifact_blobs(mut self, artifact_blobs: Arc<dyn ArtifactBlobPort>) -> Self {
+        self.artifact_blobs = artifact_blobs;
+        self
+    }
+
+    /// Mount the assembly edge's read-only exact run lookup.
+    #[must_use]
+    pub fn with_run_lookup(mut self, run_lookup: Arc<dyn RunLookupPort>) -> Self {
+        self.run_lookup = run_lookup;
         self
     }
 
@@ -482,6 +719,116 @@ impl Tick {
 
     fn finish(outcome: LoopOutcome) -> Self {
         Self::Finish { outcome }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorkUnit {
+    step_index: usize,
+    attempt: u32,
+    unsettled: bool,
+    exclusive: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct WorkState {
+    units: Vec<WorkUnit>,
+    busy_workers: Vec<String>,
+}
+
+impl WorkState {
+    fn used_slots(&self) -> usize {
+        self.units.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.units.is_empty()
+    }
+
+    fn has_exclusive(&self) -> bool {
+        self.units.iter().any(|unit| unit.exclusive)
+    }
+
+    fn has_unsettled(&self) -> bool {
+        self.units.iter().any(|unit| unit.unsettled)
+    }
+
+    fn unsettled_attempt(&self, step_index: usize) -> Option<u32> {
+        self.units
+            .iter()
+            .find(|unit| unit.step_index == step_index && unit.unsettled)
+            .map(|unit| unit.attempt)
+    }
+
+    fn unsettled_attempts(&self, step_index: usize) -> Vec<u32> {
+        self.units
+            .iter()
+            .filter(|unit| unit.step_index == step_index && unit.unsettled)
+            .map(|unit| unit.attempt)
+            .collect()
+    }
+
+    fn is_unsettled(&self, step_index: usize, attempt: u32) -> bool {
+        self.units
+            .iter()
+            .any(|unit| unit.step_index == step_index && unit.attempt == attempt && unit.unsettled)
+    }
+}
+
+fn barrier_allows(step: &StepPlan, work: &WorkState) -> bool {
+    if work.is_empty() {
+        return true;
+    }
+    if effective_effect(step) == crate::job::plan::Effect::Write {
+        return false;
+    }
+    !work.has_exclusive()
+}
+
+fn retry_prerequisites(step: &StepPlan, facts: &RunFacts<'_>) -> bool {
+    step.depends_on.iter().all(|dependency| {
+        facts
+            .step(dependency)
+            .and_then(StepFacts::outcome)
+            .is_some_and(|outcome| outcome.is_success(facts.accepts_unverified(dependency)))
+    }) && step
+        .inputs
+        .iter()
+        .all(|input| facts.artifact(&input.step, &input.name).is_some())
+}
+
+enum CrossRunGate {
+    Ready,
+    Pending { due_at: u64 },
+    Failed(DependencyFailure),
+}
+
+async fn cross_run_gate(
+    deps: &JobDeps,
+    marker: &status::JobMarker,
+    step: &StepPlan,
+    now: u64,
+    started_ms: u64,
+) -> CrossRunGate {
+    if step.depends_on_runs.is_empty() {
+        return CrossRunGate::Ready;
+    }
+    let due_at = started_ms.saturating_add(marker.plan.limits.defer_budget_ms);
+    let lookup = tokio::time::timeout(
+        Duration::from_millis(deps.tick_ceiling_ms.max(1)),
+        evaluate_all(
+            deps.run_lookup.as_ref(),
+            &marker.run_id,
+            &step.depends_on_runs,
+        ),
+    )
+    .await
+    .unwrap_or(DependencyGate::Pending(DependencyFailure::RunUnreadable));
+    match lookup {
+        DependencyGate::Satisfied => CrossRunGate::Ready,
+        DependencyGate::Failed(failure) => CrossRunGate::Failed(failure),
+        DependencyGate::Pending(failure) if now >= due_at => CrossRunGate::Failed(failure),
+        DependencyGate::Pending(_) => CrossRunGate::Pending { due_at },
     }
 }
 
@@ -557,8 +904,8 @@ impl<Ctx: Send + 'static> LoopDriver for JobLoopDriver<Ctx> {
     }
 }
 
-/// One tick of the conductor (§5.3): derive, then take **at most one** state
-/// transition.
+/// One tick of the conductor (§5.3): observe every outstanding attempt, then
+/// advance each step at most once.
 async fn tick(port: &Arc<dyn RunPort>, deps: &JobDeps) -> Tick {
     let promoted = match port.take_inputs().await {
         Ok(rows) => rows,
@@ -572,7 +919,7 @@ async fn tick(port: &Arc<dyn RunPort>, deps: &JobDeps) -> Tick {
         }
     };
     let mut cancelled = port.interrupt_requested() || promoted.iter().any(is_cancel_row);
-    let events = match port.read_stream().await {
+    let mut events = match port.read_stream().await {
         Ok(events) => events,
         Err(err) => {
             warn!(
@@ -590,6 +937,9 @@ async fn tick(port: &Arc<dyn RunPort>, deps: &JobDeps) -> Tick {
     cancelled |= events.iter().any(|event| {
         event.kind == kian_core::events::EventKind::InputAdmitted && is_cancel_row(&event.bytes)
     });
+    cancelled |= events
+        .iter()
+        .any(|event| event.kind == EventKind::ControlInterrupt);
 
     if let Some(verdict) = status::run_verdict(&events) {
         if let Some(marker) = status::scan_marker(&events)
@@ -611,7 +961,7 @@ async fn tick(port: &Arc<dyn RunPort>, deps: &JobDeps) -> Tick {
     }
 
     if cancelled {
-        return cancel_run(port, &events).await;
+        return cancel_run(port, deps, &events).await;
     }
 
     let found = status::marker(&events);
@@ -644,18 +994,33 @@ async fn tick(port: &Arc<dyn RunPort>, deps: &JobDeps) -> Tick {
     }
 
     let dispatches = status::dispatches(&events);
-    let verdict_log = status::verdicts(&events);
-    let mut intents = deliver_intents(&events);
-    intents.extend(publish_intents(&events));
-    let facts = facts_from(plan, &dispatches, &intents, &verdict_log);
-    let artifacts = status::artifacts(&events, plan);
-    let now = deps.clock.now_ms();
+    let mut now = deps.clock.now_ms();
     let started_ms = run_input_ts(&events).unwrap_or(now);
     let deadline_at = started_ms.saturating_add(plan.limits.deadline_ms);
-    let deadline_passed = now >= deadline_at;
 
-    if let Some((step, attempt)) = in_flight(plan, &facts) {
-        return observe(
+    if let Err(err) = ensure_cutoff_intents(
+        port,
+        deps,
+        &marker.run_id,
+        &marker.plan_digest,
+        plan,
+        &dispatches,
+        &events,
+    )
+    .await
+    {
+        warn!(session = %port.session().0, error = %err, "job run: cannot make a cutoff intent durable");
+        return Tick::park(JOB_TICK_MIN_MS);
+    }
+
+    let mut transitioned = BTreeSet::new();
+    let mut wait_ms: Option<u64> = None;
+    let mut work = work_state(deps, plan, &events).await;
+    for (step_index, step) in plan.steps.iter().enumerate() {
+        let Some(attempt) = work.unsettled_attempt(step_index) else {
+            continue;
+        };
+        let observed = observe(
             port,
             deps,
             &marker,
@@ -667,61 +1032,81 @@ async fn tick(port: &Arc<dyn RunPort>, deps: &JobDeps) -> Tick {
             deadline_at,
         )
         .await;
+        match observed {
+            Tick::Park { wait_ms: wait } => {
+                wait_ms = Some(wait_ms.map_or(wait, |known| known.min(wait)));
+            }
+            Tick::Finish { outcome } => return Tick::finish(outcome),
+        }
+        events = match port.read_stream().await {
+            Ok(events) => events,
+            Err(err) => {
+                warn!(
+                    session = %port.session().0,
+                    error = %err,
+                    "job run: cannot re-read after observing an attempt"
+                );
+                return Tick::park(JOB_TICK_MIN_MS);
+            }
+        };
+        work = work_state(deps, plan, &events).await;
+        if !work.is_unsettled(step_index, attempt) {
+            transitioned.insert(step_index);
+        }
     }
 
-    if run_halted(plan, &facts) {
-        return settle_run(
-            port,
-            deps,
-            &marker,
-            &facts,
-            &artifacts,
-            deadline_passed,
-            &events,
-        )
-        .await;
+    let dispatches = status::dispatches(&events);
+    let mut intents = deliver_intents(&events);
+    intents.extend(publish_intents(&events));
+    let mut facts = facts_from_committed(plan, &dispatches, &intents, &events);
+    let mut artifacts = status::artifacts(&events, plan);
+    now = deps.clock.now_ms();
+    let deadline_passed = now >= deadline_at;
+    let ceiling = usize::try_from(plan.limits.max_parallel.clamp(1, 32))
+        .unwrap_or(1)
+        .min(plan.steps.len().max(1));
+
+    if ceiling == 1 && !transitioned.is_empty() {
+        let wait = next_wait_ms(plan, &facts, now, deadline_at).unwrap_or(deps.tick_ceiling_ms);
+        return Tick::park(deps.clamp_wait(wait_ms.map_or(wait, |known| known.min(wait))));
     }
 
-    if all_steps_decided(plan, &facts, &artifacts) {
-        let settled_outcome = run_outcome(
-            plan,
-            &RunFacts {
-                steps: &facts,
-                artifacts: &artifacts,
-                accepted: &plan.limits.accept_unverified,
-                halted: run_halted(plan, &facts),
-                deadline_passed: false,
-            },
-            false,
-        );
-        return settle_run(
-            port,
-            deps,
-            &marker,
-            &facts,
-            &artifacts,
-            deadline_passed && settled_outcome == RunOutcome::Failed,
-            &events,
-        )
-        .await;
+    if !work.has_unsettled() {
+        if let Some(tick) = operator_hold(port, deps, &marker, &facts, &events, &dispatches).await {
+            return tick;
+        }
+        if deadline_passed {
+            return settle_run(port, deps, &marker, &facts, &artifacts, true, &events).await;
+        }
+        if run_halted(plan, &facts, &events) {
+            return settle_run(port, deps, &marker, &facts, &artifacts, false, &events).await;
+        }
+        if all_steps_decided(plan, &facts, &artifacts, &events) {
+            return settle_run(port, deps, &marker, &facts, &artifacts, false, &events).await;
+        }
     }
 
     if deadline_passed {
-        return settle_run(port, deps, &marker, &facts, &artifacts, true, &events).await;
+        let wait = next_wait_ms(plan, &facts, now, deadline_at).unwrap_or(deps.tick_ceiling_ms);
+        return Tick::park(deps.clamp_wait(wait_ms.map_or(wait, |known| known.min(wait))));
     }
 
-    let run_facts = RunFacts {
-        steps: &facts,
-        artifacts: &artifacts,
-        accepted: &plan.limits.accept_unverified,
-        halted: run_halted(plan, &facts),
-        deadline_passed: false,
-    };
-    for step in &plan.steps {
+    if run_halted(plan, &facts, &events) || all_steps_decided(plan, &facts, &artifacts, &events) {
+        let wait = next_wait_ms(plan, &facts, now, deadline_at).unwrap_or(deps.tick_ceiling_ms);
+        return Tick::park(deps.clamp_wait(wait));
+    }
+
+    for (step_index, step) in plan.steps.iter().enumerate() {
+        if transitioned.contains(&step_index) {
+            continue;
+        }
         let Some(known) = facts.iter().find(|known| known.step == step.id) else {
             continue;
         };
-        if let Retry::Later {
+        if known.in_flight.is_some() {
+            continue;
+        }
+        let Retry::Later {
             attempt,
             not_before_ms,
         } = retry_decision(
@@ -732,20 +1117,215 @@ async fn tick(port: &Arc<dyn RunPort>, deps: &JobDeps) -> Tick {
                 receipt: false,
             },
             false,
-        ) && now >= not_before_ms
-        {
-            return dispatch_attempt(port, deps, &marker, &facts, &events, step, attempt).await;
+        )
+        else {
+            continue;
+        };
+        if now < not_before_ms {
+            let wait = not_before_ms - now;
+            wait_ms = Some(wait_ms.map_or(wait, |known| known.min(wait)));
+            continue;
         }
+        let run_facts = RunFacts {
+            steps: &facts,
+            artifacts: &artifacts,
+            accepted: &plan.limits.accept_unverified,
+            halted: run_halted(plan, &facts, &events),
+            deadline_passed: false,
+        };
+        if !retry_prerequisites(step, &run_facts) {
+            continue;
+        }
+        match cross_run_gate(deps, &marker, step, now, started_ms).await {
+            CrossRunGate::Ready => {}
+            CrossRunGate::Pending { due_at } => {
+                let wait = due_at.saturating_sub(now).max(1);
+                wait_ms = Some(wait_ms.map_or(wait, |known| known.min(wait)));
+                continue;
+            }
+            CrossRunGate::Failed(failure) => {
+                if !settle_dependency_failure(port, &marker, step, attempt, failure).await {
+                    wait_ms = Some(wait_ms.map_or(deps.clamp_wait(JOB_TICK_MIN_MS), |known| {
+                        known.min(deps.clamp_wait(JOB_TICK_MIN_MS))
+                    }));
+                    continue;
+                }
+                transitioned.insert(step_index);
+                events = match port.read_stream().await {
+                    Ok(events) => events,
+                    Err(err) => {
+                        warn!(
+                            session = %port.session().0,
+                            error = %err,
+                            "job run: cannot re-read after a dependency failure"
+                        );
+                        return Tick::park(JOB_TICK_MIN_MS);
+                    }
+                };
+                let dispatches = status::dispatches(&events);
+                let mut intents = deliver_intents(&events);
+                intents.extend(publish_intents(&events));
+                facts = facts_from_committed(plan, &dispatches, &intents, &events);
+                artifacts = status::artifacts(&events, plan);
+                if ceiling == 1 {
+                    let wait = wait_ms.unwrap_or(JOB_TICK_MIN_MS);
+                    return Tick::park(deps.clamp_wait(wait));
+                }
+                continue;
+            }
+        }
+        work = work_state(deps, plan, &events).await;
+        if !barrier_allows(step, &work) {
+            break;
+        }
+        let allow_commit = work.used_slots() < ceiling;
+        let before_seq = events.last().map(|event| event.seq);
+        let dispatched = dispatch_attempt(
+            port,
+            deps,
+            &marker,
+            &facts,
+            &events,
+            step,
+            attempt,
+            &work.busy_workers,
+            allow_commit,
+        )
+        .await;
+        match dispatched {
+            Tick::Park { wait_ms: wait } => {
+                wait_ms = Some(wait_ms.map_or(wait, |known| known.min(wait)));
+            }
+            Tick::Finish { outcome } => return Tick::finish(outcome),
+        }
+        events = match port.read_stream().await {
+            Ok(events) => events,
+            Err(err) => {
+                warn!(
+                    session = %port.session().0,
+                    error = %err,
+                    "job run: cannot re-read after dispatching an attempt"
+                );
+                return Tick::park(JOB_TICK_MIN_MS);
+            }
+        };
+        if events.last().map(|event| event.seq) != before_seq {
+            transitioned.insert(step_index);
+            if ceiling == 1 {
+                let wait = wait_ms.unwrap_or(JOB_TICK_MIN_MS);
+                return Tick::park(deps.clamp_wait(wait));
+            }
+        }
+        let dispatches = status::dispatches(&events);
+        let mut intents = deliver_intents(&events);
+        intents.extend(publish_intents(&events));
+        facts = facts_from_committed(plan, &dispatches, &intents, &events);
+        artifacts = status::artifacts(&events, plan);
     }
 
-    for step in &plan.steps {
-        if readiness(plan, &run_facts, step).is_ok() {
-            return dispatch_attempt(port, deps, &marker, &facts, &events, step, 1).await;
+    for (step_index, step) in plan.steps.iter().enumerate() {
+        if transitioned.contains(&step_index) {
+            continue;
         }
+        let run_facts = RunFacts {
+            steps: &facts,
+            artifacts: &artifacts,
+            accepted: &plan.limits.accept_unverified,
+            halted: run_halted(plan, &facts, &events),
+            deadline_passed: false,
+        };
+        if readiness(plan, &run_facts, step).is_err() {
+            continue;
+        }
+        match cross_run_gate(deps, &marker, step, now, started_ms).await {
+            CrossRunGate::Ready => {}
+            CrossRunGate::Pending { due_at } => {
+                let wait = due_at.saturating_sub(now).max(1);
+                wait_ms = Some(wait_ms.map_or(wait, |known| known.min(wait)));
+                continue;
+            }
+            CrossRunGate::Failed(failure) => {
+                if !settle_dependency_failure(port, &marker, step, 1, failure).await {
+                    wait_ms = Some(wait_ms.map_or(deps.clamp_wait(JOB_TICK_MIN_MS), |known| {
+                        known.min(deps.clamp_wait(JOB_TICK_MIN_MS))
+                    }));
+                    continue;
+                }
+                transitioned.insert(step_index);
+                events = match port.read_stream().await {
+                    Ok(events) => events,
+                    Err(err) => {
+                        warn!(
+                            session = %port.session().0,
+                            error = %err,
+                            "job run: cannot re-read after a dependency failure"
+                        );
+                        return Tick::park(JOB_TICK_MIN_MS);
+                    }
+                };
+                let dispatches = status::dispatches(&events);
+                let mut intents = deliver_intents(&events);
+                intents.extend(publish_intents(&events));
+                facts = facts_from_committed(plan, &dispatches, &intents, &events);
+                artifacts = status::artifacts(&events, plan);
+                if ceiling == 1 {
+                    let wait = wait_ms.unwrap_or(JOB_TICK_MIN_MS);
+                    return Tick::park(deps.clamp_wait(wait));
+                }
+                continue;
+            }
+        }
+        work = work_state(deps, plan, &events).await;
+        if !barrier_allows(step, &work) {
+            break;
+        }
+        let allow_commit = work.used_slots() < ceiling;
+        let before_seq = events.last().map(|event| event.seq);
+        let dispatched = dispatch_attempt(
+            port,
+            deps,
+            &marker,
+            &facts,
+            &events,
+            step,
+            1,
+            &work.busy_workers,
+            allow_commit,
+        )
+        .await;
+        match dispatched {
+            Tick::Park { wait_ms: wait } => {
+                wait_ms = Some(wait_ms.map_or(wait, |known| known.min(wait)));
+            }
+            Tick::Finish { outcome } => return Tick::finish(outcome),
+        }
+        events = match port.read_stream().await {
+            Ok(events) => events,
+            Err(err) => {
+                warn!(
+                    session = %port.session().0,
+                    error = %err,
+                    "job run: cannot re-read after dispatching an attempt"
+                );
+                return Tick::park(JOB_TICK_MIN_MS);
+            }
+        };
+        if events.last().map(|event| event.seq) != before_seq {
+            transitioned.insert(step_index);
+            if ceiling == 1 {
+                let wait = wait_ms.unwrap_or(JOB_TICK_MIN_MS);
+                return Tick::park(deps.clamp_wait(wait));
+            }
+        }
+        let dispatches = status::dispatches(&events);
+        let mut intents = deliver_intents(&events);
+        intents.extend(publish_intents(&events));
+        facts = facts_from_committed(plan, &dispatches, &intents, &events);
+        artifacts = status::artifacts(&events, plan);
     }
 
     let wait = next_wait_ms(plan, &facts, now, deadline_at).unwrap_or(deps.tick_ceiling_ms);
-    Tick::park(deps.clamp_wait(wait))
+    Tick::park(deps.clamp_wait(wait_ms.map_or(wait, |known| known.min(wait))))
 }
 
 fn outcome_to_loop(outcome: RunOutcome) -> LoopOutcome {
@@ -855,18 +1435,21 @@ pub fn facts_from(
         .map(|step| StepFacts::pending(step.id.clone()))
         .collect();
     for known in &mut facts {
-        let dispatched = dispatches
+        let attempts: BTreeSet<u32> = dispatches
             .iter()
             .filter(|record| record.step == known.step)
-            .count() as u32;
-        let delivered = intents
-            .iter()
-            .filter(|(step, _)| *step == known.step)
-            .count() as u32;
-        let attempts = dispatched.max(delivered);
+            .map(|record| record.attempt)
+            .chain(
+                intents
+                    .iter()
+                    .filter(|(step, _)| *step == known.step)
+                    .map(|(_, attempt)| *attempt),
+            )
+            .collect();
+        let mut settled = BTreeSet::new();
         for verdict in verdict_log
             .iter()
-            .filter(|verdict| verdict.step == known.step)
+            .filter(|verdict| verdict.step == known.step && settled.insert(verdict.ordinal))
         {
             known.settled.push(AttemptFact {
                 attempt: verdict.ordinal,
@@ -882,19 +1465,245 @@ pub fn facts_from(
                 ended_ms: verdict.at_ms,
             });
         }
-        if attempts > known.settled.len() as u32 {
-            known.in_flight = Some(known.settled.len() as u32 + 1);
-        }
+        known.settled.sort_by_key(|attempt| attempt.attempt);
+        known.in_flight = attempts
+            .into_iter()
+            .find(|attempt| !settled.contains(attempt));
     }
     facts
 }
 
-fn in_flight<'a>(plan: &'a JobPlan, facts: &[StepFacts]) -> Option<(&'a StepPlan, u32)> {
-    facts.iter().find_map(|known| {
-        known
-            .in_flight
-            .and_then(|attempt| plan.step(&known.step).map(|step| (step, attempt)))
-    })
+fn facts_from_committed(
+    plan: &JobPlan,
+    dispatches: &[DispatchRecord],
+    intents: &[(String, u32)],
+    events: &[Event],
+) -> Vec<StepFacts> {
+    let mut facts: Vec<StepFacts> = plan
+        .steps
+        .iter()
+        .map(|step| StepFacts::pending(step.id.clone()))
+        .collect();
+    let verdicts = status::step_verdicts(events);
+    for known in &mut facts {
+        let attempts: BTreeSet<u32> = dispatches
+            .iter()
+            .filter(|record| record.step == known.step)
+            .map(|record| record.attempt)
+            .chain(
+                intents
+                    .iter()
+                    .filter(|(step, _)| *step == known.step)
+                    .map(|(_, attempt)| *attempt),
+            )
+            .collect();
+        let mut settled = BTreeSet::new();
+        for verdict in verdicts
+            .iter()
+            .filter(|verdict| verdict.step == known.step && settled.insert(verdict.attempt))
+        {
+            known.settled.push(AttemptFact {
+                attempt: verdict.attempt,
+                outcome: verdict.outcome.unwrap_or(if verdict.passed {
+                    AttemptOutcome::Succeeded
+                } else {
+                    AttemptOutcome::Failed
+                }),
+                worker: dispatches
+                    .iter()
+                    .find(|record| record.step == verdict.step && record.attempt == verdict.attempt)
+                    .map(|record| record.worker.clone()),
+                ended_ms: verdict.at_ms,
+            });
+        }
+        known.settled.sort_by_key(|attempt| attempt.attempt);
+        known.in_flight = attempts
+            .into_iter()
+            .find(|attempt| !settled.contains(attempt));
+    }
+    facts
+}
+
+async fn ensure_cutoff_intents(
+    port: &Arc<dyn RunPort>,
+    deps: &JobDeps,
+    run_id: &str,
+    plan_digest: &str,
+    plan: &JobPlan,
+    dispatches: &[DispatchRecord],
+    events: &[Event],
+) -> Result<(), String> {
+    let context = PlanContext {
+        run_id: run_id.to_string(),
+        digest: plan_digest.to_string(),
+        steps: plan.steps.iter().map(|step| step.id.clone()).collect(),
+    };
+    for verdict in status::step_verdicts(events) {
+        let Some(cause) = cutoff_check(&verdict) else {
+            continue;
+        };
+        let Some(step) = plan.step(&verdict.step) else {
+            continue;
+        };
+        let Some(record) = dispatches
+            .iter()
+            .find(|record| record.step == verdict.step && record.attempt == verdict.attempt)
+        else {
+            continue;
+        };
+        let child = deps.streams.read_stream(record.child).await;
+        if child.as_ref().is_ok_and(|events| {
+            end_reason(events).is_some_and(|reason| {
+                matches!(
+                    reason,
+                    EndReason::Completed | EndReason::Cancelled | EndReason::Rotated
+                )
+            })
+        }) {
+            continue;
+        }
+        let child = child.as_ref().ok().map(Vec::as_slice);
+        cancel_child(
+            port,
+            deps,
+            &context,
+            step,
+            verdict.attempt,
+            Some(record),
+            child,
+            cause,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+fn cutoff_check(verdict: &status::StepVerdictRecord) -> Option<&'static str> {
+    let checks = verdict.checks.as_ref()?.as_array()?;
+    if checks
+        .iter()
+        .any(|check| check.get("name").and_then(Value::as_str) == Some(TIMEOUT_CHECK))
+    {
+        Some("timeout")
+    } else if checks
+        .iter()
+        .any(|check| check.get("name").and_then(Value::as_str) == Some(CANCELLED_CHECK))
+    {
+        Some("run cancellation")
+    } else {
+        None
+    }
+}
+
+async fn operator_hold(
+    port: &Arc<dyn RunPort>,
+    deps: &JobDeps,
+    marker: &status::JobMarker,
+    facts: &[StepFacts],
+    events: &[Event],
+    dispatches: &[DispatchRecord],
+) -> Option<Tick> {
+    let assumptions = status::effect_assumptions(events);
+    for step in &marker.plan.steps {
+        let known = facts.iter().find(|known| known.step == step.id)?;
+        let Some(attempt) = known.last().map(|settled| settled.attempt) else {
+            continue;
+        };
+        if known.outcome() != Some(AttemptOutcome::NeedsOperator) {
+            continue;
+        }
+        let is_continuation = assumptions.iter().any(|record| {
+            record.intent.run == port.session()
+                && record.intent.step == step.id
+                && record.intent.prior_attempt.saturating_add(1) == attempt
+        });
+        if is_continuation {
+            continue;
+        }
+        let assumption = assumptions.iter().find(|record| {
+            record.intent.run == port.session()
+                && record.intent.step == step.id
+                && record.intent.prior_attempt == attempt
+        });
+        if let Some(assumption) = assumption {
+            let continuation = attempt.saturating_add(1);
+            if known.attempts_used() as u32 >= continuation {
+                continue;
+            }
+            let child_end = match dispatches
+                .iter()
+                .find(|record| record.step == step.id && record.attempt == attempt)
+            {
+                Some(record) => deps
+                    .streams
+                    .read_stream(record.child)
+                    .await
+                    .ok()
+                    .and_then(|child| end_reason(&child)),
+                None => None,
+            };
+            match status::validate_effect_assumption(
+                &marker.plan,
+                events,
+                &step.id,
+                attempt,
+                assumption.intent.requested_at_ms,
+                child_end,
+            ) {
+                Ok(continuation) => {
+                    let work = work_state(deps, &marker.plan, events).await;
+                    return Some(
+                        dispatch_attempt(
+                            port,
+                            deps,
+                            marker,
+                            facts,
+                            events,
+                            step,
+                            continuation.continuation_attempt,
+                            &work.busy_workers,
+                            true,
+                        )
+                        .await,
+                    );
+                }
+                Err(status::ResumeRefusal::AlreadyResumed) => continue,
+                Err(_) => return Some(hold_tick(deps, events, step, attempt)),
+            }
+        }
+        return Some(hold_tick(deps, events, step, attempt));
+    }
+    None
+}
+
+fn hold_tick(deps: &JobDeps, events: &[Event], step: &StepPlan, attempt: u32) -> Tick {
+    let verdict_at = events.iter().rposition(|event| {
+        event.kind == EventKind::EvidenceVerdict
+            && event.bytes.get("gate").and_then(Value::as_str)
+                == Some(status::step_gate_name(&step.id).as_str())
+            && event
+                .bytes
+                .get(status::JOB_KEY)
+                .and_then(|job| job.get("attempt"))
+                .and_then(Value::as_u64)
+                == Some(u64::from(attempt))
+    });
+    if verdict_at.is_some_and(|at| {
+        events[at + 1..].iter().any(|event| {
+            matches!(
+                event.kind,
+                EventKind::SessionEnded {
+                    reason: EndReason::Failed
+                }
+            )
+        })
+    }) {
+        Tick::park(deps.tick_ceiling_ms.max(deps.tick_floor_ms))
+    } else {
+        Tick::finish(LoopOutcome::SoftFailed {
+            reason: "job run: an external effect needs an operator".to_string(),
+        })
+    }
 }
 
 fn run_input_ts(events: &[Event]) -> Option<u64> {
@@ -906,7 +1715,7 @@ fn run_input_ts(events: &[Event]) -> Option<u64> {
 }
 
 /// Whether a settled step ends the run because of its failure policy (§10.2).
-fn run_halted(plan: &JobPlan, facts: &[StepFacts]) -> bool {
+fn run_halted(plan: &JobPlan, facts: &[StepFacts], events: &[Event]) -> bool {
     plan.steps.iter().any(|step| {
         let Some(known) = facts.iter().find(|known| known.step == step.id) else {
             return false;
@@ -920,27 +1729,92 @@ fn run_halted(plan: &JobPlan, facts: &[StepFacts]) -> bool {
         if step.optional || step.on_failure == crate::job::plan::OnFailure::Continue {
             return false;
         }
+        if permanent_step_failure(plan, events, step, known) {
+            return true;
+        }
         let retries_left = usize::from(step.retries) + 1 > known.attempts_used();
         !(outcome.is_retryable() && retries_left)
     })
 }
 
-fn step_has_retry(step: &StepPlan, known: &StepFacts) -> bool {
+fn step_has_retry(plan: &JobPlan, step: &StepPlan, known: &StepFacts, events: &[Event]) -> bool {
     let Some(outcome) = known.outcome() else {
         return false;
     };
-    outcome.is_retryable() && known.attempts_used() <= usize::from(step.retries)
+    outcome.is_retryable()
+        && known.attempts_used() <= usize::from(step.retries)
+        && !permanent_step_failure(plan, events, step, known)
+}
+
+fn permanent_step_failure(
+    plan: &JobPlan,
+    events: &[Event],
+    step: &StepPlan,
+    known: &StepFacts,
+) -> bool {
+    let Some(last) = known.last() else {
+        return false;
+    };
+    let binary_artifact = step
+        .produces
+        .as_ref()
+        .is_some_and(|produces| produces.media == crate::job::plan::ArtifactMedia::Binary)
+        || step.inputs.iter().any(|input| {
+            plan.step(&input.step)
+                .and_then(|producer| producer.produces.as_ref())
+                .is_some_and(|produces| produces.media == crate::job::plan::ArtifactMedia::Binary)
+        })
+        || step
+            .content
+            .as_ref()
+            .and_then(|content| content.from_artifact.as_ref())
+            .is_some_and(|input| {
+                plan.step(&input.step)
+                    .and_then(|producer| producer.produces.as_ref())
+                    .is_some_and(|produces| {
+                        produces.media == crate::job::plan::ArtifactMedia::Binary
+                    })
+            });
+    status::step_verdicts(events).iter().rev().any(|verdict| {
+        verdict.step == step.id
+            && verdict.attempt == last.attempt
+            && verdict.outcome == Some(AttemptOutcome::Failed)
+            && verdict.checks.as_ref().is_some_and(|checks| {
+                checks.as_array().is_some_and(|checks| {
+                    checks.iter().any(|check| {
+                        let name = check.get("name").and_then(Value::as_str);
+                        name == Some(DELIVERY_KEY_UNSUPPORTED_CHECK)
+                            || name == Some(DELIVERY_MEDIA_UNSUPPORTED_CHECK)
+                            || name == Some(DEPENDENCY_FAILED_CHECK)
+                            || (binary_artifact
+                                && matches!(
+                                    name,
+                                    Some(
+                                        "artifact_unavailable"
+                                            | "artifact_digest_mismatch"
+                                            | "artifact_within_cap"
+                                    )
+                                ))
+                    })
+                })
+            })
+    })
 }
 
 /// Whether every step is either final or permanently blocked by committed
 /// dependency/input facts. A blocked step is skipped in the run verdict and
 /// never written as a fake attempt.
-fn all_steps_decided(plan: &JobPlan, facts: &[StepFacts], artifacts: &[ArtifactFact]) -> bool {
+fn all_steps_decided(
+    plan: &JobPlan,
+    facts: &[StepFacts],
+    artifacts: &[ArtifactFact],
+    events: &[Event],
+) -> bool {
     let run_facts = RunFacts {
         steps: facts,
         artifacts,
         accepted: &plan.limits.accept_unverified,
-        halted: run_halted(plan, facts),
+        halted: run_halted(plan, facts, events),
         deadline_passed: false,
     };
     plan.steps.iter().all(|step| {
@@ -950,7 +1824,7 @@ fn all_steps_decided(plan: &JobPlan, facts: &[StepFacts], artifacts: &[ArtifactF
         if known.in_flight.is_some() {
             return false;
         }
-        if step_has_retry(step, known) {
+        if step_has_retry(plan, step, known, events) {
             return false;
         }
         known.outcome().is_some() || blocked_reason(plan, &run_facts, step).is_some()
@@ -1199,12 +2073,65 @@ fn extra_check(
                 detail: Some(detail),
             }
         }
+        JobCheck::ReportMatchesSchema => report_matches_schema(step, events),
         _ => CheckOutcome {
             name: check.name().to_string(),
             passed: false,
             detail: Some("the check is not evaluable by the conductor".to_string()),
         },
     }
+}
+
+fn report_matches_schema(step: &StepPlan, events: &[Event]) -> CheckOutcome {
+    let failed = |detail: &str| CheckOutcome {
+        name: JobCheck::ReportMatchesSchema.name().to_string(),
+        passed: false,
+        detail: Some(detail.to_string()),
+    };
+    let Some(schema) = step.output_schema.as_ref() else {
+        return failed("no output_schema is frozen for this step");
+    };
+    let Some(text) = final_assistant_text(events) else {
+        return failed("no non-empty final assistant output");
+    };
+    let instance = match serde_json::from_str::<Value>(text.trim()) {
+        Ok(instance) => instance,
+        Err(_) => return failed("not a single JSON value"),
+    };
+    match crate::roster::validate_instance(schema, &instance)
+        .into_iter()
+        .find(|outcome| !outcome.passed)
+    {
+        None => CheckOutcome {
+            name: JobCheck::ReportMatchesSchema.name().to_string(),
+            passed: true,
+            detail: None,
+        },
+        Some(outcome) => failed(&format!(
+            "{}: {}",
+            outcome.keyword,
+            outcome.detail.as_deref().unwrap_or("schema mismatch")
+        )),
+    }
+}
+
+fn final_assistant_text(events: &[Event]) -> Option<String> {
+    let after_input = events
+        .iter()
+        .rposition(|event| {
+            event.kind == EventKind::InputAdmitted
+                && event.bytes.get("role").and_then(Value::as_str) == Some("user")
+        })
+        .map_or(0, |index| index + 1);
+    events[after_input..]
+        .iter()
+        .rev()
+        .find(|event| {
+            event.kind == EventKind::AssistantMessage
+                && closes_turn(&event.bytes)
+                && message_text(event).is_some_and(|text| !text.trim().is_empty())
+        })
+        .and_then(message_text)
 }
 
 /// One publish tool call on a child stream (§9.4): the loop commits the call
@@ -1319,6 +2246,9 @@ fn artifact_text(events: &[Event], name: &str, artifact: &Value) -> Result<Strin
 /// so a reader detects divergence instead of trusting a copy.
 fn artifact_of(step: &StepPlan, events: &[Event]) -> Option<Value> {
     let produces = step.produces.as_ref()?;
+    if produces.media != crate::job::plan::ArtifactMedia::Text {
+        return None;
+    }
     let event = events.iter().rev().find(|event| {
         event.kind == EventKind::AssistantMessage
             && closes_turn(&event.bytes)
@@ -1333,6 +2263,136 @@ fn artifact_of(step: &StepPlan, events: &[Event]) -> Option<Value> {
         "sha256": crate::job::plan::digest_text(&text),
         "ref": {"session": event.session.0.to_string(), "seq": event.seq},
     }))
+}
+
+#[derive(Debug)]
+struct SelectedToolCall {
+    call_id: String,
+    call_seq: u64,
+    results: Vec<usize>,
+}
+
+fn binary_artifact_receipt(step: &StepPlan, events: &[Event]) -> Result<Value, String> {
+    let produces = step
+        .produces
+        .as_ref()
+        .ok_or_else(|| "the step declares no artifact".to_string())?;
+    let (tool, artifact_name) = crate::job::artifact::selector(produces)
+        .ok_or_else(|| "the binary artifact declares no selector".to_string())?;
+    let mut calls: Vec<SelectedToolCall> = Vec::new();
+    for event in events
+        .iter()
+        .filter(|event| event.kind == EventKind::ToolCall)
+    {
+        let content = event
+            .bytes
+            .get("content")
+            .and_then(Value::as_object)
+            .ok_or_else(|| "a tool call carries no content object".to_string())?;
+        if content.get("name").and_then(Value::as_str) != Some(tool) {
+            continue;
+        }
+        let call_id = content
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "the selected tool call carries no id".to_string())?
+            .to_string();
+        if calls.iter().any(|call| call.call_id == call_id) {
+            return Err(format!("duplicate selected tool call id {call_id}"));
+        }
+        calls.push(SelectedToolCall {
+            call_id,
+            call_seq: event.seq,
+            results: Vec::new(),
+        });
+    }
+
+    for (index, event) in events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| event.kind == EventKind::ToolResult)
+    {
+        let Some(content) = event.bytes.get("content").and_then(Value::as_object) else {
+            continue;
+        };
+        let Some(call_id) = content.get("call_id").and_then(Value::as_str) else {
+            continue;
+        };
+        if let Some(call) = calls.iter_mut().find(|call| call.call_id == call_id) {
+            if event.seq <= call.call_seq {
+                return Err(format!("result for {call_id} precedes its call"));
+            }
+            call.results.push(index);
+            continue;
+        }
+        let names_artifact = content
+            .get("output")
+            .and_then(|output| output.get("name"))
+            .and_then(Value::as_str)
+            == Some(artifact_name);
+        if names_artifact {
+            return Err(format!("result for {call_id} has no selected tool call"));
+        }
+    }
+
+    let mut matched = Vec::new();
+    for call in &calls {
+        if call.results.is_empty() {
+            return Err(format!("selected tool call {} has no result", call.call_id));
+        }
+        if call.results.len() > 1 {
+            return Err(format!(
+                "selected tool call {} has many results",
+                call.call_id
+            ));
+        }
+        let result = &events[call.results[0]];
+        let content = result
+            .bytes
+            .get("content")
+            .and_then(Value::as_object)
+            .ok_or_else(|| "the selected tool result carries no content object".to_string())?;
+        if content.get("is_error").and_then(Value::as_bool) != Some(false) {
+            continue;
+        }
+        let output = content
+            .get("output")
+            .and_then(Value::as_object)
+            .ok_or_else(|| "the selected result output is not an object".to_string())?;
+        if output.get("name").and_then(Value::as_str) != Some(artifact_name) {
+            return Err("the selected result names another artifact".to_string());
+        }
+        let blob = output
+            .get("artifact")
+            .ok_or_else(|| "the selected result carries no artifact".to_string())?;
+        let blob_ref = ArtifactBlobRef::from_value(&json!({"artifact": blob}))
+            .map_err(|error| error.to_string())?;
+        matched.push(blob_ref);
+    }
+
+    match matched.as_slice() {
+        [] => Err("receipt_missing".to_string()),
+        [blob] => Ok(json!({
+            "step": &step.id,
+            "name": &produces.name,
+            "media": "binary",
+            "bytes": blob.artifact.size,
+            "sha256": blob.sha256(),
+            "blob": blob,
+            "producer": Value::Null,
+        })),
+        _ => Err("receipt_ambiguous".to_string()),
+    }
+}
+
+async fn artifact_candidate(step: &StepPlan, child: &[Event]) -> Result<Option<Value>, String> {
+    let Some(produces) = step.produces.as_ref() else {
+        return Ok(None);
+    };
+    match produces.media {
+        crate::job::plan::ArtifactMedia::Text => Ok(artifact_of(step, child)),
+        crate::job::plan::ArtifactMedia::Binary => binary_artifact_receipt(step, child).map(Some),
+    }
 }
 
 /// A final-answer message carries no tool calls; a tool round does (§4.3).
@@ -1420,12 +2480,11 @@ async fn finish_invalid_input(
 }
 
 /// Consume a terminal cancel before observation or dispatch (§5.6).
-async fn cancel_run(port: &Arc<dyn RunPort>, events: &[Event]) -> Tick {
+async fn cancel_run(port: &Arc<dyn RunPort>, deps: &JobDeps, events: &[Event]) -> Tick {
     let context = plan_context(events);
     let dispatches = status::dispatches(events);
     let mut intents = deliver_intents(events);
     intents.extend(publish_intents(events));
-    let verdict_log = status::verdicts(events);
     let plan = status::scan_marker(events)
         .first
         .and_then(|found| match found {
@@ -1435,43 +2494,93 @@ async fn cancel_run(port: &Arc<dyn RunPort>, events: &[Event]) -> Tick {
 
     let mut facts = plan
         .as_ref()
-        .map(|plan| facts_from(plan, &dispatches, &intents, &verdict_log))
+        .map(|plan| facts_from_committed(plan, &dispatches, &intents, events))
         .unwrap_or_default();
     if let Some(plan) = &plan {
-        for step in &plan.steps {
+        let work = work_state(deps, plan, events).await;
+        for (step_index, step) in plan.steps.iter().enumerate() {
             let Some(known) = facts.iter_mut().find(|known| known.step == step.id) else {
                 continue;
             };
-            let Some(attempt) = known.in_flight.take() else {
-                continue;
-            };
-            let gate = failed_gate(
-                attempt,
-                CANCELLED_CHECK,
-                Some("the run was cancelled before this attempt settled".to_string()),
-            );
-            let payload = status::step_verdict_payload(
-                context
-                    .as_ref()
-                    .map_or("", |context| context.run_id.as_str()),
-                &step.id,
-                &gate,
-                AttemptOutcome::Interrupted,
-            );
-            if let Err(err) = port.emit(EventKind::EvidenceVerdict, payload).await {
-                warn!(session = %port.session().0, error = %err, "job run: cannot write a cancelled step verdict");
-                return Tick::park(JOB_TICK_MIN_MS);
-            }
-            known.settled.push(AttemptFact {
-                attempt,
-                outcome: AttemptOutcome::Interrupted,
-                worker: dispatches
+            for attempt in work.unsettled_attempts(step_index) {
+                let record = dispatches
                     .iter()
-                    .find(|record| record.step == step.id && record.attempt == attempt)
-                    .map(|record| record.worker.clone()),
-                ended_ms: 0,
-            });
+                    .find(|record| record.step == step.id && record.attempt == attempt);
+                let child = match record {
+                    Some(record) => deps.streams.read_stream(record.child).await.ok(),
+                    None => None,
+                };
+                let evidence = child.as_deref().unwrap_or(events);
+                let signals = if record.is_some() {
+                    effect_signals(evidence)
+                } else {
+                    conductor_attempt_signals(events, step, attempt)
+                };
+                let unreadable = record.is_some() && child.is_none();
+                let mut gate = failed_gate(
+                    attempt,
+                    CANCELLED_CHECK,
+                    Some("the run was cancelled before this attempt settled".to_string()),
+                );
+                let (effect, decision) = effect_gate_check(step, signals, unreadable);
+                gate.checks.push(effect);
+                let outcome = if decision == EffectGate::NeedsOperator {
+                    AttemptOutcome::NeedsOperator
+                } else {
+                    AttemptOutcome::Interrupted
+                };
+                let payload = status::step_verdict_payload(
+                    context
+                        .as_ref()
+                        .map_or("", |context| context.run_id.as_str()),
+                    &step.id,
+                    &gate,
+                    outcome,
+                );
+                if let Err(err) = port.emit(EventKind::EvidenceVerdict, payload).await {
+                    warn!(session = %port.session().0, error = %err, "job run: cannot write a cancelled step verdict");
+                    return Tick::park(JOB_TICK_MIN_MS);
+                }
+                known.settled.push(AttemptFact {
+                    attempt,
+                    outcome,
+                    worker: record.map(|record| record.worker.clone()),
+                    ended_ms: 0,
+                });
+                if let (Some(context), Some(record)) = (&context, record)
+                    && let Err(err) = cancel_child(
+                        port,
+                        deps,
+                        context,
+                        step,
+                        attempt,
+                        Some(record),
+                        Some(evidence),
+                        "run cancellation",
+                    )
+                    .await
+                {
+                    warn!(session = %port.session().0, error = %err, "job run: child cancel is not durable");
+                    return Tick::park(JOB_TICK_MIN_MS);
+                }
+            }
         }
+    }
+
+    if let (Some(plan), Some(context)) = (&plan, &context)
+        && let Err(err) = ensure_cutoff_intents(
+            port,
+            deps,
+            &context.run_id,
+            &context.digest,
+            plan,
+            &dispatches,
+            events,
+        )
+        .await
+    {
+        warn!(session = %port.session().0, error = %err, "job run: child cancel is not durable");
+        return Tick::park(JOB_TICK_MIN_MS);
     }
 
     let steps = plan.as_ref().map_or_else(
@@ -1497,6 +2606,63 @@ async fn cancel_run(port: &Arc<dyn RunPort>, events: &[Event]) -> Tick {
     Tick::finish(LoopOutcome::Stopped {
         reason: TERMINAL_CANCEL_STOP_REASON.to_string(),
     })
+}
+
+fn conductor_attempt_signals(events: &[Event], step: &StepPlan, attempt: u32) -> EffectSignals {
+    let deliver_call = format!("{DELIVER_CALL_PREFIX}{}:{attempt}", step.id);
+    let publish_call = format!("{PUBLISH_CALL_PREFIX}{}:{attempt}", step.id);
+    let has_call = events.iter().any(|event| {
+        event.kind == EventKind::ToolCall
+            && event
+                .bytes
+                .get("call_id")
+                .and_then(Value::as_str)
+                .is_some_and(|call| call == deliver_call || call == publish_call)
+    });
+    let receipt = events.iter().any(|event| {
+        event.kind == EventKind::ChannelDelivered
+            && event.bytes.get("call_id").and_then(Value::as_str) == Some(deliver_call.as_str())
+    });
+    EffectSignals {
+        tool_calls: u64::from(has_call),
+        receipt,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cancel_child(
+    port: &Arc<dyn RunPort>,
+    deps: &JobDeps,
+    context: &PlanContext,
+    step: &StepPlan,
+    attempt: u32,
+    record: Option<&DispatchRecord>,
+    child: Option<&[Event]>,
+    cause: &str,
+) -> Result<ChildCancelOutcome, String> {
+    let Some(record) = record else {
+        return Ok(ChildCancelOutcome::SatisfiedNoChild);
+    };
+    let target_epoch = child
+        .and_then(|events| events.last())
+        .map(|event| event.epoch.0);
+    deps.child_cancel
+        .cancel(ChildCancelRequest {
+            run: context.run_id.clone(),
+            step: step.id.clone(),
+            attempt,
+            child: record.child,
+            target_epoch,
+            requested_by: format!("job:{}:{}:{}", context.run_id, step.id, attempt),
+            requested_at_ms: deps.clock.now_ms(),
+            reason: format!(
+                "{cause}: run {} step {} attempt {}",
+                port.session().0,
+                step.id,
+                attempt
+            ),
+        })
+        .await
 }
 
 /// Watch the one in-flight attempt (§8.5, §17 W3–W6).
@@ -1543,8 +2709,20 @@ async fn observe(
                     TIMEOUT_CHECK,
                     Some(format!("the child stream is unreadable: {err}")),
                 );
-                return settle_step(port, marker, step, attempt, gate, AttemptOutcome::TimedOut)
-                    .await;
+                let (gate, outcome) = cutoff_with_effect(step, None, gate, true);
+                return settle_cutoff(
+                    port,
+                    deps,
+                    marker,
+                    step,
+                    attempt,
+                    gate,
+                    outcome,
+                    record,
+                    None,
+                    "timeout with an unreadable child",
+                )
+                .await;
             }
             // W3: the record is the placement decision (J3) and the child ids
             // derive from (run, step, attempt), so the very same child is
@@ -1569,8 +2747,20 @@ async fn observe(
                     }
                 )),
             );
-            let outcome = attempt_with_effect(step, &child, AttemptOutcome::TimedOut);
-            return settle_step(port, marker, step, attempt, gate, outcome).await;
+            let (gate, outcome) = cutoff_with_effect(step, Some(&child), gate, false);
+            return settle_cutoff(
+                port,
+                deps,
+                marker,
+                step,
+                attempt,
+                gate,
+                outcome,
+                record,
+                Some(&child),
+                "attempt timeout",
+            )
+            .await;
         }
         // W4/W5: the child exists but was never admitted, or its wake was
         // lost. The task key makes the re-admit a no-op when the row is
@@ -1586,8 +2776,24 @@ async fn observe(
                 now.saturating_sub(record.at_ms)
             )),
         );
-        let outcome = attempt_with_effect(step, &child, AttemptOutcome::TimedOut);
-        return settle_step(port, marker, step, attempt, gate, outcome).await;
+        let (gate, outcome) = cutoff_with_effect(step, Some(&child), gate, false);
+        return settle_cutoff(
+            port,
+            deps,
+            marker,
+            step,
+            attempt,
+            gate,
+            outcome,
+            record,
+            Some(&child),
+            if expiry_at == deadline_at {
+                "run deadline"
+            } else {
+                "attempt timeout"
+            },
+        )
+        .await;
     }
     Tick::park(deps.clamp_wait(expiry_at.saturating_sub(now)))
 }
@@ -1709,11 +2915,74 @@ fn end_reason(events: &[Event]) -> Option<EndReason> {
     })
 }
 
-fn attempt_with_effect(
+fn effect_signals(events: &[Event]) -> EffectSignals {
+    EffectSignals {
+        tool_calls: events
+            .iter()
+            .filter(|event| event.kind == EventKind::ToolCall)
+            .count() as u64,
+        receipt: events
+            .iter()
+            .any(|event| event.kind == EventKind::ChannelDelivered),
+    }
+}
+
+fn effect_gate_check(
+    step: &StepPlan,
+    signals: EffectSignals,
+    unreadable: bool,
+) -> (CheckOutcome, EffectGate) {
+    let gate = effect_gate(step, signals);
+    let unknown = matches!(effective_effect(step), crate::job::plan::Effect::Write)
+        && !step.idempotent
+        && (unreadable || signals.tool_calls > 0 || signals.receipt);
+    let detail = if unreadable {
+        "the child stream is unreadable at cutoff"
+    } else {
+        match effective_effect(step) {
+            crate::job::plan::Effect::Read => "read",
+            crate::job::plan::Effect::Write if step.idempotent => "idempotent",
+            crate::job::plan::Effect::Write if signals.receipt => "receipt",
+            crate::job::plan::Effect::Write if signals.tool_calls > 0 => "tool/call observed",
+            crate::job::plan::Effect::Write => "no tool/call",
+        }
+    };
+    (
+        CheckOutcome {
+            name: EFFECT_GATE_CHECK.to_string(),
+            passed: !unreadable && !unknown && gate == EffectGate::Safe,
+            detail: Some(detail.to_string()),
+        },
+        if unknown {
+            EffectGate::NeedsOperator
+        } else {
+            gate
+        },
+    )
+}
+
+fn cutoff_with_effect(
+    step: &StepPlan,
+    events: Option<&[Event]>,
+    mut gate: GateVerdict,
+    unreadable: bool,
+) -> (GateVerdict, AttemptOutcome) {
+    let signals = events.map(effect_signals).unwrap_or_default();
+    let (effect, decision) = effect_gate_check(step, signals, unreadable);
+    gate.checks.push(effect);
+    if unreadable || decision == EffectGate::NeedsOperator {
+        (gate, AttemptOutcome::NeedsOperator)
+    } else {
+        (gate, AttemptOutcome::TimedOut)
+    }
+}
+
+fn attach_effect_gate(
     step: &StepPlan,
     events: &[Event],
-    outcome: AttemptOutcome,
-) -> AttemptOutcome {
+    mut gate: GateVerdict,
+    mut outcome: AttemptOutcome,
+) -> (GateVerdict, AttemptOutcome) {
     let signals = EffectSignals {
         tool_calls: events
             .iter()
@@ -1721,11 +2990,29 @@ fn attempt_with_effect(
             .count() as u64,
         receipt: false,
     };
-    if outcome.is_retryable() && effect_gate(step, signals) == EffectGate::NeedsOperator {
-        AttemptOutcome::NeedsOperator
-    } else {
-        outcome
+    let signals = EffectSignals {
+        receipt: events
+            .iter()
+            .any(|event| event.kind == EventKind::ChannelDelivered),
+        ..signals
+    };
+    let (mut effect, decision) = effect_gate_check(step, signals, false);
+    if matches!(
+        outcome,
+        AttemptOutcome::Succeeded | AttemptOutcome::Unverified
+    ) {
+        effect.passed = true;
     }
+    gate.checks.push(effect);
+    if decision == EffectGate::NeedsOperator
+        && !matches!(
+            outcome,
+            AttemptOutcome::Succeeded | AttemptOutcome::Unverified
+        )
+    {
+        outcome = AttemptOutcome::NeedsOperator;
+    }
+    (gate, outcome)
 }
 
 /// Settle one agent attempt from the child's own stream (§8.5, §11.2).
@@ -1741,43 +3028,65 @@ async fn settle_agent(
     let (specs, extra) = declared_checks(step, child);
     let mut gate = evaluate_evidence_gate(&status::step_gate_name(&step.id), &specs, child);
     gate.checks.extend(extra);
-    gate.passed = !gate.checks.is_empty() && gate.checks.iter().all(|check| check.passed);
     gate.attempt = u64::from(attempt.saturating_sub(1));
-    let verdict = if gate.checks.is_empty() {
-        None
-    } else {
-        Some(gate.passed)
-    };
-    let mut outcome = attempt_outcome(reason, verdict, true);
-    let signals = EffectSignals {
-        tool_calls: child
-            .iter()
-            .filter(|event| event.kind == EventKind::ToolCall)
-            .count() as u64,
-        receipt: gate
+    let output_valid = gate
+        .checks
+        .iter()
+        .filter(|check| check.name == JobCheck::ReportMatchesSchema.name())
+        .all(|check| check.passed);
+    if !output_valid {
+        for check in gate
             .checks
-            .iter()
-            .any(|check| check.name == DELIVERY_CHECK && check.passed),
-    };
-    if outcome.is_retryable() && effect_gate(step, signals) == EffectGate::NeedsOperator {
-        outcome = AttemptOutcome::NeedsOperator;
+            .iter_mut()
+            .filter(|check| check.name == "artifact_within_cap")
+        {
+            check.passed = false;
+            check.detail = Some("no artifact was committed for invalid output".to_string());
+        }
     }
-    if step.produces.is_some() {
+    let mut artifact_failed = false;
+    if step.produces.is_some() && output_valid {
         match commit_artifact(port, deps, marker, step, attempt, child).await {
-            ArtifactCommit::Ready => {}
+            ArtifactCommit::Ready => {
+                if step.produces.as_ref().is_some_and(|produces| {
+                    produces.media == crate::job::plan::ArtifactMedia::Binary
+                }) {
+                    for check in gate
+                        .checks
+                        .iter_mut()
+                        .filter(|check| check.name == "artifact_within_cap")
+                    {
+                        check.passed = true;
+                        check.detail = Some("the verified binary blob is within its cap".into());
+                    }
+                }
+            }
             ArtifactCommit::NoArtifact => {}
             ArtifactCommit::Park => return Tick::park(JOB_TICK_MIN_MS),
             ArtifactCommit::Failed { check, detail } => {
-                gate.passed = false;
                 gate.checks.push(CheckOutcome {
                     name: check.to_string(),
                     passed: false,
                     detail: Some(detail),
                 });
-                outcome = AttemptOutcome::Failed;
+                artifact_failed = true;
             }
         }
     }
+    gate.passed = !gate.checks.is_empty() && gate.checks.iter().all(|check| check.passed);
+    let verdict = if gate.checks.is_empty() {
+        None
+    } else {
+        Some(gate.passed)
+    };
+    let mut outcome = attempt_outcome(reason, verdict, output_valid);
+    if !output_valid && matches!(reason, EndReason::Completed | EndReason::Failed) {
+        outcome = AttemptOutcome::InvalidOutput;
+    }
+    if artifact_failed {
+        outcome = AttemptOutcome::Failed;
+    }
+    let (gate, outcome) = attach_effect_gate(step, child, gate, outcome);
     settle_step(port, marker, step, attempt, gate, outcome).await
 }
 
@@ -1824,6 +3133,16 @@ async fn commit_artifact(
 
     let Some(call) = call else {
         if let Some(result) = result {
+            if step
+                .produces
+                .as_ref()
+                .is_some_and(|produces| produces.media == crate::job::plan::ArtifactMedia::Binary)
+            {
+                return ArtifactCommit::Failed {
+                    check: "artifact_unavailable",
+                    detail: format!("{call_id} has a result without its call"),
+                };
+            }
             let Some(artifact) = result
                 .bytes
                 .get("result")
@@ -1849,8 +3168,15 @@ async fn commit_artifact(
             }
             return ArtifactCommit::Park;
         }
-        let Some(mut artifact) = artifact_of(step, child) else {
-            return ArtifactCommit::NoArtifact;
+        let mut artifact = match artifact_candidate(step, child).await {
+            Ok(Some(artifact)) => artifact,
+            Ok(None) => return ArtifactCommit::NoArtifact,
+            Err(detail) => {
+                return ArtifactCommit::Failed {
+                    check: "artifact_unavailable",
+                    detail,
+                };
+            }
         };
         artifact["producer"] = json!({
             "run": &marker.run_id,
@@ -1952,6 +3278,24 @@ enum ArtifactVerifyError {
     OverCap(String),
 }
 
+impl ArtifactVerifyError {
+    fn check_name(&self) -> &'static str {
+        match self {
+            Self::Unavailable(_) => "artifact_unavailable",
+            Self::DigestMismatch(_) => "artifact_digest_mismatch",
+            Self::OverCap(_) => "artifact_within_cap",
+        }
+    }
+
+    fn detail(self) -> String {
+        match self {
+            Self::Unavailable(detail) | Self::DigestMismatch(detail) | Self::OverCap(detail) => {
+                detail
+            }
+        }
+    }
+}
+
 fn manifest_artifact_failure(err: &ArtifactVerifyError) -> ArtifactCommit {
     match err {
         ArtifactVerifyError::Unavailable(detail) => ArtifactCommit::Failed {
@@ -1967,6 +3311,10 @@ fn manifest_artifact_failure(err: &ArtifactVerifyError) -> ArtifactCommit {
             detail: detail.clone(),
         },
     }
+}
+
+fn artifact_check_name(err: &ArtifactVerifyError) -> &'static str {
+    err.check_name()
 }
 
 async fn verify_artifact(
@@ -1985,16 +3333,34 @@ async fn verify_artifact(
         .get("name")
         .and_then(Value::as_str)
         .ok_or_else(|| unavailable("the artifact names no artifact".to_string()))?;
-    if artifact.get("media").and_then(Value::as_str) != Some("text") {
-        return Err(unavailable(
-            "the artifact is not a text artifact".to_string(),
-        ));
-    }
     let produces = step
         .produces
         .as_ref()
         .filter(|produces| produces.name == name)
         .ok_or_else(|| unavailable(format!("step {} does not produce {name}", step.id)))?;
+    let producer = artifact
+        .get("producer")
+        .ok_or_else(|| unavailable("the artifact names no producer".to_string()))?;
+    if producer.get("run").and_then(Value::as_str) != Some(run)
+        || producer.get("step").and_then(Value::as_str) != Some(step.id.as_str())
+        || producer.get("attempt").and_then(Value::as_u64) != Some(u64::from(attempt))
+    {
+        return Err(unavailable(
+            "the artifact producer does not match this step attempt".to_string(),
+        ));
+    }
+    let media = artifact
+        .get("media")
+        .and_then(Value::as_str)
+        .ok_or_else(|| unavailable("the artifact names no media".to_string()))?;
+    if media == "binary" {
+        return verify_binary_artifact(deps, produces, artifact).await;
+    }
+    if media != "text" {
+        return Err(unavailable(format!(
+            "the artifact media {media:?} is not text or binary"
+        )));
+    }
     let reference = artifact
         .get("ref")
         .ok_or_else(|| unavailable("the artifact names no event".to_string()))?;
@@ -2008,17 +3374,6 @@ async fn verify_artifact(
         .get("seq")
         .and_then(Value::as_u64)
         .ok_or_else(|| unavailable("the artifact names no producer seq".to_string()))?;
-    let producer = artifact
-        .get("producer")
-        .ok_or_else(|| unavailable("the artifact names no producer".to_string()))?;
-    if producer.get("run").and_then(Value::as_str) != Some(run)
-        || producer.get("step").and_then(Value::as_str) != Some(step.id.as_str())
-        || producer.get("attempt").and_then(Value::as_u64) != Some(u64::from(attempt))
-    {
-        return Err(unavailable(
-            "the artifact producer does not match this step attempt".to_string(),
-        ));
-    }
     let events = if child.first().is_some_and(|event| event.session == session) {
         child.to_vec()
     } else {
@@ -2060,6 +3415,77 @@ async fn verify_artifact(
     Ok(())
 }
 
+async fn verify_binary_artifact(
+    deps: &JobDeps,
+    produces: &crate::job::plan::ArtifactSpec,
+    artifact: &Value,
+) -> Result<(), ArtifactVerifyError> {
+    let blob = artifact
+        .get("blob")
+        .ok_or_else(|| ArtifactVerifyError::Unavailable("the artifact names no blob".into()))
+        .and_then(|value| {
+            ArtifactBlobRef::from_value(value)
+                .map_err(|error| ArtifactVerifyError::Unavailable(error.to_string()))
+        })?;
+    if artifact.get("bytes").and_then(Value::as_u64) != Some(blob.artifact.size) {
+        return Err(ArtifactVerifyError::Unavailable(
+            "the artifact byte count does not equal its blob size".into(),
+        ));
+    }
+    if artifact.get("sha256").and_then(Value::as_str) != Some(blob.sha256().as_str()) {
+        return Err(ArtifactVerifyError::Unavailable(
+            "the artifact sha256 is not sha256:<blob id>".into(),
+        ));
+    }
+    verified_blob_bytes(deps, &blob, produces.max_bytes).await?;
+    Ok(())
+}
+
+async fn verified_blob_bytes(
+    deps: &JobDeps,
+    blob: &ArtifactBlobRef,
+    max_bytes: u64,
+) -> Result<Vec<u8>, ArtifactVerifyError> {
+    let id = blob.artifact.id.clone();
+    let bytes = deps
+        .artifact_blobs
+        .read(id.clone())
+        .await
+        .map_err(|error| {
+            ArtifactVerifyError::Unavailable(format!("artifact blob read failed: {error}"))
+        })?
+        .ok_or_else(|| {
+            ArtifactVerifyError::Unavailable(format!("artifact blob {id} is missing"))
+        })?;
+    if bytes.len() as u64 > max_bytes || blob.artifact.size > max_bytes {
+        return Err(ArtifactVerifyError::OverCap(format!(
+            "artifact is {} bytes (declared {}), above the cap of {}",
+            bytes.len(),
+            blob.artifact.size,
+            max_bytes
+        )));
+    }
+    if bytes.len() as u64 != blob.artifact.size {
+        return Err(ArtifactVerifyError::Unavailable(format!(
+            "artifact blob {id} has {} bytes but declares {}",
+            bytes.len(),
+            blob.artifact.size
+        )));
+    }
+    let computed = crate::job::artifact::sha256_id(&bytes);
+    if computed != id {
+        return Err(ArtifactVerifyError::DigestMismatch(format!(
+            "artifact blob bytes hash to {computed}, not {id}"
+        )));
+    }
+    if blob.artifact.media_type.trim().is_empty() {
+        return Err(ArtifactVerifyError::Unavailable(
+            "artifact blob media_type is empty".into(),
+        ));
+    }
+    Ok(bytes)
+}
+
 /// Settle one attempt and park one tick so the next tick reads it back (§8.5).
 async fn settle_step(
     port: &Arc<dyn RunPort>,
@@ -2076,6 +3502,80 @@ async fn settle_step(
     Tick::park(JOB_TICK_MIN_MS)
 }
 
+async fn settle_dependency_failure(
+    port: &Arc<dyn RunPort>,
+    marker: &status::JobMarker,
+    step: &StepPlan,
+    attempt: u32,
+    failure: DependencyFailure,
+) -> bool {
+    let gate = failed_gate(
+        attempt,
+        DEPENDENCY_FAILED_CHECK,
+        Some(failure.as_str().to_string()),
+    );
+    let payload = status::step_verdict_payload(
+        marker.run_id.as_str(),
+        &step.id,
+        &gate,
+        AttemptOutcome::Failed,
+    );
+    match port.emit(EventKind::EvidenceVerdict, payload).await {
+        Ok(()) => true,
+        Err(err) => {
+            warn!(
+                session = %port.session().0,
+                error = %err,
+                "job run: cannot write the dependency-failed verdict"
+            );
+            false
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn settle_cutoff(
+    port: &Arc<dyn RunPort>,
+    deps: &JobDeps,
+    marker: &status::JobMarker,
+    step: &StepPlan,
+    attempt: u32,
+    gate: GateVerdict,
+    outcome: AttemptOutcome,
+    record: &DispatchRecord,
+    child: Option<&[Event]>,
+    cause: &str,
+) -> Tick {
+    let payload = status::step_verdict_payload(marker.run_id.as_str(), &step.id, &gate, outcome);
+    if let Err(err) = port.emit(EventKind::EvidenceVerdict, payload).await {
+        warn!(session = %port.session().0, error = %err, "job run: cannot write the cutoff verdict");
+        return Tick::park(JOB_TICK_MIN_MS);
+    }
+    let context = PlanContext {
+        run_id: marker.run_id.clone(),
+        digest: marker.plan_digest.clone(),
+        steps: Vec::new(),
+    };
+    match cancel_child(
+        port,
+        deps,
+        &context,
+        step,
+        attempt,
+        Some(record),
+        child,
+        cause,
+    )
+    .await
+    {
+        Ok(_) => Tick::park(JOB_TICK_MIN_MS),
+        Err(err) => {
+            warn!(session = %port.session().0, error = %err, "job run: child cancel is ambiguous");
+            Tick::park(JOB_TICK_MIN_MS)
+        }
+    }
+}
+
 /// Settle the whole run (§5.5, §11.3): one run verdict, then the alert, then
 /// the outcome the engine maps onto the session end.
 async fn settle_run(
@@ -2088,7 +3588,7 @@ async fn settle_run(
     events: &[Event],
 ) -> Tick {
     let plan = &marker.plan;
-    let halted = run_halted(plan, facts);
+    let halted = run_halted(plan, facts, events);
     let run_facts = RunFacts {
         steps: facts,
         artifacts,
@@ -2173,6 +3673,27 @@ fn run_failure_reason(
         return (failed_step, Some("deadline_exceeded".to_string()));
     }
 
+    if let Some(step) = plan.steps.iter().find(|step| {
+        events.iter().any(|event| {
+            event.kind == EventKind::EvidenceVerdict
+                && event.bytes.get("gate").and_then(Value::as_str)
+                    == Some(status::step_gate_name(&step.id).as_str())
+                && event
+                    .bytes
+                    .get("checks")
+                    .and_then(Value::as_array)
+                    .is_some_and(|checks| {
+                        checks.iter().any(|check| {
+                            check.get("name").and_then(Value::as_str)
+                                == Some(DEPENDENCY_FAILED_CHECK)
+                                && check.get("passed").and_then(Value::as_bool) == Some(false)
+                        })
+                    })
+        })
+    }) {
+        return (Some(step.id.clone()), Some("dependency_failed".to_string()));
+    }
+
     for step in &plan.steps {
         let outcome = facts
             .iter()
@@ -2245,6 +3766,7 @@ async fn admit_alerts(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_attempt(
     port: &Arc<dyn RunPort>,
     deps: &JobDeps,
@@ -2253,6 +3775,8 @@ async fn dispatch_attempt(
     events: &[Event],
     step: &StepPlan,
     attempt: u32,
+    busy: &[String],
+    allow_commit: bool,
 ) -> Tick {
     if step.is_deliver() {
         return execute_deliver(port, deps, marker, step, attempt, events).await;
@@ -2260,11 +3784,23 @@ async fn dispatch_attempt(
     if step.is_publish() {
         return execute_publish(port, deps, marker, events, step, attempt).await;
     }
-    dispatch_agent(port, deps, marker, facts, events, step, attempt).await
+    dispatch_agent(
+        port,
+        deps,
+        marker,
+        facts,
+        events,
+        step,
+        attempt,
+        busy,
+        allow_commit,
+    )
+    .await
 }
 
 /// Dispatch one agent attempt (§8.3): select a placement, commit the record,
 /// then create and admit the child. The record comes first, always.
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_agent(
     port: &Arc<dyn RunPort>,
     deps: &JobDeps,
@@ -2273,6 +3809,8 @@ async fn dispatch_agent(
     events: &[Event],
     step: &StepPlan,
     attempt: u32,
+    busy: &[String],
+    allow_commit: bool,
 ) -> Tick {
     let task = match child_task_text(
         deps,
@@ -2305,13 +3843,12 @@ async fn dispatch_agent(
         .into_iter()
         .map(str::to_string)
         .collect();
-    let busy = busy_workers(deps, &status::dispatches(events)).await;
     let placement: Placement = match placement::select(
         step,
         &marker.plan.limits,
         &PlacementFacts {
             members: &members,
-            busy: &busy,
+            busy,
             tried: &tried,
         },
     ) {
@@ -2339,6 +3876,9 @@ async fn dispatch_agent(
             return settle_step(port, marker, step, attempt, gate, AttemptOutcome::Failed).await;
         }
     };
+    if !allow_commit {
+        return Tick::park(deps.clamp_wait(JOB_DEFER_TICK_MS));
+    }
 
     let run_session = port.session();
     let spawn = crate::job::plan::spawn_uid(run_session, &step.id, attempt);
@@ -2417,17 +3957,63 @@ async fn dispatch_agent(
     Tick::park(JOB_TICK_MIN_MS)
 }
 
-async fn busy_workers(deps: &JobDeps, dispatches: &[status::DispatchRecord]) -> Vec<String> {
-    let mut busy = Vec::new();
-    for record in dispatches {
-        if let Ok(events) = deps.streams.read_stream(record.child).await
-            && thread_liveness(&events) == ThreadLiveness::Live
-            && !busy.contains(&record.worker)
+async fn work_state(deps: &JobDeps, plan: &JobPlan, events: &[Event]) -> WorkState {
+    let dispatches = status::dispatches(events);
+    let mut intents = deliver_intents(events);
+    intents.extend(publish_intents(events));
+    let settled: BTreeSet<(String, u32)> = status::step_verdicts(events)
+        .into_iter()
+        .map(|verdict| (verdict.step, verdict.attempt))
+        .collect();
+    let mut attempts: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); plan.steps.len()];
+    let mut busy_workers = Vec::new();
+
+    for record in &dispatches {
+        let key = (record.step.clone(), record.attempt);
+        let is_live = deps
+            .streams
+            .read_stream(record.child)
+            .await
+            .is_ok_and(|events| thread_liveness(&events) == ThreadLiveness::Live);
+        if is_live && !busy_workers.contains(&record.worker) {
+            busy_workers.push(record.worker.clone());
+        }
+        if !settled.contains(&key) && !busy_workers.contains(&record.worker) {
+            busy_workers.push(record.worker.clone());
+        }
+        if let Some(index) = plan.steps.iter().position(|step| step.id == record.step)
+            && (!settled.contains(&key) || is_live)
         {
-            busy.push(record.worker.clone());
+            attempts[index].insert(record.attempt);
         }
     }
-    busy
+
+    for (step, attempt) in intents {
+        let key = (step, attempt);
+        if settled.contains(&key) {
+            continue;
+        }
+        if let Some(index) = plan.steps.iter().position(|step| step.id == key.0) {
+            attempts[index].insert(key.1);
+        }
+    }
+
+    let mut units = Vec::new();
+    for (step_index, step) in plan.steps.iter().enumerate() {
+        for attempt in &attempts[step_index] {
+            let key = (step.id.clone(), *attempt);
+            units.push(WorkUnit {
+                step_index,
+                attempt: *attempt,
+                unsettled: !settled.contains(&key),
+                exclusive: effective_effect(step) == crate::job::plan::Effect::Write,
+            });
+        }
+    }
+    WorkState {
+        units,
+        busy_workers,
+    }
 }
 
 fn defer_due_at(events: &[Event], step: &StepPlan, facts: &[StepFacts], attempt: u32) -> u64 {
@@ -2473,91 +4059,292 @@ async fn execute_deliver(
             DELIVERY_CHECK,
             Some("the step is not a well-formed deliver step".to_string()),
         );
-        return settle_step(port, marker, step, attempt, gate, AttemptOutcome::Failed).await;
+        return settle_delivery_attempt(
+            port,
+            marker,
+            step,
+            attempt,
+            events,
+            gate,
+            AttemptOutcome::Failed,
+        )
+        .await;
     };
     let call_id = format!("{DELIVER_CALL_PREFIX}{}:{attempt}", step.id);
     if delivery_has_fact(events, &call_id) {
         return settle_delivery_from_stream(port, marker, step, attempt, events).await;
     }
 
-    let text = match (&deliver.content.text, &deliver.content.from_artifact) {
-        (Some(text), _) => text.clone(),
-        (None, Some(from)) => {
-            let Some(artifact) = artifact_intent(events, &from.step, &from.name) else {
-                let gate = failed_gate(
-                    attempt,
-                    "artifact_unavailable",
-                    Some(format!(
-                        "artifact {} from step {} is not committed",
-                        from.name, from.step
-                    )),
-                );
-                return settle_step(port, marker, step, attempt, gate, AttemptOutcome::Failed)
-                    .await;
-            };
-            let cap = marker
-                .plan
-                .step(&from.step)
-                .and_then(|producer| producer.produces.as_ref())
-                .filter(|produces| produces.name == from.name)
-                .map(|produces| produces.max_bytes)
-                .unwrap_or(0);
-            if artifact
-                .get("bytes")
-                .and_then(Value::as_u64)
-                .is_none_or(|bytes| bytes > cap)
-            {
-                let gate = failed_gate(
-                    attempt,
-                    "artifact_unavailable",
-                    Some(format!(
-                        "artifact {} from step {} is missing or above its cap",
-                        from.name, from.step
-                    )),
-                );
-                return settle_step(port, marker, step, attempt, gate, AttemptOutcome::Failed)
-                    .await;
-            }
-            match verified_artifact_text(deps.streams.as_ref(), &artifact).await {
-                Ok(text) => text,
-                Err((check, detail)) => {
-                    let gate = failed_gate(attempt, check, Some(detail));
-                    return settle_step(port, marker, step, attempt, gate, AttemptOutcome::Failed)
-                        .await;
-                }
-            }
-        }
-        (None, None) => {
+    if !deps.deliver.supports_delivery_idempotency(deliver.channel) {
+        let gate = failed_gate(
+            attempt,
+            DELIVERY_KEY_UNSUPPORTED_CHECK,
+            Some(DELIVERY_KEY_UNSUPPORTED_CHECK.to_string()),
+        );
+        return settle_step(port, marker, step, attempt, gate, AttemptOutcome::Failed).await;
+    }
+
+    if let Some(from) = deliver.content.from_artifact.as_ref()
+        && let Some(produces) = marker
+            .plan
+            .step(&from.step)
+            .and_then(|producer| producer.produces.as_ref())
+            .filter(|produces| produces.name == from.name)
+        && produces.media == crate::job::plan::ArtifactMedia::Binary
+    {
+        let media_type = artifact_intent(events, &from.step, &from.name)
+            .and_then(|artifact| artifact.get("blob").cloned())
+            .and_then(|blob| ArtifactBlobRef::from_value(&blob).ok())
+            .map(|blob| blob.artifact.media_type)
+            .unwrap_or_else(|| "binary".to_string());
+        if !deps.deliver.supports_media(deliver.channel, &media_type) {
             let gate = failed_gate(
                 attempt,
-                DELIVERY_CHECK,
-                Some("the deliver step carries no content".to_string()),
+                DELIVERY_MEDIA_UNSUPPORTED_CHECK,
+                Some(format!(
+                    "channel {} does not accept media type {media_type}",
+                    deliver.channel
+                )),
             );
             return settle_step(port, marker, step, attempt, gate, AttemptOutcome::Failed).await;
         }
+    }
+
+    let logical_key = job_delivery_key(port.session(), &step.id);
+    if let Err(detail) = crate::delivery::validate_delivery_key(&logical_key) {
+        let gate = failed_gate(attempt, DELIVERY_CHECK, Some(detail));
+        return settle_step(port, marker, step, attempt, gate, AttemptOutcome::Failed).await;
+    }
+
+    let (intent, delivery) = if let Some(committed) =
+        prior_delivery_intent(events, &step.id, attempt)
+    {
+        let delivery = match committed_delivery(committed, &logical_key) {
+            Ok(delivery) => delivery,
+            Err(detail) => {
+                let gate = failed_gate(attempt, DELIVERY_CHECK, Some(detail));
+                return settle_step(port, marker, step, attempt, gate, AttemptOutcome::Failed)
+                    .await;
+            }
+        };
+        if delivery.channel != deliver.channel || &delivery.target != deliver.target {
+            let gate = failed_gate(
+                attempt,
+                DELIVERY_CHECK,
+                Some("the committed delivery intent names another channel or target".to_string()),
+            );
+            return settle_step(port, marker, step, attempt, gate, AttemptOutcome::Failed).await;
+        }
+        let mut intent = committed.bytes.clone();
+        intent["call_id"] = json!(call_id);
+        (intent, delivery)
+    } else {
+        let (content, attachment, words, truncated) =
+            match (&deliver.content.text, &deliver.content.from_artifact) {
+                (Some(text), _) => {
+                    let shaped = crate::policy::ImPolicy::default().enforce(text);
+                    (
+                        json!({ "text": shaped.text }),
+                        None,
+                        shaped.words,
+                        shaped.truncated,
+                    )
+                }
+                (None, Some(from)) => {
+                    let Some(artifact) = artifact_intent(events, &from.step, &from.name) else {
+                        let gate = failed_gate(
+                            attempt,
+                            "artifact_unavailable",
+                            Some(format!(
+                                "artifact {} from step {} is not committed",
+                                from.name, from.step
+                            )),
+                        );
+                        return settle_step(
+                            port,
+                            marker,
+                            step,
+                            attempt,
+                            gate,
+                            AttemptOutcome::Failed,
+                        )
+                        .await;
+                    };
+                    let cap = marker
+                        .plan
+                        .step(&from.step)
+                        .and_then(|producer| producer.produces.as_ref())
+                        .filter(|produces| produces.name == from.name)
+                        .map(|produces| produces.max_bytes)
+                        .unwrap_or(0);
+                    let media = artifact
+                        .get("media")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    match media {
+                        "text" => {
+                            if artifact
+                                .get("bytes")
+                                .and_then(Value::as_u64)
+                                .is_none_or(|bytes| bytes > cap)
+                            {
+                                let gate = failed_gate(
+                                    attempt,
+                                    "artifact_unavailable",
+                                    Some(format!(
+                                        "artifact {} from step {} is missing or above its cap",
+                                        from.name, from.step
+                                    )),
+                                );
+                                return settle_step(
+                                    port,
+                                    marker,
+                                    step,
+                                    attempt,
+                                    gate,
+                                    AttemptOutcome::Failed,
+                                )
+                                .await;
+                            }
+                            match verified_artifact_text(deps.streams.as_ref(), &artifact).await {
+                                Ok(text) => {
+                                    let shaped = crate::policy::ImPolicy::default().enforce(&text);
+                                    (
+                                        json!({ "text": shaped.text }),
+                                        None,
+                                        shaped.words,
+                                        shaped.truncated,
+                                    )
+                                }
+                                Err((check, detail)) => {
+                                    let gate = failed_gate(attempt, check, Some(detail));
+                                    return settle_step(
+                                        port,
+                                        marker,
+                                        step,
+                                        attempt,
+                                        gate,
+                                        AttemptOutcome::Failed,
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                        "binary" => {
+                            let blob = artifact
+                                .get("blob")
+                                .ok_or_else(|| "the artifact names no blob".to_string())
+                                .and_then(|value| {
+                                    ArtifactBlobRef::from_value(value)
+                                        .map_err(|error| error.to_string())
+                                });
+                            let blob = match blob {
+                                Ok(blob) => blob,
+                                Err(detail) => {
+                                    let gate =
+                                        failed_gate(attempt, "artifact_unavailable", Some(detail));
+                                    return settle_step(
+                                        port,
+                                        marker,
+                                        step,
+                                        attempt,
+                                        gate,
+                                        AttemptOutcome::Failed,
+                                    )
+                                    .await;
+                                }
+                            };
+                            let bytes = match verified_blob_bytes(deps, &blob, cap).await {
+                                Ok(bytes) => bytes,
+                                Err(error) => {
+                                    let gate = failed_gate(
+                                        attempt,
+                                        artifact_check_name(&error),
+                                        Some(error.detail()),
+                                    );
+                                    return settle_step(
+                                        port,
+                                        marker,
+                                        step,
+                                        attempt,
+                                        gate,
+                                        AttemptOutcome::Failed,
+                                    )
+                                    .await;
+                                }
+                            };
+                            (
+                                json!({ "artifact": artifact }),
+                                Some(ChannelAttachment {
+                                    media_type: blob.artifact.media_type,
+                                    bytes,
+                                }),
+                                0,
+                                false,
+                            )
+                        }
+                        _ => {
+                            let gate = failed_gate(
+                                attempt,
+                                "artifact_unavailable",
+                                Some(format!(
+                                    "artifact {} has unsupported media {media:?}",
+                                    from.name
+                                )),
+                            );
+                            return settle_step(
+                                port,
+                                marker,
+                                step,
+                                attempt,
+                                gate,
+                                AttemptOutcome::Failed,
+                            )
+                            .await;
+                        }
+                    }
+                }
+                (None, None) => {
+                    let gate = failed_gate(
+                        attempt,
+                        DELIVERY_CHECK,
+                        Some("the deliver step carries no content".to_string()),
+                    );
+                    return settle_step(port, marker, step, attempt, gate, AttemptOutcome::Failed)
+                        .await;
+                }
+            };
+        let (intent, delivery) = keyed_delivery_intent(
+            &call_id,
+            deliver,
+            logical_key,
+            content,
+            attachment,
+            words,
+            truncated,
+        );
+        (intent, delivery)
     };
-    let shaped = crate::policy::ImPolicy::default().enforce(&text);
-    let content = json!({ "text": shaped.text });
-    let content_digest = crate::job::plan::digest_json(&content);
-    let intent = json!({
-        "tool": DELIVER_TOOL,
-        "call_id": call_id,
-        "args": {
-            "channel": deliver.channel,
-            "target": deliver.target,
-            "content": content,
-            "content_sha256": content_digest,
-        },
-    });
     if let Err(err) = port.emit(EventKind::ToolCall, intent).await {
         warn!(session = %port.session().0, error = %err, "job run: cannot record a delivery intent");
         return Tick::park(JOB_DEFER_TICK_MS);
     }
-    match deps
-        .deliver
-        .send(deliver.channel, deliver.target.clone(), content.clone())
-        .await
-    {
+    let send = match delivery.attachment.clone() {
+        Some(attachment) => deps.deliver.send_keyed_media(
+            &delivery.channel,
+            delivery.target.clone(),
+            delivery.content.clone(),
+            delivery.delivery_key.clone(),
+            attachment,
+        ),
+        None => deps.deliver.send_keyed(
+            &delivery.channel,
+            delivery.target.clone(),
+            delivery.content.clone(),
+            delivery.delivery_key.clone(),
+        ),
+    };
+    match send.await {
         Ok(receipt) => {
             let delivered = json!({
                 "call_id": call_id,
@@ -2565,12 +4352,15 @@ async fn execute_deliver(
                 "target": deliver.target,
                 "policy": DELIVERY_POLICY,
                 "attempt": attempt,
-                "words": shaped.words,
+                "words": delivery.words,
                 "parts_sent": 1,
-                "parts_total": 1,
-                "truncated": shaped.truncated,
+                "parts_total": delivery.parts_total,
+                "truncated": delivery.truncated,
                 "first_attempt_ms": 0,
-                "detail": { "message_id": receipt.message_id },
+                "detail": {
+                    "message_id": receipt.message_id,
+                    "delivery_key": delivery.delivery_key,
+                },
             });
             if let Err(err) = port.emit(EventKind::ChannelDelivered, delivered).await {
                 warn!(session = %port.session().0, error = %err, "job run: cannot write a delivery receipt");
@@ -2599,6 +4389,7 @@ async fn execute_deliver(
                 "needs_operator": needs_operator,
                 "channel": deliver.channel,
                 "target": deliver.target,
+                "delivery_key": delivery.delivery_key,
             });
             if let Err(write) = port.emit(EventKind::ToolResult, result).await {
                 warn!(session = %port.session().0, error = %write, "job run: cannot close a delivery intent");
@@ -2614,6 +4405,227 @@ async fn execute_deliver(
             settle_delivery_from_stream(port, marker, step, attempt, &reread).await
         }
     }
+}
+
+#[derive(Debug)]
+struct KeyedDelivery {
+    channel: String,
+    target: Value,
+    content: Value,
+    attachment: Option<ChannelAttachment>,
+    delivery_key: String,
+    parts_total: u64,
+    words: u64,
+    truncated: bool,
+}
+
+fn job_delivery_key(run_session: SessionId, step: &str) -> String {
+    format!("job:deliver:{}:{step}", run_session.0)
+}
+
+fn keyed_delivery_intent(
+    call_id: &str,
+    deliver: crate::job::plan::DeliverSpecRef<'_>,
+    delivery_key: String,
+    content: Value,
+    attachment: Option<ChannelAttachment>,
+    words: u64,
+    truncated: bool,
+) -> (Value, KeyedDelivery) {
+    let content_sha256 = crate::job::plan::digest_json(&content);
+    let parts_total = 1u64;
+    let part_key = crate::delivery::delivery_part_key(&delivery_key, 1, 1)
+        .expect("a validated logical key and one part always derive a part key");
+    let intent = json!({
+        "tool": DELIVER_TOOL,
+        "call_id": call_id,
+        "args": {
+            "channel": deliver.channel,
+            "target": deliver.target,
+            "content": content,
+            "attachment": attachment.as_ref().map(|attachment| json!({
+                "media_type": attachment.media_type,
+                "size": attachment.bytes.len() as u64,
+                "sha256": crate::job::artifact::sha256_id(&attachment.bytes),
+                "base64": crate::job::artifact::base64_encode(&attachment.bytes),
+            })),
+            "delivery_key": delivery_key,
+            "content_sha256": content_sha256,
+            "parts_total": parts_total,
+            "parts": [{"index": 1, "delivery_key": part_key}],
+            "words": words,
+            "truncated": truncated,
+        },
+    });
+    let delivery = KeyedDelivery {
+        channel: intent["args"]["channel"]
+            .as_str()
+            .expect("the intent channel is a string")
+            .to_string(),
+        target: intent["args"]["target"].clone(),
+        content: intent["args"]["content"].clone(),
+        attachment,
+        delivery_key,
+        parts_total,
+        words,
+        truncated,
+    };
+    (intent, delivery)
+}
+
+fn prior_delivery_intent<'a>(events: &'a [Event], step: &str, attempt: u32) -> Option<&'a Event> {
+    events.iter().rev().find(|event| {
+        if event.kind != EventKind::ToolCall
+            || event.bytes.get("tool").and_then(Value::as_str) != Some(DELIVER_TOOL)
+        {
+            return false;
+        }
+        let Some(call_id) = event.bytes.get("call_id").and_then(Value::as_str) else {
+            return false;
+        };
+        let Some(rest) = call_id.strip_prefix(DELIVER_CALL_PREFIX) else {
+            return false;
+        };
+        let Some((prior_step, prior_attempt)) = rest.rsplit_once(':') else {
+            return false;
+        };
+        prior_step == step
+            && prior_attempt
+                .parse::<u32>()
+                .is_ok_and(|prior_attempt| prior_attempt < attempt)
+    })
+}
+
+fn committed_delivery(event: &Event, logical_key: &str) -> Result<KeyedDelivery, String> {
+    let args = event
+        .bytes
+        .get("args")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "the committed delivery intent carries no args".to_string())?;
+    let channel = args
+        .get("channel")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "the committed delivery intent names no channel".to_string())?
+        .to_string();
+    let target = args
+        .get("target")
+        .cloned()
+        .ok_or_else(|| "the committed delivery intent names no target".to_string())?;
+    let content = args
+        .get("content")
+        .cloned()
+        .ok_or_else(|| "the committed delivery intent carries no content".to_string())?;
+    let attachment = match args.get("attachment") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let media_type = value
+                .get("media_type")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "the committed attachment names no media_type".to_string())?;
+            if media_type.trim().is_empty() {
+                return Err("the committed attachment media_type is empty".to_string());
+            }
+            let size = value
+                .get("size")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "the committed attachment names no size".to_string())?;
+            let sha256 = value
+                .get("sha256")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "the committed attachment names no sha256".to_string())?;
+            let base64 = value
+                .get("base64")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "the committed attachment carries no bytes".to_string())?;
+            let bytes = crate::job::artifact::base64_decode(base64)
+                .map_err(|error| format!("the committed attachment bytes are invalid: {error}"))?;
+            if bytes.len() as u64 != size {
+                return Err(format!(
+                    "the committed attachment declares {size} bytes but carries {}",
+                    bytes.len()
+                ));
+            }
+            let actual = crate::job::artifact::sha256_id(&bytes);
+            if actual != sha256 {
+                return Err(format!(
+                    "the committed attachment bytes hash to {actual}, not {sha256}"
+                ));
+            }
+            Some(ChannelAttachment {
+                media_type: media_type.to_string(),
+                bytes,
+            })
+        }
+    };
+    let delivery_key = args
+        .get("delivery_key")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "the committed delivery intent carries no delivery_key".to_string())?
+        .to_string();
+    if delivery_key != logical_key {
+        return Err(format!(
+            "the committed delivery key {delivery_key} differs from the derived key {logical_key}"
+        ));
+    }
+    crate::delivery::validate_delivery_key(&delivery_key)?;
+    let content_sha256 = args
+        .get("content_sha256")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "the committed delivery intent carries no content_sha256".to_string())?
+        .to_string();
+    let actual = crate::job::plan::digest_json(&content);
+    if actual != content_sha256 {
+        return Err(format!(
+            "the committed delivery content hashes to {actual}, not {content_sha256}"
+        ));
+    }
+    let parts_total = args.get("parts_total").and_then(Value::as_u64).unwrap_or(1);
+    if parts_total != 1 {
+        return Err(format!(
+            "the committed delivery names {parts_total} parts; the channel owns splitting and the conductor carries one shaped delivery"
+        ));
+    }
+    let expected_part_key = crate::delivery::delivery_part_key(&delivery_key, 1, 1)?;
+    if let Some(parts) = args.get("parts").and_then(Value::as_array) {
+        if parts.len() != 1 {
+            return Err(format!(
+                "the committed delivery records {} parts for a one-part shaped delivery",
+                parts.len()
+            ));
+        }
+        let part = parts
+            .first()
+            .ok_or_else(|| "the committed delivery names no part".to_string())?;
+        if part.get("index").and_then(Value::as_u64) != Some(1)
+            || part.get("delivery_key").and_then(Value::as_str) != Some(expected_part_key.as_str())
+        {
+            return Err("the committed delivery part identity is inconsistent".to_string());
+        }
+    }
+    let words = args
+        .get("words")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| {
+            content
+                .get("text")
+                .and_then(Value::as_str)
+                .map(crate::policy::count_words)
+                .unwrap_or(0)
+        });
+    let truncated = args
+        .get("truncated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Ok(KeyedDelivery {
+        channel,
+        target,
+        content,
+        attachment,
+        delivery_key,
+        parts_total,
+        words,
+        truncated,
+    })
 }
 
 fn delivery_has_fact(events: &[Event], call_id: &str) -> bool {
@@ -2657,7 +4669,16 @@ async fn settle_delivery_from_stream(
     if let Some(receipt) = receipt {
         if let Err(detail) = delivery_receipt_matches(receipt, &call_id, attempt, deliver) {
             let gate = failed_gate(attempt, DELIVERY_CHECK, Some(detail));
-            return settle_step(port, marker, step, attempt, gate, AttemptOutcome::Failed).await;
+            return settle_delivery_attempt(
+                port,
+                marker,
+                step,
+                attempt,
+                events,
+                gate,
+                AttemptOutcome::Failed,
+            )
+            .await;
         }
         let later_error = events.iter().any(|event| {
             event.seq > receipt.seq
@@ -2671,7 +4692,16 @@ async fn settle_delivery_from_stream(
                 DELIVERY_CHECK,
                 Some("an error result followed the receipt".to_string()),
             );
-            return settle_step(port, marker, step, attempt, gate, AttemptOutcome::Failed).await;
+            return settle_delivery_attempt(
+                port,
+                marker,
+                step,
+                attempt,
+                events,
+                gate,
+                AttemptOutcome::Failed,
+            )
+            .await;
         }
         let ok_result = events.iter().any(|event| {
             event.seq > receipt.seq
@@ -2701,7 +4731,16 @@ async fn settle_delivery_from_stream(
             DELIVERY_CHECK,
             Some(format!("receipt at seq {}", receipt.seq)),
         );
-        return settle_step(port, marker, step, attempt, gate, AttemptOutcome::Succeeded).await;
+        return settle_delivery_attempt(
+            port,
+            marker,
+            step,
+            attempt,
+            events,
+            gate,
+            AttemptOutcome::Succeeded,
+        )
+        .await;
     }
 
     if let Some(result) = result {
@@ -2711,11 +4750,12 @@ async fn settle_delivery_from_stream(
                 DELIVERY_CHECK,
                 Some("an ok result without a receipt is not delivery evidence".to_string()),
             );
-            return settle_step(
+            return settle_delivery_attempt(
                 port,
                 marker,
                 step,
                 attempt,
+                events,
                 gate,
                 AttemptOutcome::NeedsOperator,
             )
@@ -2739,7 +4779,7 @@ async fn settle_delivery_from_stream(
                 "delivery disposition: {disposition}; the message may have landed"
             )),
         );
-        return settle_step(port, marker, step, attempt, gate, outcome).await;
+        return settle_delivery_attempt(port, marker, step, attempt, events, gate, outcome).await;
     }
 
     let detail = if intent.is_some() {
@@ -2753,6 +4793,25 @@ async fn settle_delivery_from_stream(
     } else {
         AttemptOutcome::Failed
     };
+    settle_delivery_attempt(port, marker, step, attempt, events, gate, outcome).await
+}
+
+async fn settle_delivery_attempt(
+    port: &Arc<dyn RunPort>,
+    marker: &status::JobMarker,
+    step: &StepPlan,
+    attempt: u32,
+    events: &[Event],
+    gate: GateVerdict,
+    outcome: AttemptOutcome,
+) -> Tick {
+    if outcome != AttemptOutcome::NeedsOperator {
+        return settle_step(port, marker, step, attempt, gate, outcome).await;
+    }
+    let signals = conductor_attempt_signals(events, step, attempt);
+    let (effect, _) = effect_gate_check(step, signals, false);
+    let mut gate = gate;
+    gate.checks.push(effect);
     settle_step(port, marker, step, attempt, gate, outcome).await
 }
 
@@ -2931,8 +4990,20 @@ async fn execute_publish(
         push: publish.push,
         pull_request: publish.pull_request,
     };
-    let result = match deps.publish.publish(request).await {
-        Ok(receipt) => {
+    let result = match tokio::time::timeout(
+        Duration::from_millis(step.timeout_ms),
+        deps.publish.publish(request),
+    )
+    .await
+    {
+        Err(_) => json!({
+            "call_id": call_id,
+            "ok": false,
+            "error": format!("publish exceeded timeout_ms {}", step.timeout_ms),
+            "needs_operator": true,
+            "timed_out": true,
+        }),
+        Ok(Ok(receipt)) => {
             let receipt = publish_receipt_json(&receipt);
             let verdict = publish_receipt_ok(
                 &receipt,
@@ -2948,7 +5019,7 @@ async fn execute_publish(
             }
             result
         }
-        Err(err) => json!({
+        Ok(Err(err)) => json!({
             "call_id": call_id,
             "ok": false,
             "error": err.detail(),
@@ -3000,6 +5071,13 @@ async fn settle_publish(
     let push = publish.is_some_and(|publish| publish.push);
     let pull_request = publish.is_some_and(|publish| publish.pull_request);
     let mut checks = vec![check_publish_ok(result, branch, gates, push, pull_request)];
+    if result.get("timed_out").and_then(Value::as_bool) == Some(true) {
+        checks.push(CheckOutcome {
+            name: TIMEOUT_CHECK.to_string(),
+            passed: false,
+            detail: Some(format!("publish exceeded timeout_ms {}", step.timeout_ms)),
+        });
+    }
     for check in &step.verify {
         if matches!(check, JobCheck::PublishOk) {
             continue;
@@ -3013,6 +5091,18 @@ async fn settle_publish(
         });
     }
     let passed = checks.iter().all(|check| check.passed);
+    let (mut effect, decision) = effect_gate_check(
+        step,
+        EffectSignals {
+            tool_calls: 1,
+            receipt: false,
+        },
+        false,
+    );
+    if passed {
+        effect.passed = true;
+    }
+    checks.push(effect);
     let gate = GateVerdict {
         passed,
         checks,
@@ -3021,7 +5111,8 @@ async fn settle_publish(
     let needs_operator = result
         .get("needs_operator")
         .and_then(Value::as_bool)
-        .unwrap_or(false);
+        .unwrap_or(false)
+        || decision == EffectGate::NeedsOperator;
     let outcome = if passed {
         AttemptOutcome::Succeeded
     } else if needs_operator {
@@ -3380,6 +5471,18 @@ async fn input_block(
 /// Where an artifact lives: the producer session and the seq of the event that
 /// carries it (§12.1).
 fn artifact_ref(events: &[Event], step: &str, name: &str) -> Option<(SessionId, u64, Value)> {
+    let artifact = committed_artifact(events, step, name)?;
+    let reference = artifact.get("ref")?;
+    let producer = reference.get("session")?.as_str()?;
+    let seq = reference.get("seq")?.as_u64()?;
+    Some((
+        SessionId(uuid::Uuid::parse_str(producer).ok()?),
+        seq,
+        artifact,
+    ))
+}
+
+fn committed_artifact(events: &[Event], step: &str, name: &str) -> Option<Value> {
     events.iter().rev().find_map(|event| {
         if event.kind != EventKind::ToolCall {
             return None;
@@ -3394,9 +5497,6 @@ fn artifact_ref(events: &[Event], step: &str, name: &str) -> Option<(SessionId, 
         if artifact.get("name").and_then(Value::as_str) != Some(name) {
             return None;
         }
-        let reference = artifact.get("ref")?;
-        let producer = reference.get("session")?.as_str()?;
-        let seq = reference.get("seq")?.as_u64()?;
         let call_id = event.bytes.get("call_id")?.as_str()?;
         let result = events.iter().find(|result| {
             result.kind == EventKind::ToolResult
@@ -3411,18 +5511,14 @@ fn artifact_ref(events: &[Event], step: &str, name: &str) -> Option<(SessionId, 
         if result.seq <= event.seq {
             return None;
         }
-        Some((
-            SessionId(uuid::Uuid::parse_str(producer).ok()?),
-            seq,
-            artifact.clone(),
-        ))
+        Some(artifact.clone())
     })
 }
 
 /// The frozen ref of one artifact on the run stream (§12.1): the value a
 /// publish carries as `from`.
 pub fn artifact_intent(events: &[Event], step: &str, name: &str) -> Option<Value> {
-    artifact_ref(events, step, name).map(|(_, _, artifact)| artifact)
+    committed_artifact(events, step, name)
 }
 
 fn message_text(event: &Event) -> Option<String> {
@@ -3540,6 +5636,42 @@ mod tests {
     }
 
     #[test]
+    fn committed_delivery_rejects_changed_bytes_and_part_drift() {
+        let plan = plan();
+        let deliver = plan
+            .step("notify")
+            .expect("notify")
+            .deliver()
+            .expect("well formed");
+        let key = job_delivery_key(SessionId(Uuid::from_u128(1)), "notify");
+        let (intent, _) = keyed_delivery_intent(
+            "job:deliver:notify:1",
+            deliver,
+            key.clone(),
+            json!({"text": "hello"}),
+            None,
+            1,
+            false,
+        );
+        let committed = event(1, EventKind::ToolCall, intent.clone());
+        committed_delivery(&committed, &key).expect("the committed bytes match their digest");
+
+        let mut changed = intent;
+        changed["args"]["content"] = json!({"text": "changed"});
+        let changed = event(1, EventKind::ToolCall, changed);
+        assert!(
+            committed_delivery(&changed, &key)
+                .expect_err("changed bytes cannot be replayed")
+                .contains("hashes to")
+        );
+
+        let mut drifted = event(1, EventKind::ToolCall, json!({}));
+        drifted.bytes = committed.bytes.clone();
+        drifted.bytes["args"]["parts_total"] = json!(2);
+        assert!(committed_delivery(&drifted, &key).is_err());
+    }
+
+    #[test]
     fn facts_turn_dispatches_and_deliveries_into_attempts() {
         let plan = plan();
         let dispatches = vec![dispatched("fetch", 1, "vps")];
@@ -3560,6 +5692,57 @@ mod tests {
         assert_eq!(notify.attempts_used(), 1);
         assert_eq!(notify.in_flight, Some(1));
         assert_eq!(notify.outcome(), None);
+    }
+
+    #[test]
+    fn duplicate_dispatch_facts_count_one_attempt() {
+        let plan = plan();
+        let dispatches = vec![dispatched("fetch", 1, "vps"), dispatched("fetch", 1, "vps")];
+        let facts = facts_from(&plan, &dispatches, &[], &[]);
+        let fetch = facts
+            .iter()
+            .find(|known| known.step == "fetch")
+            .expect("a fetch entry");
+        assert_eq!(fetch.in_flight, Some(1));
+        assert_eq!(
+            fetch.attempts_used(),
+            1,
+            "facts are keyed by (step, attempt)"
+        );
+    }
+
+    #[test]
+    fn committed_facts_use_the_first_verdict_and_count_duplicate_records_once() {
+        let plan = plan();
+        let dispatches = vec![dispatched("fetch", 1, "vps"), dispatched("fetch", 1, "vps")];
+        let events = vec![
+            event(
+                1,
+                EventKind::EvidenceVerdict,
+                json!({
+                    "gate": "step:fetch",
+                    "passed": false,
+                    "job": {"step": "fetch", "attempt": 1, "outcome": "failed"}
+                }),
+            ),
+            event(
+                2,
+                EventKind::EvidenceVerdict,
+                json!({
+                    "gate": "step:fetch",
+                    "passed": true,
+                    "job": {"step": "fetch", "attempt": 1, "outcome": "succeeded"}
+                }),
+            ),
+        ];
+        let facts = facts_from_committed(&plan, &dispatches, &[], &events);
+        let fetch = facts
+            .iter()
+            .find(|known| known.step == "fetch")
+            .expect("a fetch entry");
+        assert_eq!(fetch.settled.len(), 1);
+        assert_eq!(fetch.outcome(), Some(AttemptOutcome::Failed));
+        assert_eq!(fetch.in_flight, None);
     }
 
     #[test]
@@ -3627,11 +5810,11 @@ mod tests {
             &[settled("fetch", 1, AttemptOutcome::Failed)],
         );
         assert!(
-            run_halted(&plan, &facts),
+            run_halted(&plan, &facts, &[]),
             "a required step failed with no retry left"
         );
         assert!(
-            !all_steps_decided(&plan, &facts, &[]),
+            !all_steps_decided(&plan, &facts, &[], &[]),
             "the deliver step never ran, so the run is not done"
         );
     }
@@ -3654,8 +5837,11 @@ mod tests {
             &[],
             &[settled("fetch", 1, AttemptOutcome::Failed)],
         );
-        assert!(!run_halted(&plan, &facts), "one retry is still available");
-        assert!(!all_steps_decided(&plan, &facts, &[]));
+        assert!(
+            !run_halted(&plan, &facts, &[]),
+            "one retry is still available"
+        );
+        assert!(!all_steps_decided(&plan, &facts, &[], &[]));
     }
 
     #[test]
@@ -3677,11 +5863,11 @@ mod tests {
             &[settled("fetch", 1, AttemptOutcome::Failed)],
         );
         assert!(
-            !run_halted(&plan, &facts),
+            !run_halted(&plan, &facts, &[]),
             "an optional step never halts the run"
         );
         assert!(
-            all_steps_decided(&plan, &facts, &[]),
+            all_steps_decided(&plan, &facts, &[], &[]),
             "an optional failure is a settled attempt"
         );
     }
@@ -3690,7 +5876,7 @@ mod tests {
     fn all_terminal_is_false_for_a_step_that_never_started() {
         let plan = plan();
         let facts = facts_from(&plan, &[], &[], &[]);
-        assert!(!all_steps_decided(&plan, &facts, &[]));
+        assert!(!all_steps_decided(&plan, &facts, &[], &[]));
     }
 
     #[test]
@@ -3891,6 +6077,66 @@ mod tests {
         assert!(!extra[0].passed, "2048 bytes is above the cap");
         let (_, extra) = declared_checks(&capped, &[]);
         assert!(!extra[0].passed, "an unreported artifact never passes");
+    }
+
+    #[test]
+    fn report_matches_schema_uses_the_final_answer_and_names_each_refusal() {
+        let plan = plan();
+        let mut step = plan.step("fetch").expect("the fetch step").clone();
+        step.output_schema = Some(json!({
+            "type": "object",
+            "required": ["answer"],
+            "properties": {"answer": {"type": "string"}},
+            "additionalProperties": false
+        }));
+        step.verify = vec![JobCheck::FinalMessagePresent, JobCheck::ReportMatchesSchema];
+        let stream = |text: &str| {
+            vec![event(
+                3,
+                EventKind::AssistantMessage,
+                json!({"role": "assistant", "content": {"text": text}}),
+            )]
+        };
+
+        let (_, extra) = declared_checks(&step, &[]);
+        assert_eq!(
+            extra[0].detail.as_deref(),
+            Some("no non-empty final assistant output")
+        );
+
+        let (_, extra) = declared_checks(&step, &stream("1 2"));
+        assert_eq!(extra[0].detail.as_deref(), Some("not a single JSON value"));
+
+        let (_, extra) = declared_checks(&step, &stream(r#"{"answer": 1}"#));
+        assert!(
+            extra[0]
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.starts_with("type: ")),
+            "{:?}",
+            extra[0].detail
+        );
+
+        let (_, extra) = declared_checks(&step, &stream(r#" {"answer": "ok"} "#));
+        assert!(extra.iter().all(|check| check.passed), "{extra:?}");
+
+        let corrected = vec![
+            event(
+                3,
+                EventKind::AssistantMessage,
+                json!({"role": "assistant", "content": {"text": r#"{"answer": "old"}"#}}),
+            ),
+            event(
+                4,
+                EventKind::InputAdmitted,
+                json!({"role": "user", "content": "correct the answer"}),
+            ),
+        ];
+        let (_, extra) = declared_checks(&step, &corrected);
+        assert_eq!(
+            extra[0].detail.as_deref(),
+            Some("no non-empty final assistant output")
+        );
     }
 
     #[test]

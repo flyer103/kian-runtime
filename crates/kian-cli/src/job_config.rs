@@ -21,12 +21,27 @@
 //! the frozen plan back out of its own stream.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::Arc;
 
+use futures::future::BoxFuture;
+use kian_core::model::{InputRow, SessionId};
+use kian_store::EventStore;
 use kian_superagent::job::plan::{
-    JobCheck, JobLimits, JobPlan, StepAction, StepPlan, run_id as job_run_id, run_input_key,
+    JobCheck, JobLimits, JobPlan, StepAction, StepPlan, declared_run_dependency_cycle,
     validate_plan,
 };
-use kian_superagent::job::status::marker_payload;
+use kian_superagent::job::trigger::{
+    EventTriggerDef, JobTrigger, ParentTrigger, ParentTriggerDef, TriggerReference,
+    valid_session_kind,
+};
+use kian_superagent::router::{
+    JobPlanAdmissionRequest, JobPlanAdmissionStore, JobPlanContextCheck, JobPlanContextIssue,
+    JobPlanInboxReceipt, JobPlanSource, RouterJobPlanAdmitter, RouterJobPlanReceipt,
+    RouterJobPlanRequest, admit_job_plan, prepare_job_plan_admission,
+    prepare_job_plan_admission_with_trigger_ref,
+};
+use kian_superagent::rules::RuleMatcher;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -82,7 +97,7 @@ pub struct JobDef {
     pub plan: Vec<StepPlan>,
 }
 
-/// One wall-clock trigger (§7.1a).
+/// One configured trigger (§7.1a).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JobTriggerDef {
@@ -97,14 +112,14 @@ pub struct JobTriggerDef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     /// The cron expression (§7.4 V13: the cron contract's grammar).
-    #[serde(default)]
-    pub expr: String,
-    /// A future event-trigger declaration (refused as phase-unavailable).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub event: Option<Value>,
-    /// A future parent-trigger declaration (refused as phase-unavailable).
+    pub expr: Option<String>,
+    /// A channel or session event trigger.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent: Option<Value>,
+    pub event: Option<EventTriggerDef>,
+    /// A committed source-run verdict trigger.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<ParentTriggerDef>,
     /// The IANA timezone; absent = the host timezone frozen at load.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tz: Option<String>,
@@ -151,7 +166,7 @@ pub struct ResolvedJob {
     pub plan: JobPlan,
     /// `sha256:` + hex of the plan's canonical bytes (§6).
     pub digest: String,
-    /// The schedule ids of this job's triggers, in declaration order.
+    /// The ids of this job's triggers, in declaration order.
     pub triggers: Vec<String>,
 }
 
@@ -187,7 +202,7 @@ pub struct JobAdmission {
     pub session: kian_core::model::SessionId,
     /// The slot token this run occupies.
     pub slot: String,
-    /// `cron` | `manual` | `alert`.
+    /// `cron` | `manual` | `alert` | `parent` | `event`.
     pub trigger: String,
     /// The inbox idempotency key (`kian:job:run:{run_id}`).
     pub key: String,
@@ -202,6 +217,7 @@ pub struct JobAdmission {
 pub struct JobCatalog {
     jobs: BTreeMap<String, ResolvedJob>,
     alerts: BTreeMap<String, Vec<ResolvedAlert>>,
+    triggers: Vec<JobTrigger>,
 }
 
 impl JobCatalog {
@@ -211,7 +227,18 @@ impl JobCatalog {
         jobs: BTreeMap<String, ResolvedJob>,
         alerts: BTreeMap<String, Vec<ResolvedAlert>>,
     ) -> Self {
-        Self { jobs, alerts }
+        Self {
+            jobs,
+            alerts,
+            triggers: Vec::new(),
+        }
+    }
+
+    /// Attach the configured parent/event triggers.
+    #[must_use]
+    pub fn with_triggers(mut self, triggers: Vec<JobTrigger>) -> Self {
+        self.triggers = triggers;
+        self
     }
 
     /// Whether the catalog declares no job (feature-off).
@@ -248,6 +275,11 @@ impl JobCatalog {
         self.alerts.values().flatten()
     }
 
+    /// Every configured parent/event trigger, in declaration order.
+    pub fn triggers(&self) -> &[JobTrigger] {
+        &self.triggers
+    }
+
     /// Everything a trigger needs to admit one run of `job` in
     /// `slot` (§5.2).
     ///
@@ -255,14 +287,51 @@ impl JobCatalog {
     /// stale in-memory catalog must refuse the firing, not invent a plan.
     #[must_use]
     pub fn admission(&self, job: &str, slot: &str, trigger: &str) -> Option<JobAdmission> {
+        self.admission_inner(job, slot, trigger, None)
+    }
+
+    /// The event/parent-triggered admission through the same plan primitive.
+    #[must_use]
+    pub fn admission_with_trigger_ref(
+        &self,
+        job: &str,
+        trigger: &str,
+        trigger_ref: &TriggerReference,
+    ) -> Option<JobAdmission> {
+        self.admission_inner(job, &trigger_ref.slot(), trigger, Some(trigger_ref))
+    }
+
+    fn admission_inner(
+        &self,
+        job: &str,
+        slot: &str,
+        trigger: &str,
+        trigger_ref: Option<&TriggerReference>,
+    ) -> Option<JobAdmission> {
         let resolved = self.jobs.get(job)?;
-        let run_id = job_run_id(job, slot);
+        let no_context = |_: &JobPlan| Vec::<JobPlanContextIssue>::new();
+        let request = JobPlanAdmissionRequest {
+            candidate: resolved.plan.frozen_json(),
+            requested_job: job.to_string(),
+            slot: slot.to_string(),
+            trigger: trigger.to_string(),
+            source: JobPlanSource::Config,
+            selfdev: None,
+            path: "superagent.jobs".to_string(),
+        };
+        let prepared = match trigger_ref {
+            Some(trigger_ref) => {
+                prepare_job_plan_admission_with_trigger_ref(&request, &no_context, trigger_ref)
+            }
+            None => prepare_job_plan_admission(&request, &no_context),
+        }
+        .ok()?;
         Some(JobAdmission {
-            session: run_session_for(job, slot),
-            key: run_input_key(&run_id),
+            session: prepared.session,
+            key: prepared.key,
             content: admission_content(job, slot, trigger),
-            marker: marker_payload(job, slot, trigger, &resolved.plan),
-            run_id,
+            marker: prepared.marker,
+            run_id: prepared.run_id,
             slot: slot.to_string(),
             trigger: trigger.to_string(),
         })
@@ -273,11 +342,6 @@ impl JobCatalog {
     pub fn alert_plan(&self, alert: &ResolvedAlert, facts: &AlertFacts<'_>) -> JobPlan {
         alert_plan(alert, facts)
     }
-}
-
-/// The run session of `job` in `slot` (§6).
-fn run_session_for(job: &str, slot: &str) -> kian_core::model::SessionId {
-    kian_superagent::job::plan::run_session(job, slot)
 }
 
 /// The run's content line (§5.2). Informational only: the conductor derives
@@ -331,6 +395,7 @@ pub fn alert_plan(alert: &ResolvedAlert, facts: &AlertFacts<'_>) -> JobPlan {
         allow_offline: false,
         prefer: Vec::new(),
         depends_on: Vec::new(),
+        depends_on_runs: Vec::new(),
         inputs: Vec::new(),
         produces: None,
         output_schema: None,
@@ -404,6 +469,56 @@ fn is_cron_shaped(id: &str) -> bool {
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
 }
 
+fn parent_job_cycle(triggers: &[JobTrigger], declared: &BTreeSet<&str>) -> Option<Vec<String>> {
+    let mut edges: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for trigger in triggers {
+        let JobTrigger::Parent { job, parent, .. } = trigger else {
+            continue;
+        };
+        if declared.contains(job.as_str()) && declared.contains(parent.job.as_str()) {
+            edges.entry(job).or_default().push(&parent.job);
+        }
+    }
+    fn visit<'a>(
+        node: &'a str,
+        edges: &BTreeMap<&'a str, Vec<&'a str>>,
+        visiting: &mut Vec<&'a str>,
+        done: &mut BTreeSet<&'a str>,
+    ) -> Option<Vec<String>> {
+        if let Some(start) = visiting.iter().position(|candidate| *candidate == node) {
+            let mut cycle: Vec<String> = visiting[start..]
+                .iter()
+                .map(|node| (*node).to_string())
+                .collect();
+            cycle.push(node.to_string());
+            return Some(cycle);
+        }
+        if done.contains(node) {
+            return None;
+        }
+        visiting.push(node);
+        if let Some(next) = edges.get(node) {
+            for child in next {
+                if let Some(cycle) = visit(child, edges, visiting, done) {
+                    return Some(cycle);
+                }
+            }
+        }
+        visiting.pop();
+        done.insert(node);
+        None
+    }
+
+    let mut visiting = Vec::new();
+    let mut done = BTreeSet::new();
+    for node in edges.keys().copied() {
+        if let Some(cycle) = visit(node, &edges, &mut visiting, &mut done) {
+            return Some(cycle);
+        }
+    }
+    None
+}
+
 /// Is `target` a shape a channel adapter accepts (§13.2: an object or a
 /// string, never null/empty)?
 fn is_deliver_target(target: &Value) -> bool {
@@ -456,28 +571,195 @@ fn nonempty_string_field<'a>(target: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|value| !value.trim().is_empty())
 }
 
-/// §7.4 V18: does any prompt or schema carry a secret-shaped literal?
-///
-/// Uses the same redactor the runtime uses for exec output
-/// (`kian_core::secrets::SecretRedactor::patterns_only`), so "looks like a
-/// credential" means exactly what it means everywhere else. Returns the
-/// human-readable location of the first hit.
-fn secret_shaped(plan: &JobPlan) -> Option<String> {
-    let redactor = kian_core::secrets::SecretRedactor::patterns_only();
-    for step in &plan.steps {
-        if let Some(prompt) = step.prompt.as_deref()
-            && redactor.redact(prompt) != prompt
-        {
-            return Some(format!("step `{}` prompt", step.id));
-        }
-        if let Some(schema) = step.output_schema.as_ref() {
-            let text = serde_json::to_string(schema).unwrap_or_default();
-            if redactor.redact(&text) != text {
-                return Some(format!("step `{}` output_schema", step.id));
+/// The config-context half of V16: every deliver target must resolve through
+/// the declared channel registry. The shared admission primitive owns this
+/// callback for config, inline and Router plans.
+#[must_use]
+pub fn job_plan_context_check(
+    channels: BTreeMap<String, ChannelConfig>,
+) -> Arc<JobPlanContextCheck> {
+    Arc::new(move |plan| {
+        let mut issues = Vec::new();
+        for (index, step) in plan.steps.iter().enumerate() {
+            let Some(spec) = step.deliver() else {
+                continue;
+            };
+            if let Some(channel) = channels.get(spec.channel) {
+                if let Err(detail) = validate_channel_target(channel, spec.target) {
+                    issues.push(JobPlanContextIssue {
+                        path: format!("steps[{index}]"),
+                        message: format!(
+                            "target is invalid for channel `{}`: {detail} (V16)",
+                            spec.channel
+                        ),
+                    });
+                }
+            } else {
+                issues.push(JobPlanContextIssue {
+                    path: format!("steps[{index}]"),
+                    message: format!(
+                        "channel `{}` is not declared in superagent.channels (V16)",
+                        spec.channel
+                    ),
+                });
             }
         }
+        issues
+    })
+}
+
+/// The real event-store adapter behind the shared admission primitive.
+pub struct StoreJobAdmission {
+    store: EventStore,
+    wake: Option<Arc<dyn Fn(SessionId) + Send + Sync>>,
+}
+
+impl StoreJobAdmission {
+    /// Wraps the store. `wake` is advisory and runs only after a fresh row.
+    #[must_use]
+    pub fn new(store: EventStore, wake: Option<Arc<dyn Fn(SessionId) + Send + Sync>>) -> Arc<Self> {
+        Arc::new(Self { store, wake })
     }
-    None
+}
+
+impl JobPlanAdmissionStore for StoreJobAdmission {
+    fn read_stream(
+        &self,
+        session: SessionId,
+    ) -> BoxFuture<'static, Result<Vec<kian_core::events::Event>, String>> {
+        let store = self.store.clone();
+        Box::pin(async move {
+            store
+                .rebuild(session)
+                .await
+                .map_err(|error| error.to_string())
+        })
+    }
+
+    fn read_inputs(&self, session: SessionId) -> BoxFuture<'static, Result<Vec<Value>, String>> {
+        let store = self.store.clone();
+        Box::pin(async move {
+            store
+                .input_rows(session)
+                .await
+                .map(|rows| rows.into_iter().map(|row| row.payload).collect())
+                .map_err(|error| error.to_string())
+        })
+    }
+
+    fn admit(
+        &self,
+        session: SessionId,
+        payload: Value,
+        idempotency_key: String,
+    ) -> BoxFuture<'static, Result<JobPlanInboxReceipt, String>> {
+        let store = self.store.clone();
+        Box::pin(async move {
+            let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+            let admitted = store
+                .admit(InputRow {
+                    id: uuid::Uuid::new_v4(),
+                    session,
+                    payload,
+                    admitted_at: now,
+                    eligible_at: now,
+                    idempotency_key: Some(idempotency_key),
+                })
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(JobPlanInboxReceipt {
+                deduplicated: admitted.deduplicated,
+                payload: admitted.input.payload,
+            })
+        })
+    }
+
+    fn wake(&self, session: SessionId) {
+        if let Some(wake) = &self.wake {
+            wake(session);
+        }
+    }
+}
+
+/// Assembly's Router adapter over the one shared admission primitive.
+pub struct StoreJobAdmitter {
+    store: Arc<dyn JobPlanAdmissionStore>,
+    context_check: Arc<JobPlanContextCheck>,
+}
+
+impl StoreJobAdmitter {
+    /// Builds the adapter used by the Router's `run_job` tool.
+    #[must_use]
+    pub fn new(
+        store: Arc<dyn JobPlanAdmissionStore>,
+        context_check: Arc<JobPlanContextCheck>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            store,
+            context_check,
+        })
+    }
+}
+
+impl RouterJobPlanAdmitter for StoreJobAdmitter {
+    fn admit(
+        &self,
+        request: RouterJobPlanRequest,
+    ) -> BoxFuture<'static, Result<RouterJobPlanReceipt, String>> {
+        let store = Arc::clone(&self.store);
+        let context_check = Arc::clone(&self.context_check);
+        Box::pin(async move {
+            let receipt = admit_job_plan(
+                store.as_ref(),
+                JobPlanAdmissionRequest {
+                    candidate: request.plan,
+                    requested_job: request.job,
+                    slot: request.slot,
+                    trigger: TRIGGER_MANUAL.to_string(),
+                    source: JobPlanSource::Router(request.router_session),
+                    selfdev: None,
+                    path: "run_job.plan".to_string(),
+                },
+                context_check.as_ref(),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            Ok(RouterJobPlanReceipt {
+                run_id: receipt.run_id,
+                session: receipt.session,
+                plan_digest: receipt.plan_digest,
+                deduplicated: receipt.deduplicated,
+            })
+        })
+    }
+}
+
+/// Read one inline YAML document. JSON is accepted because it is a YAML
+/// subset. The file is read exactly once and never consulted after admission.
+pub fn read_inline_plan(path: &Path) -> Result<Value, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| format!("--plan {}: read failed: {error}", path.display()))?;
+    let mut documents = serde_yaml::Deserializer::from_str(&text);
+    let Some(document) = documents.next() else {
+        return Err(format!(
+            "--plan {}: an inline plan must contain exactly one YAML document",
+            path.display()
+        ));
+    };
+    let value = serde_yaml::Value::deserialize(document)
+        .map_err(|error| format!("--plan {}: invalid YAML: {error}", path.display()))?;
+    if documents.next().is_some() {
+        return Err(format!(
+            "--plan {}: an inline plan must contain exactly one YAML document",
+            path.display()
+        ));
+    }
+    serde_json::to_value(value).map_err(|error| {
+        format!(
+            "--plan {}: YAML-to-JSON conversion failed: {error}",
+            path.display()
+        )
+    })
 }
 
 impl JobsSection {
@@ -505,6 +787,7 @@ impl JobsSection {
 
         // ---- jobs (§7.2, plan-local rules + the config half) ----
         let mut jobs: BTreeMap<String, ResolvedJob> = BTreeMap::new();
+        let context_check = job_plan_context_check(channels.clone());
         for (i, def) in self.jobs.iter().enumerate() {
             let mut messages: Vec<String> = Vec::new();
             if !kian_core::worker::valid_capability_name(&def.id) {
@@ -520,61 +803,67 @@ impl JobsSection {
             } else if jobs.contains_key(&def.id) {
                 messages.push("duplicate job id (V2: a job id is unique)".to_string());
             }
-            let plan = JobPlan {
-                id: def.id.clone(),
-                limits: def.limits.clone(),
-                steps: def.plan.clone(),
-            };
-            messages.extend(validate_plan(&plan).into_iter().map(|v| v.to_string()));
-            for step in &plan.steps {
-                let Some(spec) = step.deliver() else {
-                    continue;
-                };
-                if let Some(channel) = channels.get(spec.channel) {
-                    if let Err(detail) = validate_channel_target(channel, spec.target) {
-                        messages.push(format!(
-                            "step `{}`: target is invalid for channel `{}`: {detail} (V16)",
-                            step.id, spec.channel
-                        ));
-                    }
-                } else {
-                    messages.push(format!(
-                        "step `{}`: channel `{}` is not declared in superagent.channels (V16)",
-                        step.id, spec.channel
-                    ));
+            let candidate = serde_json::json!({
+                "id": def.id,
+                "limits": def.limits,
+                "steps": def.plan,
+            });
+            let prepared = prepare_job_plan_admission(
+                &JobPlanAdmissionRequest {
+                    candidate,
+                    requested_job: def.id.clone(),
+                    slot: "<slot>".to_string(),
+                    trigger: TRIGGER_CRON.to_string(),
+                    source: JobPlanSource::Config,
+                    selfdev: None,
+                    path: "plan".to_string(),
+                },
+                context_check.as_ref(),
+            );
+            let prepared = match prepared {
+                Ok(prepared) => Some(prepared),
+                Err(error) => {
+                    messages.push(error.to_string());
+                    None
                 }
-            }
-            if let Some(where_) = secret_shaped(&plan) {
-                messages.push(format!(
-                    "{where_} carries a secret-shaped literal (V18): a plan is config, and                      config never holds credentials"
-                ));
-            }
+            };
             let before = errors.len();
             errors.extend(
                 messages
                     .into_iter()
                     .map(|m| format!("superagent.jobs.jobs[{i}] `{}`: {m}", def.id)),
             );
-            if errors.len() == before {
+            if errors.len() == before
+                && let Some(prepared) = prepared
+            {
                 jobs.insert(
                     def.id.clone(),
                     ResolvedJob {
                         id: def.id.clone(),
-                        digest: plan.digest(),
-                        plan,
+                        digest: prepared.plan_digest,
+                        plan: prepared.plan,
                         triggers: Vec::new(),
                     },
                 );
             }
         }
+        if errors.is_empty()
+            && let Some(cycle) = declared_run_dependency_cycle(
+                jobs.iter()
+                    .map(|(job, resolved)| (job.as_str(), &resolved.plan)),
+            )
+        {
+            errors.push(format!(
+                "superagent.jobs.jobs: run-dependency cycle {} (V38)",
+                cycle.join(" -> ")
+            ));
+        }
 
-        // ---- triggers (§7.1a: lowered, never a second scheduler) ----
+        // ---- triggers (§7.1a: cron lowered; parent/event coordinated) ----
         let mut schedules: Vec<CronRuntimeSchedule> = Vec::new();
         let mut seen: BTreeSet<String> = taken.clone();
-        let mut trigger_counts: BTreeMap<&str, usize> = BTreeMap::new();
-        for trigger in &self.triggers {
-            *trigger_counts.entry(trigger.job.as_str()).or_default() += 1;
-        }
+        let mut job_triggers: Vec<JobTrigger> = Vec::new();
+        let mut cron_jobs: BTreeSet<&str> = BTreeSet::new();
         for (i, def) in self.triggers.iter().enumerate() {
             let mut messages: Vec<String> = Vec::new();
             if !jobs.contains_key(&def.job) {
@@ -583,106 +872,298 @@ impl JobsSection {
                     def.job
                 ));
             }
-            if trigger_counts.get(def.job.as_str()).copied().unwrap_or(0) > 1 {
-                messages.push(
-                    "a job declares at most one trigger in v1; exactly one trigger schedule (V15)"
-                        .to_string(),
-                );
-            }
-            let schedule_id = def.id.clone().unwrap_or_else(|| def.job.clone());
-            if !is_cron_shaped(&schedule_id) {
+            let trigger_id = def.id.clone().unwrap_or_else(|| def.job.clone());
+            let duplicate = !seen.insert(trigger_id.clone());
+            if !is_cron_shaped(&trigger_id) {
                 messages.push(format!(
-                    "id `{schedule_id}` must match [a-z0-9][a-z0-9_-]{{0,63}} and key the durable cursor (V1) — set an explicit `id:` when the job id itself is not schedule-shaped"
+                    "id `{trigger_id}` must match [a-z0-9][a-z0-9_-]{{0,63}} and key the durable cursor (V1) — set an explicit `id:` when the job id itself is not schedule-shaped"
                 ));
-            } else if !seen.insert(schedule_id.clone()) {
+            } else if duplicate {
                 messages.push(format!(
-                    "duplicate schedule id `{schedule_id}` (V2: a trigger id is unique                      across superagent.jobs.triggers and superagent.cron.schedules)"
+                    "duplicate trigger id `{trigger_id}` (V37); a trigger id is unique across superagent.jobs.triggers and superagent.cron.schedules"
                 ));
-            } else if channels.contains_key(&schedule_id) {
+            } else if channels.contains_key(&trigger_id) {
                 messages.push(format!(
-                    "id `{schedule_id}` collides with a declared channel name (V2)"
+                    "id `{trigger_id}` collides with a declared channel name (V2)"
                 ));
             }
-            let (tz, tz_name) = match def.tz.as_deref() {
-                None => (host_tz, host_name.clone()),
-                Some(raw) => {
-                    let name = raw.trim();
-                    if name.is_empty() {
+            let kind = def.kind.as_deref().map(str::trim).unwrap_or(TRIGGER_CRON);
+            let enabled = def.enabled.unwrap_or(true);
+            let mut resolved_trigger = None;
+            match kind {
+                TRIGGER_CRON => {
+                    if !cron_jobs.insert(def.job.as_str()) {
                         messages.push(
-                            "tz must be non-empty when set (omit the key to freeze the host                              timezone)"
+                            "a job declares at most one cron trigger (V15)".to_string(),
+                        );
+                    }
+                    if def.event.is_some() {
+                        messages.push(
+                            "event is refused on a cron trigger (V13: source-discriminated trigger)"
                                 .to_string(),
                         );
-                        (host_tz, host_name.clone())
-                    } else {
-                        match kian_cron::parse_timezone(name) {
-                            Ok(tz) => (tz, name.to_string()),
-                            Err(e) => {
-                                messages.push(format!("tz `{name}` does not resolve: {e}"));
+                    }
+                    if def.parent.is_some() {
+                        messages.push(
+                            "parent is refused on a cron trigger (V13: source-discriminated trigger)"
+                                .to_string(),
+                        );
+                    }
+                    let (tz, tz_name) = match def.tz.as_deref() {
+                        None => (host_tz, host_name.clone()),
+                        Some(raw) => {
+                            let name = raw.trim();
+                            if name.is_empty() {
+                                messages.push(
+                                    "tz must be non-empty when set (omit the key to freeze the host timezone)"
+                                        .to_string(),
+                                );
                                 (host_tz, host_name.clone())
+                            } else {
+                                match kian_cron::parse_timezone(name) {
+                                    Ok(tz) => (tz, name.to_string()),
+                                    Err(e) => {
+                                        messages.push(format!("tz `{name}` does not resolve: {e}"));
+                                        (host_tz, host_name.clone())
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    let expr = match def.expr.as_deref() {
+                        None => {
+                            messages.push("cron trigger requires expr (V13)".to_string());
+                            None
+                        }
+                        Some(raw_expr) => match kian_cron::CronExpr::parse(raw_expr) {
+                            Ok(expr) => match expr.next_fire_after(&tz, now) {
+                                Ok(_) => Some(expr),
+                                Err(e) => {
+                                    messages.push(format!(
+                                        "expr `{}` yields no fire time within the {} day horizon: {e}",
+                                        raw_expr.trim(),
+                                        kian_cron::MAX_SCAN_DAYS
+                                    ));
+                                    None
+                                }
+                            },
+                            Err(e) => {
+                                messages.push(format!(
+                                    "expr `{}` is invalid: {e}",
+                                    raw_expr.trim()
+                                ));
+                                None
+                            }
+                        },
+                    };
+                    let overlap = def.overlap.unwrap_or_default();
+                    if overlap != CronOverlap::Skip {
+                        messages.push(
+                            "overlap: only `skip` is implemented in v1; one run per slot (V15)"
+                                .to_string(),
+                        );
+                    }
+                    let catch_up = match def.catch_up.unwrap_or_default() {
+                        CronCatchUpDef::Latest => kian_cron::CatchUp::Latest,
+                        CronCatchUpDef::Skip => kian_cron::CatchUp::Skip,
+                    };
+                    let coalesce_ms = def.coalesce_ms.unwrap_or(DEFAULT_CRON_COALESCE_MS);
+                    if coalesce_ms == 0 {
+                        messages.push("coalesce_ms must be > 0".to_string());
+                    }
+                    let max_concurrent =
+                        def.max_concurrent.unwrap_or(DEFAULT_CRON_MAX_CONCURRENT);
+                    if max_concurrent != 1 {
+                        messages.push(format!(
+                            "max_concurrent must be 1 in v1; found {max_concurrent} (V15)"
+                        ));
+                    }
+                    if let Some(expr) = expr {
+                        resolved_trigger = Some((
+                            Some(CronRuntimeSchedule {
+                                id: trigger_id.clone(),
+                                expr,
+                                tz,
+                                tz_name,
+                                enabled,
+                                target: CronTarget::Job {
+                                    job: def.job.clone(),
+                                },
+                                prompt: admission_content(
+                                    &def.job,
+                                    "<slot>",
+                                    TRIGGER_CRON,
+                                ),
+                                overlap,
+                                catch_up,
+                                coalesce_ms,
+                                max_concurrent,
+                                timeout_ms: DEFAULT_CRON_TIMEOUT_MS,
+                                worktree: None,
+                                defer: crate::defer::DeferPolicy::Immediate,
+                            }),
+                            None,
+                        ));
+                    }
+                }
+                "parent" => {
+                    for (present, field) in [
+                        (def.expr.is_some(), "expr"),
+                        (def.tz.is_some(), "tz"),
+                        (def.catch_up.is_some(), "catch_up"),
+                        (def.overlap.is_some(), "overlap"),
+                        (def.coalesce_ms.is_some(), "coalesce_ms"),
+                        (def.max_concurrent.is_some(), "max_concurrent"),
+                        (def.event.is_some(), "event"),
+                    ] {
+                        if present {
+                            messages.push(format!(
+                                "{field} is cron/source-exclusive and is refused on a parent trigger (V37)"
+                            ));
+                        }
+                    }
+                    match &def.parent {
+                        None => messages
+                            .push("parent trigger requires parent {job, outcomes} (V37)".to_string()),
+                        Some(parent) => {
+                            if !jobs.contains_key(&parent.job) {
+                                messages.push(format!(
+                                    "parent.job `{}` is not declared in superagent.jobs.jobs (V37)",
+                                    parent.job
+                                ));
+                            }
+                            if parent.job == def.job {
+                                messages.push(
+                                    "parent.job may not equal the target job (V37)".to_string(),
+                                );
+                            }
+                            if parent.job.starts_with("alert.") {
+                                messages.push(
+                                    "parent.job may not use the reserved `alert.` prefix (V37)"
+                                        .to_string(),
+                                );
+                            }
+                            if parent.outcomes.is_empty() {
+                                messages.push(
+                                    "parent.outcomes must be non-empty (V37)".to_string(),
+                                );
+                            }
+                            let mut outcomes = BTreeSet::new();
+                            for outcome in &parent.outcomes {
+                                if !outcomes.insert(*outcome) {
+                                    messages.push(format!(
+                                        "parent.outcomes contains duplicate `{}` (V37)",
+                                        outcome.as_str()
+                                    ));
+                                }
+                            }
+                            resolved_trigger = Some((
+                                None,
+                                Some(JobTrigger::Parent {
+                                    id: trigger_id.clone(),
+                                    job: def.job.clone(),
+                                    parent: ParentTrigger {
+                                        job: parent.job.clone(),
+                                        outcomes: parent.outcomes.clone(),
+                                    },
+                                    enabled,
+                                }),
+                            ));
+                        }
+                    }
+                }
+                "event" => {
+                    for (present, field) in [
+                        (def.expr.is_some(), "expr"),
+                        (def.tz.is_some(), "tz"),
+                        (def.catch_up.is_some(), "catch_up"),
+                        (def.overlap.is_some(), "overlap"),
+                        (def.coalesce_ms.is_some(), "coalesce_ms"),
+                        (def.max_concurrent.is_some(), "max_concurrent"),
+                        (def.parent.is_some(), "parent"),
+                    ] {
+                        if present {
+                            messages.push(format!(
+                                "{field} is cron/source-exclusive and is refused on an event trigger (V37)"
+                            ));
+                        }
+                    }
+                    match &def.event {
+                        None => {
+                            messages.push("event trigger requires event {source} (V37)".to_string())
+                        }
+                        Some(EventTriggerDef::Channel {
+                            channel,
+                            matcher,
+                        }) => {
+                            if channel.trim().is_empty() || !channels.contains_key(channel) {
+                                messages.push(format!(
+                                    "event.channel `{channel}` is not declared in superagent.channels (V37)"
+                                ));
+                            }
+                            match matcher {
+                                RuleMatcher::Mentions(token) if token.trim().is_empty() => messages
+                                    .push(
+                                        "event.match.mentions must be non-empty (V37)".to_string(),
+                                    ),
+                                RuleMatcher::Topic(topic) if topic.trim().is_empty() => messages
+                                    .push("event.match.topic must be non-empty (V37)".to_string()),
+                                _ => {}
+                            }
+                            resolved_trigger = Some((
+                                None,
+                                Some(JobTrigger::Channel {
+                                    id: trigger_id.clone(),
+                                    job: def.job.clone(),
+                                    channel: channel.clone(),
+                                    matcher: matcher.clone(),
+                                    enabled,
+                                }),
+                            ));
+                        }
+                        Some(EventTriggerDef::Session { session, kinds }) => {
+                            let parsed = uuid::Uuid::parse_str(session);
+                            if parsed.is_err() {
+                                messages.push(format!(
+                                    "event.session `{session}` is not an exact session UUID (V37)"
+                                ));
+                            }
+                            if kinds.is_empty() {
+                                messages.push(
+                                    "event.kinds must be non-empty (V37)".to_string(),
+                                );
+                            }
+                            let mut seen_kinds = BTreeSet::new();
+                            for kind in kinds {
+                                if !valid_session_kind(kind) {
+                                    messages.push(format!(
+                                        "event.kind `{kind}` is not an existing durable event kind (V37)"
+                                    ));
+                                }
+                                if !seen_kinds.insert(kind) {
+                                    messages.push(format!(
+                                        "event.kinds contains duplicate `{kind}` (V37)"
+                                    ));
+                                }
+                            }
+                            if let Ok(session) = parsed {
+                                resolved_trigger = Some((
+                                    None,
+                                    Some(JobTrigger::Session {
+                                        id: trigger_id.clone(),
+                                        job: def.job.clone(),
+                                        session: SessionId(session),
+                                        kinds: kinds.clone(),
+                                        enabled,
+                                    }),
+                                ));
                             }
                         }
                     }
                 }
-            };
-            let kind = def.kind.as_deref().map(str::trim).unwrap_or(TRIGGER_CRON);
-            let later_phase = match kind {
-                TRIGGER_CRON => def.event.is_some() || def.parent.is_some(),
-                "event" => true,
-                "parent" => true,
-                other => {
-                    messages.push(format!(
-                        "trigger kind `{other}` is not recognized; v1 accepts cron only (V13)"
-                    ));
-                    false
-                }
-            };
-            if later_phase {
-                messages.push(
-                    "phase_unavailable: event and parent triggers are not available in v1 (V30)"
-                        .to_string(),
-                );
-            }
-            let is_cron = kind == TRIGGER_CRON && !later_phase;
-            let expr = if is_cron {
-                match kian_cron::CronExpr::parse(&def.expr) {
-                    Ok(expr) => match expr.next_fire_after(&tz, now) {
-                        Ok(_) => Some(expr),
-                        Err(e) => {
-                            messages.push(format!(
-                                "expr `{}` yields no fire time within the {} day horizon: {e}",
-                                def.expr.trim(),
-                                kian_cron::MAX_SCAN_DAYS
-                            ));
-                            None
-                        }
-                    },
-                    Err(e) => {
-                        messages.push(format!("expr `{}` is invalid: {e}", def.expr.trim()));
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-            let overlap = def.overlap.unwrap_or_default();
-            if overlap != CronOverlap::Skip {
-                messages.push(
-                    "overlap: only `skip` is implemented in v1; one run per slot (V15)".to_string(),
-                );
-            }
-            let catch_up = match def.catch_up.unwrap_or_default() {
-                CronCatchUpDef::Latest => kian_cron::CatchUp::Latest,
-                CronCatchUpDef::Skip => kian_cron::CatchUp::Skip,
-            };
-            let coalesce_ms = def.coalesce_ms.unwrap_or(DEFAULT_CRON_COALESCE_MS);
-            if coalesce_ms == 0 {
-                messages.push("coalesce_ms must be > 0".to_string());
-            }
-            let max_concurrent = def.max_concurrent.unwrap_or(DEFAULT_CRON_MAX_CONCURRENT);
-            if max_concurrent != 1 {
-                messages.push(format!(
-                    "max_concurrent must be 1 in v1; found {max_concurrent} (V15)"
-                ));
+                other => messages.push(format!(
+                    "trigger kind `{other}` is not recognized; configured kinds are cron, parent and event (V13/V37)"
+                )),
             }
             let before = errors.len();
             errors.extend(
@@ -691,34 +1172,29 @@ impl JobsSection {
                     .map(|m| format!("superagent.jobs.triggers[{i}] `{}`: {m}", def.job)),
             );
             if errors.len() == before
-                && let Some(expr) = expr
+                && let Some((schedule, trigger)) = resolved_trigger
             {
-                schedules.push(CronRuntimeSchedule {
-                    id: schedule_id.clone(),
-                    expr,
-                    tz,
-                    tz_name,
-                    enabled: def.enabled.unwrap_or(true),
-                    target: CronTarget::Job {
-                        job: def.job.clone(),
-                    },
-                    prompt: admission_content(&def.job, "<slot>", TRIGGER_CRON),
-                    overlap,
-                    catch_up,
-                    coalesce_ms,
-                    max_concurrent,
-                    timeout_ms: DEFAULT_CRON_TIMEOUT_MS,
-                    worktree: None,
-                    defer: crate::defer::DeferPolicy::Immediate,
-                });
+                if let Some(schedule) = schedule {
+                    schedules.push(schedule);
+                }
+                if let Some(trigger) = trigger {
+                    job_triggers.push(trigger);
+                }
                 if let Some(job) = jobs.get_mut(&def.job) {
-                    job.triggers.push(schedule_id);
+                    job.triggers.push(trigger_id);
                 }
             }
         }
 
+        let declared = self.jobs.iter().map(|job| job.id.as_str()).collect();
+        if let Some(cycle) = parent_job_cycle(&job_triggers, &declared) {
+            errors.push(format!(
+                "superagent.jobs.triggers: parent-job cycle {} (V37)",
+                cycle.join(" -> ")
+            ));
+        }
+
         // ---- alerts (§13.3: an independent channel, never a chain) ----
-        let declared: BTreeSet<&str> = self.jobs.iter().map(|j| j.id.as_str()).collect();
         let mut alerts: BTreeMap<String, Vec<ResolvedAlert>> = BTreeMap::new();
         let mut alert_ids = BTreeSet::new();
         let mut alerted_jobs = BTreeSet::new();
@@ -799,7 +1275,7 @@ impl JobsSection {
         }
         Ok(ResolvedJobs {
             schedules,
-            catalog: JobCatalog::new(jobs, alerts),
+            catalog: JobCatalog::new(jobs, alerts).with_triggers(job_triggers),
         })
     }
 }
@@ -932,7 +1408,8 @@ triggers:
     expr: "0 18 * * *"
 "#;
         let text = error_text(resolve(yaml));
-        assert!(text.contains("duplicate schedule id"), "{text}");
+        assert!(text.contains("duplicate trigger id"), "{text}");
+        assert!(text.contains("(V37)"), "{text}");
         assert!(text.contains("superagent.jobs.triggers[1]"), "{text}");
     }
 
@@ -1001,7 +1478,7 @@ triggers:
             Err(ConfigError::Invalid(text)) => text,
             Err(other) => panic!("{other:?}"),
         };
-        assert!(text.contains("duplicate schedule id"), "{text}");
+        assert!(text.contains("duplicate trigger id"), "{text}");
         assert!(text.contains("superagent.cron.schedules"), "{text}");
     }
 
@@ -1337,42 +1814,262 @@ triggers:
     }
 
     #[test]
-    fn v30_refuses_event_and_parent_triggers() {
-        for trigger in [
-            "    kind: event\n",
-            "    parent: {job: digest}\n",
-            "    event: {topic: news}\n",
+    fn v37_resolves_parent_channel_and_session_triggers() {
+        let yaml = r#"
+jobs:
+  - id: digest
+    plan: [{id: fetch, prompt: gather}]
+  - id: notify
+    plan: [{id: send, prompt: notify}]
+  - id: review
+    plan: [{id: inspect, prompt: review}]
+  - id: follow
+    plan: [{id: observe, prompt: follow}]
+triggers:
+  - id: digest-morning
+    job: digest
+    kind: cron
+    expr: "0 9 * * *"
+  - id: notify-parent
+    job: notify
+    kind: parent
+    parent:
+      job: digest
+      outcomes: [succeeded, failed]
+  - id: review-main
+    job: review
+    kind: event
+    event:
+      source: channel
+      channel: mail
+      match: {topic: main}
+  - id: follow-digest
+    job: follow
+    kind: event
+    enabled: false
+    event:
+      source: session
+      session: "99be60b5-c4d7-52ec-8563-6de7b8697856"
+      kinds: [evidence/verdict, session/ended]
+"#;
+        let resolved = resolve(yaml).expect("all trigger sources resolve");
+        assert_eq!(resolved.schedules.len(), 1);
+        assert_eq!(resolved.catalog.triggers().len(), 3);
+        assert!(matches!(
+            &resolved.catalog.triggers()[0],
+            JobTrigger::Parent { id, enabled: true, .. } if id == "notify-parent"
+        ));
+        assert!(matches!(
+            &resolved.catalog.triggers()[1],
+            JobTrigger::Channel { id, .. } if id == "review-main"
+        ));
+        assert!(matches!(
+            &resolved.catalog.triggers()[2],
+            JobTrigger::Session { id, enabled: false, .. } if id == "follow-digest"
+        ));
+        assert_eq!(
+            resolved.catalog.job("digest").unwrap().triggers,
+            vec!["digest-morning".to_string()]
+        );
+    }
+
+    #[test]
+    fn v37_refuses_cron_fields_on_parent_and_event_triggers() {
+        for field in [
+            "expr: \"0 9 * * *\"",
+            "tz: UTC",
+            "catch_up: latest",
+            "overlap: skip",
+            "coalesce_ms: 1000",
+            "max_concurrent: 1",
         ] {
             let yaml = format!(
                 r#"
 jobs:
   - id: digest
-    plan:
-      - id: fetch
-        prompt: gather
+    plan: [{{id: fetch, prompt: gather}}]
+  - id: notify
+    plan: [{{id: send, prompt: notify}}]
 triggers:
-  - id: digest-future
-    job: digest
-{trigger}"#
+  - id: notify-parent
+    job: notify
+    kind: parent
+    {field}
+    parent: {{job: digest, outcomes: [succeeded]}}
+"#
             );
             let text = error_text(resolve(&yaml));
-            assert!(text.contains("phase_unavailable"), "{text}");
-            assert!(text.contains("(V30)"), "{text}");
+            assert!(text.contains("cron/source-exclusive"), "{text}");
+            assert!(text.contains("(V37)"), "{text}");
         }
+    }
 
+    #[test]
+    fn v37_refuses_invalid_sources_and_parent_cycles() {
+        let self_parent = r#"
+jobs:
+  - id: digest
+    plan: [{id: fetch, prompt: gather}]
+triggers:
+  - id: self
+    job: digest
+    kind: parent
+    parent: {job: digest, outcomes: [succeeded]}
+"#;
+        assert!(error_text(resolve(self_parent)).contains("(V37)"));
+
+        let cycle = r#"
+jobs:
+  - id: one
+    plan: [{id: run, prompt: one}]
+  - id: two
+    plan: [{id: run, prompt: two}]
+triggers:
+  - id: one-parent
+    job: one
+    kind: parent
+    parent: {job: two, outcomes: [succeeded]}
+  - id: two-parent
+    job: two
+    kind: parent
+    parent: {job: one, outcomes: [succeeded]}
+"#;
+        let text = error_text(resolve(cycle));
+        assert!(text.contains("parent-job cycle"), "{text}");
+
+        let bad_session = r#"
+jobs:
+  - id: follow
+    plan: [{id: observe, prompt: follow}]
+triggers:
+  - id: follow-one
+    job: follow
+    kind: event
+    event:
+      source: session
+      session: not-a-uuid
+      kinds: [evidence/verdict, evidence/verdict, future/kind]
+"#;
+        let text = error_text(resolve(bad_session));
+        assert!(text.contains("exact session UUID"), "{text}");
+        assert!(text.contains("duplicate"), "{text}");
+        assert!(
+            text.contains("not an existing durable event kind"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn v38_refuses_declared_run_dependency_cycles() {
+        let cycle = r#"
+jobs:
+  - id: one
+    plan:
+      - id: run
+        prompt: one
+        depends_on_runs:
+          - {job: two, slot: manual:T1, step: run}
+  - id: two
+    plan:
+      - id: run
+        prompt: two
+        depends_on_runs:
+          - {job: one, slot: manual:T1, step: run}
+"#;
+        let text = error_text(resolve(cycle));
+        assert!(text.contains("run-dependency cycle"), "{text}");
+        assert!(text.contains("(V38)"), "{text}");
+
+        let historical = r#"
+jobs:
+  - id: consumer
+    plan:
+      - id: run
+        prompt: consume
+        depends_on_runs:
+          - {job: past-job, slot: manual:T0, step: run}
+"#;
+        assert!(resolve(historical).is_ok());
+    }
+
+    #[test]
+    fn v37_trigger_ids_are_unique_across_schedules_and_sources() {
+        let yaml = r#"
+jobs:
+  - id: digest
+    plan: [{id: fetch, prompt: gather}]
+  - id: notify
+    plan: [{id: send, prompt: notify}]
+triggers:
+  - id: shared
+    job: digest
+    expr: "0 9 * * *"
+  - id: shared
+    job: notify
+    kind: parent
+    parent: {job: digest, outcomes: [failed]}
+"#;
+        assert!(error_text(resolve(yaml)).contains("duplicate trigger id"));
+    }
+
+    #[test]
+    fn parent_outcomes_and_event_shapes_are_closed() {
+        let empty = r#"
+jobs:
+  - id: digest
+    plan: [{id: fetch, prompt: gather}]
+  - id: notify
+    plan: [{id: send, prompt: notify}]
+triggers:
+  - id: notify-parent
+    job: notify
+    kind: parent
+    parent: {job: digest, outcomes: []}
+"#;
+        assert!(error_text(resolve(empty)).contains("non-empty"));
+
+        let duplicate = empty.replace("outcomes: []", "outcomes: [failed, failed]");
+        assert!(error_text(resolve(&duplicate)).contains("duplicate"));
+
+        let unknown_matcher = r#"
+jobs:
+  - id: review
+    plan: [{id: inspect, prompt: review}]
+triggers:
+  - id: review-main
+    job: review
+    kind: event
+    event:
+      source: channel
+      channel: mail
+      match: {contains: main}
+"#;
+        assert!(serde_yaml::from_str::<JobsSection>(unknown_matcher).is_err());
+    }
+
+    #[test]
+    fn output_schema_is_accepted_at_config_load() {
         let report = r#"
 jobs:
   - id: digest
     plan:
       - id: fetch
         prompt: gather
-        verify:
-          - check: report_matches_schema
-            schema: {type: object}
+        output_schema:
+          type: object
+          properties:
+            answer: {type: string}
 "#;
-        let error = serde_yaml::from_str::<JobsSection>(report)
-            .expect_err("the P2 schema check is not declarable in v1");
-        assert!(error.to_string().contains("phase_unavailable"), "{error}");
+        let resolved = resolve(report).expect("structured output is available");
+        let job = resolved.catalog.job("digest").expect("the resolved job");
+        assert_eq!(
+            job.plan.steps[0]
+                .verify
+                .iter()
+                .map(kian_superagent::job::plan::JobCheck::name)
+                .collect::<Vec<_>>(),
+            vec!["final_message_present", "report_matches_schema"]
+        );
     }
 
     #[test]

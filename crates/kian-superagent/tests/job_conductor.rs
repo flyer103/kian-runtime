@@ -21,18 +21,26 @@ use std::sync::{Arc, Mutex};
 use futures::StreamExt;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
+use kian_core::control::{EffectAssumption, EffectAssumptionIntent};
 use kian_core::events::{EndReason, Event, EventKind, SCHEMA_VERSION};
 use kian_core::model::{Epoch, SessionId};
-use kian_core::seams::{ChannelError, LoopDriver, LoopOutcome, SendReceipt};
+use kian_core::seams::{ChannelAttachment, ChannelError, LoopDriver, LoopOutcome, SendReceipt};
 use kian_orchestrator::WakeOutcome;
 use kian_superagent::directory::{
     MemberState, MemberView, WorkerDirectoryError, WorkerDirectoryPort,
 };
 use kian_superagent::job::alert::AlertSpec;
+use kian_superagent::job::artifact::{
+    ArtifactBlobError, ArtifactBlobMetadata, ArtifactBlobPort, ArtifactBlobRef, ArtifactBlobStat,
+};
 use kian_superagent::job::conduct::{
-    AlertPort, Clock, DeliverPort, GateReceipt, JOB_FAILED_REASON, JOB_FINISHED_STOP_REASON,
-    JobDeps, JobLoopDriver, PublishError, PublishPort, PublishReceipt, PublishRequest,
-    PublishTargets, PullRequestReceipt, PushReceipt, RunPort, check_publish_ok,
+    AlertPort, ChildCancelOutcome, ChildCancelPort, ChildCancelRequest, Clock, DeliverPort,
+    GateReceipt, JOB_FAILED_REASON, JOB_FINISHED_STOP_REASON, JobDeps, JobLoopDriver, PublishError,
+    PublishPort, PublishReceipt, PublishRequest, PublishTargets, PullRequestReceipt, PushReceipt,
+    RunPort, check_publish_ok,
+};
+use kian_superagent::job::dependency::{
+    RunLookupError, RunLookupPort, RunSnapshot, RunVerdictFact, StepVerdictFact,
 };
 use kian_superagent::job::outcome::AttemptOutcome;
 use kian_superagent::job::plan::{self, JobPlan};
@@ -112,12 +120,23 @@ struct World {
     admits: Mutex<Vec<(SessionId, Value, Option<String>)>>,
     admit_keys: Mutex<BTreeSet<String>>,
     sends: Mutex<Vec<(String, Value, Value)>>,
+    delivery_keys: Mutex<Vec<String>>,
+    keyed_receipts: Mutex<BTreeMap<String, SendReceipt>>,
+    supports_delivery_idempotency: AtomicBool,
+    supports_media: AtomicBool,
+    attachments: Mutex<Vec<Option<ChannelAttachment>>>,
     alerts: Mutex<Vec<(SessionId, Value, String)>>,
     alert_keys: Mutex<BTreeSet<String>>,
+    cancels: Mutex<Vec<(ChildCancelRequest, bool)>>,
+    cancel_keys: Mutex<BTreeSet<String>>,
+    cancel_failures: Mutex<usize>,
     deliver_error: Mutex<Option<ChannelError>>,
     publish_behavior: Mutex<PublishBehavior>,
     publish_requests: Mutex<Vec<PublishRequest>>,
     inputs: Mutex<Vec<Value>>,
+    lookup_runs: Mutex<BTreeMap<String, RunSnapshot>>,
+    lookup_errors: Mutex<BTreeMap<String, RunLookupError>>,
+    lookup_hangs: AtomicBool,
     interrupt_requested: AtomicBool,
     emit_failures: Mutex<BTreeMap<String, usize>>,
     clock: Mutex<u64>,
@@ -131,12 +150,23 @@ impl World {
             admits: Mutex::new(Vec::new()),
             admit_keys: Mutex::new(BTreeSet::new()),
             sends: Mutex::new(Vec::new()),
+            delivery_keys: Mutex::new(Vec::new()),
+            keyed_receipts: Mutex::new(BTreeMap::new()),
+            supports_delivery_idempotency: AtomicBool::new(true),
+            supports_media: AtomicBool::new(true),
+            attachments: Mutex::new(Vec::new()),
             alerts: Mutex::new(Vec::new()),
             alert_keys: Mutex::new(BTreeSet::new()),
+            cancels: Mutex::new(Vec::new()),
+            cancel_keys: Mutex::new(BTreeSet::new()),
+            cancel_failures: Mutex::new(0),
             deliver_error: Mutex::new(None),
             publish_behavior: Mutex::new(PublishBehavior::Commit),
             publish_requests: Mutex::new(Vec::new()),
             inputs: Mutex::new(Vec::new()),
+            lookup_runs: Mutex::new(BTreeMap::new()),
+            lookup_errors: Mutex::new(BTreeMap::new()),
+            lookup_hangs: AtomicBool::new(false),
             interrupt_requested: AtomicBool::new(false),
             emit_failures: Mutex::new(BTreeMap::new()),
             clock: Mutex::new(1_700_000_000_000),
@@ -258,6 +288,40 @@ impl WorkerStreamsPort for FakeStreams {
     }
 }
 
+struct FakeRunLookup(Arc<World>);
+
+impl RunLookupPort for FakeRunLookup {
+    fn lookup(
+        &self,
+        job: String,
+        slot: String,
+    ) -> BoxFuture<'static, Result<Option<RunSnapshot>, RunLookupError>> {
+        let world = Arc::clone(&self.0);
+        Box::pin(async move {
+            if world.lookup_hangs.load(Ordering::Acquire) {
+                return std::future::pending().await;
+            }
+            let key = plan::run_id(&job, &slot);
+            if let Some(error) = world
+                .lookup_errors
+                .lock()
+                .map_err(|error| RunLookupError::Unreadable(error.to_string()))?
+                .get(&key)
+                .cloned()
+            {
+                return Err(error);
+            }
+            let run = world
+                .lookup_runs
+                .lock()
+                .map_err(|error| RunLookupError::Unreadable(error.to_string()))?
+                .get(&key)
+                .cloned();
+            Ok(run)
+        })
+    }
+}
+
 struct FakeDirectory(Vec<MemberView>);
 
 impl WorkerDirectoryPort for FakeDirectory {
@@ -304,6 +368,14 @@ impl BindingAdmissionPort for AlwaysBound {
 struct FakeDeliver(Arc<World>);
 
 impl DeliverPort for FakeDeliver {
+    fn supports_delivery_idempotency(&self, _channel: &str) -> bool {
+        self.0.supports_delivery_idempotency.load(Ordering::Acquire)
+    }
+
+    fn supports_media(&self, _channel: &str, media_type: &str) -> bool {
+        self.0.supports_media.load(Ordering::Acquire) && !media_type.trim().is_empty()
+    }
+
     fn send(
         &self,
         channel: &str,
@@ -318,6 +390,11 @@ impl DeliverPort for FakeDeliver {
                 .lock()
                 .map_err(|error| ChannelError::Unavailable(error.to_string()))?
                 .push((channel, target, content));
+            world
+                .attachments
+                .lock()
+                .map_err(|error| ChannelError::Unavailable(error.to_string()))?
+                .push(None);
             let injected = world
                 .deliver_error
                 .lock()
@@ -330,6 +407,119 @@ impl DeliverPort for FakeDeliver {
                     ts_ms: world.now_ms(),
                 }),
             }
+        })
+    }
+
+    fn send_keyed(
+        &self,
+        channel: &str,
+        target: Value,
+        content: Value,
+        delivery_key: String,
+    ) -> BoxFuture<'static, Result<SendReceipt, ChannelError>> {
+        let world = Arc::clone(&self.0);
+        let channel = channel.to_string();
+        Box::pin(async move {
+            world
+                .sends
+                .lock()
+                .map_err(|error| ChannelError::Unavailable(error.to_string()))?
+                .push((channel, target, content));
+            world
+                .delivery_keys
+                .lock()
+                .map_err(|error| ChannelError::Unavailable(error.to_string()))?
+                .push(delivery_key.clone());
+            world
+                .attachments
+                .lock()
+                .map_err(|error| ChannelError::Unavailable(error.to_string()))?
+                .push(None);
+            if let Some(receipt) = world
+                .keyed_receipts
+                .lock()
+                .map_err(|error| ChannelError::Unavailable(error.to_string()))?
+                .get(&delivery_key)
+                .cloned()
+            {
+                return Ok(receipt);
+            }
+            let injected = world
+                .deliver_error
+                .lock()
+                .map_err(|error| ChannelError::Unavailable(error.to_string()))?
+                .take();
+            match injected {
+                Some(error) => Err(error),
+                None => {
+                    let receipt = SendReceipt {
+                        message_id: "mock-1".to_string(),
+                        ts_ms: world.now_ms(),
+                    };
+                    world
+                        .keyed_receipts
+                        .lock()
+                        .map_err(|error| ChannelError::Unavailable(error.to_string()))?
+                        .insert(delivery_key, receipt.clone());
+                    Ok(receipt)
+                }
+            }
+        })
+    }
+
+    fn send_keyed_media(
+        &self,
+        channel: &str,
+        target: Value,
+        content: Value,
+        delivery_key: String,
+        attachment: ChannelAttachment,
+    ) -> BoxFuture<'static, Result<SendReceipt, ChannelError>> {
+        let world = Arc::clone(&self.0);
+        let channel = channel.to_string();
+        Box::pin(async move {
+            world
+                .sends
+                .lock()
+                .map_err(|error| ChannelError::Unavailable(error.to_string()))?
+                .push((channel, target, content));
+            world
+                .delivery_keys
+                .lock()
+                .map_err(|error| ChannelError::Unavailable(error.to_string()))?
+                .push(delivery_key.clone());
+            world
+                .attachments
+                .lock()
+                .map_err(|error| ChannelError::Unavailable(error.to_string()))?
+                .push(Some(attachment));
+            if let Some(receipt) = world
+                .keyed_receipts
+                .lock()
+                .map_err(|error| ChannelError::Unavailable(error.to_string()))?
+                .get(&delivery_key)
+                .cloned()
+            {
+                return Ok(receipt);
+            }
+            if let Some(error) = world
+                .deliver_error
+                .lock()
+                .map_err(|error| ChannelError::Unavailable(error.to_string()))?
+                .take()
+            {
+                return Err(error);
+            }
+            let receipt = SendReceipt {
+                message_id: "mock-media-1".to_string(),
+                ts_ms: world.now_ms(),
+            };
+            world
+                .keyed_receipts
+                .lock()
+                .map_err(|error| ChannelError::Unavailable(error.to_string()))?
+                .insert(delivery_key, receipt.clone());
+            Ok(receipt)
         })
     }
 }
@@ -382,6 +572,96 @@ impl Clock for FakeClock {
     }
 }
 
+struct FakeCancelPort(Arc<World>);
+
+impl ChildCancelPort for FakeCancelPort {
+    fn cancel(
+        &self,
+        request: ChildCancelRequest,
+    ) -> BoxFuture<'static, Result<ChildCancelOutcome, String>> {
+        let world = Arc::clone(&self.0);
+        Box::pin(async move {
+            let verdict_before = world.run_events().iter().any(|event| {
+                event.kind == EventKind::EvidenceVerdict
+                    && event
+                        .bytes
+                        .get("job")
+                        .and_then(|job| job.get("step"))
+                        .and_then(Value::as_str)
+                        == Some(request.step.as_str())
+                    && event
+                        .bytes
+                        .get("job")
+                        .and_then(|job| job.get("attempt"))
+                        .and_then(Value::as_u64)
+                        == Some(u64::from(request.attempt))
+            });
+            world
+                .cancels
+                .lock()
+                .map_err(|error| error.to_string())?
+                .push((request.clone(), verdict_before));
+            let mut failures = world
+                .cancel_failures
+                .lock()
+                .map_err(|error| error.to_string())?;
+            if *failures > 0 {
+                *failures -= 1;
+                return Err("injected ambiguous cancel admission".to_string());
+            }
+            drop(failures);
+
+            let child = world
+                .children
+                .lock()
+                .map_err(|error| error.to_string())?
+                .get(&request.child)
+                .cloned();
+            let Some(child) = child else {
+                return Ok(ChildCancelOutcome::SatisfiedNoChild);
+            };
+            if !child
+                .iter()
+                .any(|event| event.kind == EventKind::InputAdmitted)
+            {
+                return Ok(ChildCancelOutcome::SatisfiedNoChild);
+            }
+            if child
+                .iter()
+                .rev()
+                .find_map(|event| match event.kind {
+                    EventKind::SessionEnded { reason } => Some(reason),
+                    _ => None,
+                })
+                .is_some_and(|reason| {
+                    matches!(
+                        reason,
+                        EndReason::Completed | EndReason::Cancelled | EndReason::Rotated
+                    )
+                })
+            {
+                return Ok(ChildCancelOutcome::AlreadyTerminal);
+            }
+            let key = kian_core::control::InterruptIntent::job_child_cancel_idempotency_key(
+                &request.run,
+                &request.step,
+                request.attempt,
+                request.target_epoch,
+            );
+            let first = world
+                .cancel_keys
+                .lock()
+                .map_err(|error| error.to_string())?
+                .insert(key);
+            Ok(if first {
+                ChildCancelOutcome::Accepted
+            } else {
+                ChildCancelOutcome::Deduplicated
+            })
+        })
+    }
+}
+
 struct CaptureInbox(Arc<World>);
 
 impl InboxWriter for CaptureInbox {
@@ -421,6 +701,7 @@ impl InboxWriter for CaptureInbox {
 
 struct Harness {
     world: Arc<World>,
+    blobs: Arc<TestBlobs>,
     run: SessionId,
     deps: Arc<JobDeps>,
     driver: JobLoopDriver<RunCtx>,
@@ -489,7 +770,11 @@ fn harness_for(
         Arc::new(FakeAlerts(Arc::clone(&world))),
         Arc::new(FakeClock(Arc::clone(&world))),
     )
-    .with_publish(Arc::new(FakePublish(Arc::clone(&world))));
+    .with_publish(Arc::new(FakePublish(Arc::clone(&world))))
+    .with_child_cancel(Arc::new(FakeCancelPort(Arc::clone(&world))))
+    .with_run_lookup(Arc::new(FakeRunLookup(Arc::clone(&world))));
+    let blobs = TestBlobs::new();
+    deps = deps.with_artifact_blobs(Arc::clone(&blobs) as Arc<dyn ArtifactBlobPort>);
     // A test tick does not need the production park cadence; the bounds are
     // still bounded (floor <= ceiling), which is what clamp_wait requires.
     deps.tick_floor_ms = 1;
@@ -501,9 +786,90 @@ fn harness_for(
     );
     Harness {
         world,
+        blobs,
         run,
         deps,
         driver,
+    }
+}
+
+struct TestBlobs {
+    blobs: Mutex<BTreeMap<String, (String, Vec<u8>)>>,
+    reads: std::sync::atomic::AtomicUsize,
+    fail: AtomicBool,
+}
+
+impl TestBlobs {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            blobs: Mutex::new(BTreeMap::new()),
+            reads: std::sync::atomic::AtomicUsize::new(0),
+            fail: AtomicBool::new(false),
+        })
+    }
+
+    fn insert(&self, id: &str, media_type: &str, bytes: &[u8]) {
+        self.blobs
+            .lock()
+            .expect("test blobs")
+            .insert(id.to_string(), (media_type.to_string(), bytes.to_vec()));
+    }
+
+    fn remove(&self, id: &str) {
+        self.blobs.lock().expect("test blobs").remove(id);
+    }
+}
+
+impl ArtifactBlobPort for TestBlobs {
+    fn put(
+        &self,
+        bytes: Vec<u8>,
+        media_type: String,
+    ) -> BoxFuture<'static, Result<ArtifactBlobRef, ArtifactBlobError>> {
+        let id = kian_superagent::job::artifact::sha256_id(&bytes);
+        self.insert(&id, &media_type, &bytes);
+        let size = bytes.len() as u64;
+        Box::pin(async move {
+            Ok(ArtifactBlobRef {
+                artifact: ArtifactBlobMetadata {
+                    id,
+                    size,
+                    media_type,
+                },
+            })
+        })
+    }
+
+    fn stat(
+        &self,
+        id: String,
+    ) -> BoxFuture<'static, Result<Option<ArtifactBlobStat>, ArtifactBlobError>> {
+        let stat = self
+            .blobs
+            .lock()
+            .expect("test blobs")
+            .get(&id)
+            .map(|(_, bytes)| ArtifactBlobStat {
+                id,
+                size: bytes.len() as u64,
+            });
+        Box::pin(async move { Ok(stat) })
+    }
+
+    fn read(&self, id: String) -> BoxFuture<'static, Result<Option<Vec<u8>>, ArtifactBlobError>> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        if self.fail.load(Ordering::Acquire) {
+            return Box::pin(async {
+                Err(ArtifactBlobError::Io("injected unreadable blob".into()))
+            });
+        }
+        let bytes = self
+            .blobs
+            .lock()
+            .expect("test blobs")
+            .get(&id)
+            .map(|(_, bytes)| bytes.clone());
+        Box::pin(async move { Ok(bytes) })
     }
 }
 
@@ -604,6 +970,260 @@ fn proposal_plan() -> JobPlan {
     .expect("a valid proposal plan")
 }
 
+fn binary_plan(max_bytes: u64) -> JobPlan {
+    serde_json::from_value(json!({
+        "id": JOB,
+        "steps": [{
+            "id": "report",
+            "prompt": "publish the report bytes",
+            "produces": {
+                "name": "report",
+                "media": "binary",
+                "max_bytes": max_bytes,
+                "selector": {"tool": "artifact_put", "artifact_name": "report"}
+            },
+            "verify": [
+                {"check": "final_message_present"},
+                {"check": "artifact_within_cap", "name": "report"}
+            ]
+        }]
+    }))
+    .expect("a valid binary plan")
+}
+
+fn binary_deliver_plan() -> JobPlan {
+    serde_json::from_value(json!({
+        "id": JOB,
+        "steps": [
+            {
+                "id": "report",
+                "prompt": "publish the report bytes",
+                "produces": {
+                    "name": "report",
+                    "media": "binary",
+                    "max_bytes": 1024,
+                    "selector": {"tool": "artifact_put", "artifact_name": "report"}
+                }
+            },
+            {
+                "id": "notify",
+                "action": "deliver",
+                "depends_on": ["report"],
+                "channel": "mock-im",
+                "target": {"handle": "owner"},
+                "content": {"from_artifact": {"step": "report", "name": "report"}},
+                "verify": [{
+                    "check": "delivery_receipt",
+                    "channel": "mock-im",
+                    "target": {"handle": "owner"}
+                }]
+            }
+        ]
+    }))
+    .expect("a valid binary delivery plan")
+}
+
+fn binary_receipt(name: &str, id: &str, size: u64, media_type: &str) -> Value {
+    json!({
+        "name": name,
+        "artifact": {
+            "id": id,
+            "size": size,
+            "media_type": media_type,
+        }
+    })
+}
+
+fn binary_child(child: SessionId, receipts: &[(&str, &str, &str, u64, &str)]) -> Vec<Event> {
+    let now = 1_700_000_000_100;
+    let mut events = vec![event(
+        child,
+        1,
+        EventKind::InputAdmitted,
+        json!({"role": "user", "content": "do the step"}),
+        now,
+    )];
+    let mut seq = 2;
+    for (call_id, tool, name, size, media_type) in receipts {
+        events.push(event(
+            child,
+            seq,
+            EventKind::ToolCall,
+            json!({
+                "role": "assistant",
+                "content": {"id": call_id, "name": tool, "arguments": {}}
+            }),
+            now + seq,
+        ));
+        let id = kian_superagent::job::artifact::sha256_id(b"binary-report");
+        events.push(event(
+            child,
+            seq + 1,
+            EventKind::ToolResult,
+            json!({
+                "role": "tool",
+                "content": {
+                    "call_id": call_id,
+                    "output": binary_receipt(name, &id, *size, media_type),
+                    "is_error": false,
+                }
+            }),
+            now + seq + 1,
+        ));
+        seq += 2;
+    }
+    events.push(event(
+        child,
+        seq,
+        EventKind::AssistantMessage,
+        json!({"role": "assistant", "content": {"text": "report ready"}}),
+        now + seq,
+    ));
+    events.push(event(
+        child,
+        seq + 1,
+        EventKind::SessionEnded {
+            reason: EndReason::Completed,
+        },
+        json!({}),
+        now + seq + 1,
+    ));
+    events
+}
+
+async fn settle_binary(
+    harness: &Harness,
+    child: impl FnOnce(SessionId) -> Vec<Event>,
+) -> Vec<Event> {
+    let mut stream = harness.driver.drive(context(harness));
+    assert!(matches!(
+        next_outcome(&mut stream).await,
+        LoopOutcome::TurnDone
+    ));
+    let child_id = dispatched_child(harness);
+    harness
+        .world
+        .children
+        .lock()
+        .expect("children")
+        .insert(child_id, child(child_id));
+    for _ in 0..10 {
+        if status::verdicts(&harness.world.run_events())
+            .iter()
+            .any(|verdict| verdict.step == "report")
+        {
+            break;
+        }
+        let outcome = next_outcome(&mut stream).await;
+        assert!(!matches!(outcome, LoopOutcome::SoftFailed { .. }));
+    }
+    harness.world.run_events()
+}
+
+async fn tick_until_verdict(harness: &Harness, step: &str) -> Vec<Event> {
+    for _ in 0..8 {
+        let _ = fresh_tick(harness).await;
+        let events = harness.world.run_events();
+        if status::verdicts(&events)
+            .iter()
+            .any(|verdict| verdict.step == step)
+        {
+            return events;
+        }
+    }
+    panic!("step {step} never settled");
+}
+
+fn structured_plan() -> JobPlan {
+    serde_json::from_value(json!({
+        "id": JOB,
+        "steps": [{
+            "id": "report",
+            "prompt": "report a value",
+            "requires": ["net.unrestricted"],
+            "produces": {"name": "report", "max_bytes": 4096},
+            "output_schema": {
+                "type": "object",
+                "required": ["value", "answer"],
+                "properties": {
+                    "value": {"type": "integer"},
+                    "answer": {"type": "string"}
+                },
+                "additionalProperties": false
+            }
+        }]
+    }))
+    .expect("a valid structured-output plan")
+}
+
+fn structured_child(child: SessionId, text: Option<&str>, ended: EndReason) -> Vec<Event> {
+    let now = 1_700_000_000_100;
+    let mut events = vec![event(
+        child,
+        1,
+        EventKind::InputAdmitted,
+        json!({"role": "user", "content": "report a value"}),
+        now,
+    )];
+    if let Some(text) = text {
+        events.push(event(
+            child,
+            2,
+            EventKind::AssistantMessage,
+            json!({"role": "assistant", "content": {"text": text}}),
+            now + 1,
+        ));
+    }
+    events.push(event(
+        child,
+        events.len() as u64 + 1,
+        EventKind::SessionEnded { reason: ended },
+        json!({}),
+        now + 2,
+    ));
+    events
+}
+
+async fn settle_structured(
+    text: Option<&str>,
+    ended: EndReason,
+) -> (JobPlan, Vec<Event>, Vec<Event>) {
+    let job = structured_plan();
+    let harness = harness_for(
+        job.clone(),
+        vec![online(WORKER, &["net.unrestricted"])],
+        None,
+    );
+    let first = fresh_tick(&harness).await;
+    assert!(
+        matches!(first, LoopOutcome::TurnDone),
+        "{first:?} {:?}",
+        harness.world.run_events()
+    );
+    let child = dispatched_child(&harness);
+    harness
+        .world
+        .children
+        .lock()
+        .expect("children")
+        .insert(child, structured_child(child, text, ended));
+    for _ in 0..4 {
+        if !status::verdicts(&harness.world.run_events()).is_empty() {
+            break;
+        }
+        assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    }
+    let child_events = harness
+        .world
+        .children
+        .lock()
+        .expect("children")
+        .get(&child)
+        .cloned()
+        .expect("the child stream");
+    (job, harness.world.run_events(), child_events)
+}
+
 const PUBLISH_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 const PUBLISH_CALL: &str = "job:publish:publish:1";
 
@@ -613,6 +1233,7 @@ const PUBLISH_CALL: &str = "job:publish:publish:1";
 enum PublishBehavior {
     Commit,
     Occupied,
+    Hang,
 }
 
 struct FakePublish(Arc<World>);
@@ -671,6 +1292,7 @@ impl PublishPort for FakePublish {
                     "the worktree {} already exists",
                     request.worktree
                 ))),
+                PublishBehavior::Hang => std::future::pending().await,
             }
         })
     }
@@ -746,6 +1368,84 @@ fn retrying_agent_plan(timeout_ms: u64, defer_budget_ms: u64) -> JobPlan {
     .expect("a valid retrying plan")
 }
 
+fn cross_run_agent_plan(defer_budget_ms: u64, retries: u8) -> JobPlan {
+    serde_json::from_value(json!({
+        "id": JOB,
+        "limits": {
+            "deadline_ms": 60_000,
+            "defer_budget_ms": defer_budget_ms,
+            "max_parallel": 2
+        },
+        "steps": [{
+            "id": "consume",
+            "prompt": "consume the exact upstream result",
+            "retries": retries,
+            "depends_on_runs": [{
+                "job": "upstream",
+                "slot": "manual:UP",
+                "step": "main"
+            }],
+            "verify": [{"check": "final_message_present"}]
+        }, {
+            "id": "notify",
+            "action": "deliver",
+            "channel": "mock-im",
+            "target": {"handle": "owner"},
+            "content": {"text": "independent"},
+            "verify": [{
+                "check": "delivery_receipt",
+                "channel": "mock-im",
+                "target": {"handle": "owner"}
+            }]
+        }]
+    }))
+    .expect("a valid cross-run plan")
+}
+
+fn seed_upstream(
+    harness: &Harness,
+    run_outcome: kian_superagent::job::outcome::RunOutcome,
+    step_outcome: AttemptOutcome,
+) {
+    let upstream_plan: JobPlan = serde_json::from_value(json!({
+        "id": "upstream",
+        "steps": [{
+            "id": "main",
+            "prompt": "upstream",
+            "verify": [{"check": "final_message_present"}]
+        }]
+    }))
+    .expect("valid upstream plan");
+    let marker = status::parse_marker(&status::marker_payload(
+        "upstream",
+        "manual:UP",
+        "manual",
+        &upstream_plan,
+    ))
+    .expect("upstream marker");
+    harness
+        .world
+        .lookup_runs
+        .lock()
+        .expect("lookup runs")
+        .insert(
+            plan::run_id("upstream", "manual:UP"),
+            RunSnapshot {
+                session: plan::run_session("upstream", "manual:UP"),
+                run_verdict: Some(RunVerdictFact {
+                    outcome: run_outcome,
+                    plan_digest: marker.plan_digest.clone(),
+                }),
+                marker,
+                step_verdicts: vec![StepVerdictFact {
+                    step: "main".to_string(),
+                    attempt: 1,
+                    outcome: Some(step_outcome),
+                }],
+            },
+        );
+}
+
 fn deliver_only_plan(optional: bool) -> JobPlan {
     serde_json::from_value(json!({
         "id": JOB,
@@ -768,6 +1468,32 @@ fn deliver_only_plan(optional: bool) -> JobPlan {
     .expect("a valid deliver-only plan")
 }
 
+fn artifact_deliver_plan() -> JobPlan {
+    serde_json::from_value(json!({
+        "id": JOB,
+        "limits": {"deadline_ms": 60_000},
+        "steps": [{
+            "id": "fetch",
+            "prompt": "fetch",
+            "produces": {"name": "news", "max_bytes": 4096},
+            "verify": [{"check": "final_message_present"}]
+        }, {
+            "id": "notify",
+            "action": "deliver",
+            "depends_on": ["fetch"],
+            "channel": "mock-im",
+            "target": {"handle": "owner"},
+            "content": {"from_artifact": {"step": "fetch", "name": "news"}},
+            "verify": [{
+                "check": "delivery_receipt",
+                "channel": "mock-im",
+                "target": {"handle": "owner"}
+            }]
+        }]
+    }))
+    .expect("a valid artifact delivery plan")
+}
+
 fn deadline_agent_plan(effect: &str) -> JobPlan {
     serde_json::from_value(json!({
         "id": JOB,
@@ -781,6 +1507,50 @@ fn deadline_agent_plan(effect: &str) -> JobPlan {
         }]
     }))
     .expect("a valid deadline plan")
+}
+
+fn effect_hold_plan() -> JobPlan {
+    serde_json::from_value(json!({
+        "id": JOB,
+        "limits": {"deadline_ms": 60_000},
+        "steps": [{
+            "id": "publish",
+            "prompt": "write exactly once",
+            "timeout_ms": 10_000,
+            "effect": "write",
+            "verify": [{"check": "final_message_present"}]
+        }]
+    }))
+    .expect("a valid write plan")
+}
+
+fn interrupted_write_child(child: SessionId) -> Vec<Event> {
+    let now = 1_700_000_000_100;
+    vec![
+        event(
+            child,
+            1,
+            EventKind::InputAdmitted,
+            json!({"role": "user", "content": "write"}),
+            now,
+        ),
+        event(
+            child,
+            2,
+            EventKind::ToolCall,
+            json!({"call_id": "write-1", "tool": "write", "args": {}}),
+            now + 1,
+        ),
+        event(
+            child,
+            3,
+            EventKind::SessionEnded {
+                reason: EndReason::Interrupted,
+            },
+            json!({}),
+            now + 2,
+        ),
+    ]
 }
 
 /// The child's committed stream for a proposal: one final answer, no tool round.
@@ -917,6 +1687,96 @@ async fn a_run_dispatches_settles_delivers_and_ends_with_one_verdict() {
 }
 
 #[tokio::test]
+async fn a_keyed_delivery_intent_records_the_logical_key_part_and_exact_bytes() {
+    let harness = harness_for(deliver_only_plan(false), Vec::new(), None);
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+
+    let call_id = "job:deliver:notify:1";
+    let expected_key = format!("job:deliver:{}:notify", harness.run.0);
+    let events = harness.world.run_events();
+    let intent = events
+        .iter()
+        .find(|event| {
+            event.kind == EventKind::ToolCall
+                && event.bytes.get("call_id").and_then(Value::as_str) == Some(call_id)
+        })
+        .expect("the committed delivery intent");
+    let args = &intent.bytes["args"];
+    assert_eq!(args["channel"], "mock-im");
+    assert_eq!(args["target"], json!({"handle": "owner"}));
+    assert_eq!(args["content"], json!({"text": "hello"}));
+    assert_eq!(args["delivery_key"], expected_key);
+    assert_eq!(args["content_sha256"], plan::digest_json(&args["content"]));
+    assert_eq!(args["parts_total"], 1);
+    assert_eq!(args["parts"][0]["index"], 1);
+    assert_eq!(args["parts"][0]["delivery_key"], expected_key);
+
+    assert_eq!(
+        harness
+            .world
+            .delivery_keys
+            .lock()
+            .expect("delivery keys")
+            .clone(),
+        vec![expected_key.clone()]
+    );
+    let receipt = events
+        .iter()
+        .find(|event| {
+            event.kind == EventKind::ChannelDelivered
+                && event.bytes.get("call_id").and_then(Value::as_str) == Some(call_id)
+        })
+        .expect("one keyed delivery receipt");
+    assert_eq!(receipt.bytes["detail"]["delivery_key"], expected_key);
+}
+
+#[tokio::test]
+async fn an_incapable_adapter_refuses_before_intent_or_send_and_never_retries() {
+    let mut plan = deliver_only_plan(false);
+    plan.steps[0].retries = 1;
+    let harness = harness_for(plan, Vec::new(), None);
+    harness
+        .world
+        .supports_delivery_idempotency
+        .store(false, Ordering::Release);
+
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    let events = harness.world.run_events();
+    assert!(!events.iter().any(|event| {
+        event.kind == EventKind::ToolCall
+            && event.bytes.get("tool").and_then(Value::as_str) == Some("reply")
+    }));
+    assert!(
+        harness.world.sends.lock().expect("sends").is_empty(),
+        "refusal happens before the adapter is called"
+    );
+    let verdict = status::verdicts(&events)[0].clone();
+    assert_eq!(verdict.outcome, Some(AttemptOutcome::Failed));
+    let payload = events
+        .iter()
+        .find(|event| {
+            event.kind == EventKind::EvidenceVerdict
+                && event.bytes.get("gate").and_then(Value::as_str) == Some("step:notify")
+        })
+        .expect("the refusal verdict");
+    assert_eq!(
+        payload.bytes["checks"][0]["name"],
+        "delivery_key_unsupported"
+    );
+    assert_eq!(
+        payload.bytes["checks"][0]["detail"],
+        "delivery_key_unsupported"
+    );
+
+    assert!(matches!(
+        fresh_tick(&harness).await,
+        LoopOutcome::SoftFailed { .. }
+    ));
+    assert_eq!(status::verdicts(&harness.world.run_events()).len(), 1);
+    assert!(harness.world.sends.lock().expect("sends").is_empty());
+}
+
+#[tokio::test]
 async fn an_empty_candidate_set_fails_the_step_at_once_and_creates_no_child() {
     let harness = harness(Vec::new(), None);
     let mut stream = harness.driver.drive(context(&harness));
@@ -971,7 +1831,210 @@ async fn an_empty_candidate_set_fails_the_step_at_once_and_creates_no_child() {
 }
 
 #[tokio::test]
-async fn a_failed_delivery_fails_the_run_and_admits_exactly_one_alert() {
+async fn a_delivery_continuation_reuses_committed_artifact_bytes_without_reading_it() {
+    let harness = harness_for(
+        artifact_deliver_plan(),
+        vec![online(WORKER, &["net.unrestricted"])],
+        Some(ChannelError::Timeout),
+    );
+    let mut stream = harness.driver.drive(context(&harness));
+    assert!(matches!(
+        next_outcome(&mut stream).await,
+        LoopOutcome::TurnDone
+    ));
+    let child = dispatched_child(&harness);
+    harness
+        .world
+        .children
+        .lock()
+        .expect("children")
+        .insert(child, child_stream(child, EndReason::Completed));
+
+    for _ in 0..4 {
+        assert!(matches!(
+            next_outcome(&mut stream).await,
+            LoopOutcome::TurnDone
+        ));
+        if status::verdicts(&harness.world.run_events())
+            .iter()
+            .any(|verdict| verdict.step == "notify")
+        {
+            break;
+        }
+    }
+    assert!(matches!(
+        fresh_tick(&harness).await,
+        LoopOutcome::SoftFailed { .. }
+    ));
+
+    let first_events = harness.world.run_events();
+    let first_intent = first_events
+        .iter()
+        .find(|event| {
+            event.kind == EventKind::ToolCall
+                && event.bytes.get("call_id").and_then(Value::as_str)
+                    == Some("job:deliver:notify:1")
+        })
+        .expect("first delivery intent");
+    let committed_args = first_intent.bytes["args"].clone();
+    assert_eq!(
+        committed_args["content"],
+        json!({"text": "here is the news"})
+    );
+
+    harness
+        .world
+        .children
+        .lock()
+        .expect("children")
+        .remove(&child);
+    push_event(
+        &harness,
+        EventKind::SessionEnded {
+            reason: EndReason::Failed,
+        },
+        json!({}),
+    );
+    push_assumption_for(&harness, "notify", 1);
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+
+    let events = harness.world.run_events();
+    let intents: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event.kind == EventKind::ToolCall
+                && event.bytes.get("tool").and_then(Value::as_str) == Some("reply")
+        })
+        .collect();
+    assert_eq!(intents.len(), 2);
+    assert_eq!(intents[0].bytes["args"], committed_args);
+    assert_eq!(intents[1].bytes["args"], committed_args);
+    assert_eq!(intents[0].bytes["call_id"], "job:deliver:notify:1");
+    assert_eq!(intents[1].bytes["call_id"], "job:deliver:notify:2");
+    let keys = harness
+        .world
+        .delivery_keys
+        .lock()
+        .expect("delivery keys")
+        .clone();
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[0], keys[1]);
+}
+
+#[tokio::test]
+async fn a_not_started_retry_reuses_the_committed_key_and_bytes() {
+    let mut plan = deliver_only_plan(false);
+    plan.steps[0].retries = 1;
+    let harness = harness_for(
+        plan,
+        Vec::new(),
+        Some(ChannelError::Unavailable("not admitted".to_string())),
+    );
+
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    let first_events = harness.world.run_events();
+    let first_intent = first_events
+        .iter()
+        .find(|event| {
+            event.kind == EventKind::ToolCall
+                && event.bytes.get("call_id").and_then(Value::as_str)
+                    == Some("job:deliver:notify:1")
+        })
+        .expect("first delivery intent");
+    let committed_args = first_intent.bytes["args"].clone();
+    assert_eq!(
+        status::verdicts(&first_events)[0].outcome,
+        Some(AttemptOutcome::Failed)
+    );
+
+    *harness.world.clock.lock().expect("clock") += 3_000;
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+
+    let events = harness.world.run_events();
+    let second = events
+        .iter()
+        .find(|event| {
+            event.kind == EventKind::ToolCall
+                && event.bytes.get("call_id").and_then(Value::as_str)
+                    == Some("job:deliver:notify:2")
+        })
+        .expect("second delivery intent");
+    assert_eq!(second.bytes["args"], committed_args);
+    let keys = harness
+        .world
+        .delivery_keys
+        .lock()
+        .expect("delivery keys")
+        .clone();
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[0], keys[1]);
+}
+
+#[tokio::test]
+async fn a_repeated_keyed_delivery_produces_one_receipt_and_one_native_send() {
+    let harness = harness_for(deliver_only_plan(false), Vec::new(), None);
+    let call_id = "job:deliver:notify:1";
+    harness
+        .world
+        .fail_next_emit(format!("{:?}:{call_id}", EventKind::ChannelDelivered));
+
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    assert!(matches!(
+        fresh_tick(&harness).await,
+        LoopOutcome::SoftFailed { .. }
+    ));
+    assert_eq!(
+        harness
+            .world
+            .keyed_receipts
+            .lock()
+            .expect("keyed receipts")
+            .len(),
+        1
+    );
+
+    push_event(
+        &harness,
+        EventKind::SessionEnded {
+            reason: EndReason::Failed,
+        },
+        json!({}),
+    );
+    push_assumption_for(&harness, "notify", 1);
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+
+    let events = harness.world.run_events();
+    let receipts = events
+        .iter()
+        .filter(|event| event.kind == EventKind::ChannelDelivered)
+        .collect::<Vec<_>>();
+    assert_eq!(receipts.len(), 1, "one attempt receipt is the evidence");
+    assert_eq!(receipts[0].bytes["attempt"], 2);
+    assert_eq!(
+        harness
+            .world
+            .keyed_receipts
+            .lock()
+            .expect("keyed receipts")
+            .len(),
+        1
+    );
+    let keys = harness
+        .world
+        .delivery_keys
+        .lock()
+        .expect("delivery keys")
+        .clone();
+    assert_eq!(keys.len(), 2, "attempt 2 called the adapter again");
+    assert_eq!(
+        keys[0], keys[1],
+        "the repeated call presented one logical key"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_delivery_with_unknown_effect_enters_a_resumable_hold() {
     let harness = harness(
         vec![online(WORKER, &["net.unrestricted"])],
         Some(ChannelError::DeliveryFailed(
@@ -1004,31 +2067,28 @@ async fn a_failed_delivery_fails_the_run_and_admits_exactly_one_alert() {
     assert_eq!(harness.world.sends.lock().expect("sends").len(), 1);
 
     match next_outcome(&mut stream).await {
-        LoopOutcome::SoftFailed { reason } => assert_eq!(reason, JOB_FAILED_REASON),
-        other => panic!("a failed delivery must fail the run, not {other:?}"),
+        LoopOutcome::SoftFailed { reason } => {
+            assert!(reason.contains("needs an operator"), "{reason}");
+        }
+        other => panic!("an unknown delivery effect must enter a hold, not {other:?}"),
     }
     let events = harness.world.run_events();
-    let payload = status::run_verdict(&events)
-        .expect("one run verdict")
-        .payload;
-    assert_eq!(payload["job"]["outcome"], "failed");
-    assert_eq!(payload["job"]["failed_step"], "notify");
-
-    let alerts = harness.world.alerts.lock().expect("alerts").clone();
-    assert_eq!(alerts.len(), 1, "exactly one alert run per failed run");
-    assert_eq!(alerts[0].2, format!("kian:alert:{JOB}@{SLOT}"));
-    assert_eq!(
-        alerts[0].0,
-        plan::run_session("alert:ops", &plan::alert_slot(&format!("{JOB}@{SLOT}")))
+    assert!(status::run_verdict(&events).is_none());
+    assert_eq!(alert_count(&harness), 0);
+    let step = status::verdicts(&events)
+        .into_iter()
+        .find(|verdict| verdict.step == "notify")
+        .expect("the held step verdict");
+    assert_eq!(step.outcome, Some(AttemptOutcome::NeedsOperator));
+    push_event(
+        &harness,
+        EventKind::SessionEnded {
+            reason: EndReason::Failed,
+        },
+        json!({}),
     );
-    // The admitted row starts the alert run; the words the operator reads are
-    // the alert plan's own deliver step, frozen in the marker with the row.
-    assert_eq!(alerts[0].1["job"]["job_id"], "alert:ops");
-    let text = alerts[0].1["job"]["plan"]["steps"][0]["content"]["text"]
-        .as_str()
-        .expect("the alert text");
-    assert!(text.contains("[kian-alert]"), "{text}");
-    assert!(text.contains(&format!("{JOB}@{SLOT}")), "{text}");
+    let outcome = fresh_tick(&harness).await;
+    assert!(matches!(outcome, LoopOutcome::TurnDone));
 }
 
 #[tokio::test]
@@ -1083,8 +2143,10 @@ async fn a_timed_out_delivery_settles_needs_operator_not_failed() {
     assert_eq!(harness.world.sends.lock().expect("sends").len(), 1);
 
     match next_outcome(&mut stream).await {
-        LoopOutcome::SoftFailed { reason } => assert_eq!(reason, JOB_FAILED_REASON),
-        other => panic!("a delivery that needs an operator fails the run, not {other:?}"),
+        LoopOutcome::SoftFailed { reason } => {
+            assert!(reason.contains("needs an operator"), "{reason}");
+        }
+        other => panic!("a delivery that needs an operator must hold, not {other:?}"),
     }
     let events = harness.world.run_events();
     let step = events
@@ -1100,16 +2162,70 @@ async fn a_timed_out_delivery_settles_needs_operator_not_failed() {
         .as_str()
         .expect("the verdict names its reason");
     assert!(detail.contains("may have landed"), "{detail}");
-    let payload = status::run_verdict(&events)
-        .expect("one run verdict")
-        .payload;
-    assert_eq!(payload["job"]["outcome"], "failed");
-    assert_eq!(payload["job"]["failed_step"], "notify");
+    assert!(status::run_verdict(&events).is_none());
     assert_eq!(
         harness.world.alerts.lock().expect("alerts").len(),
-        1,
-        "a run that needs an operator still alerts once"
+        0,
+        "a held run has no verdict and no alert"
     );
+    push_event(
+        &harness,
+        EventKind::SessionEnded {
+            reason: EndReason::Failed,
+        },
+        json!({}),
+    );
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+}
+
+#[tokio::test]
+async fn an_unresolved_delivery_qualifies_only_without_a_negative_result() {
+    let unresolved = harness_for(
+        deliver_only_plan(false),
+        Vec::new(),
+        Some(ChannelError::Timeout),
+    );
+    enter_delivery_hold(&unresolved).await;
+    push_assumption_for(&unresolved, "notify", 1);
+    assert!(matches!(
+        fresh_tick(&unresolved).await,
+        LoopOutcome::TurnDone
+    ));
+    assert!(
+        unresolved.world.run_events().iter().any(|event| {
+            event.kind == EventKind::ToolCall
+                && event.bytes.get("call_id").and_then(Value::as_str)
+                    == Some("job:deliver:notify:2")
+        }),
+        "an unresolved intent authorizes the continuation"
+    );
+
+    let negative = harness_for(
+        deliver_only_plan(false),
+        Vec::new(),
+        Some(ChannelError::Timeout),
+    );
+    enter_delivery_hold(&negative).await;
+    push_event(
+        &negative,
+        EventKind::ToolResult,
+        json!({
+            "call_id": "job:deliver:notify:1",
+            "disposition": "not_started",
+            "ok": false
+        }),
+    );
+    push_assumption_for(&negative, "notify", 1);
+    assert!(matches!(fresh_tick(&negative).await, LoopOutcome::TurnDone));
+    assert!(
+        negative.world.run_events().iter().all(|event| {
+            !(event.kind == EventKind::ToolCall
+                && event.bytes.get("call_id").and_then(Value::as_str)
+                    == Some("job:deliver:notify:2"))
+        }),
+        "a negative committed result proves no effect and refuses continuation"
+    );
+    assert!(status::run_verdict(&negative.world.run_events()).is_none());
 }
 
 #[tokio::test]
@@ -1229,6 +2345,100 @@ fn push_event(harness: &Harness, kind: EventKind, bytes: Value) {
     let mut log = harness.world.run.lock().expect("the run log");
     let seq = log.last().map(|event| event.seq + 1).unwrap_or(1);
     log.push(event(harness.run, seq, kind, bytes, now));
+}
+
+fn push_assumption(harness: &Harness, prior_attempt: u32) -> EffectAssumptionIntent {
+    push_assumption_for(harness, "publish", prior_attempt)
+}
+
+fn push_assumption_for(
+    harness: &Harness,
+    step: &str,
+    prior_attempt: u32,
+) -> EffectAssumptionIntent {
+    let intent = EffectAssumptionIntent {
+        run: harness.run,
+        step: step.to_string(),
+        prior_attempt,
+        assumed: EffectAssumption::NoEffect,
+        reason: "operator inspected the external write".to_string(),
+        requested_by: Some("alice".to_string()),
+        requested_at_ms: harness.world.now_ms(),
+    };
+    push_event(harness, EventKind::ControlConfirm, intent.event_payload());
+    intent
+}
+
+async fn enter_effect_hold(harness: &Harness) {
+    let mut stream = harness.driver.drive(context(harness));
+    assert!(matches!(
+        next_outcome(&mut stream).await,
+        LoopOutcome::TurnDone
+    ));
+    let child = dispatched_child(harness);
+    harness
+        .world
+        .children
+        .lock()
+        .expect("children")
+        .insert(child, interrupted_write_child(child));
+    assert!(matches!(
+        next_outcome(&mut stream).await,
+        LoopOutcome::TurnDone
+    ));
+    assert!(matches!(
+        next_outcome(&mut stream).await,
+        LoopOutcome::SoftFailed { .. }
+    ));
+    assert!(status::run_verdict(&harness.world.run_events()).is_none());
+    let mut released = interrupted_write_child(child);
+    released.push(event(
+        child,
+        4,
+        EventKind::SessionEnded {
+            reason: EndReason::Cancelled,
+        },
+        json!({}),
+        harness.world.now_ms(),
+    ));
+    harness
+        .world
+        .children
+        .lock()
+        .expect("children")
+        .insert(child, released);
+    push_event(
+        harness,
+        EventKind::SessionEnded {
+            reason: EndReason::Failed,
+        },
+        json!({}),
+    );
+}
+
+async fn enter_delivery_hold(harness: &Harness) {
+    let mut stream = harness.driver.drive(context(harness));
+    assert!(matches!(
+        next_outcome(&mut stream).await,
+        LoopOutcome::TurnDone
+    ));
+    assert!(matches!(
+        next_outcome(&mut stream).await,
+        LoopOutcome::SoftFailed { .. }
+    ));
+    let events = harness.world.run_events();
+    let held = status::verdicts(&events)
+        .into_iter()
+        .find(|verdict| verdict.step == "notify")
+        .expect("the delivery hold verdict");
+    assert_eq!(held.outcome, Some(AttemptOutcome::NeedsOperator));
+    push_event(
+        harness,
+        EventKind::SessionEnded {
+            reason: EndReason::Failed,
+        },
+        json!({}),
+    );
 }
 
 #[tokio::test]
@@ -1463,19 +2673,25 @@ async fn w7_a_deliver_intent_without_a_receipt_is_never_resent() {
     );
 
     match fresh_tick(&harness).await {
-        LoopOutcome::SoftFailed { reason } => assert_eq!(reason, JOB_FAILED_REASON),
-        other => panic!("the run must fail, not {other:?}"),
+        LoopOutcome::SoftFailed { reason } => {
+            assert!(reason.contains("needs an operator"), "{reason}");
+        }
+        other => panic!("the run must enter a hold, not {other:?}"),
     }
-    assert_eq!(run_verdict_count(&harness), 1);
-    assert_eq!(alert_count(&harness), 1);
+    assert_eq!(run_verdict_count(&harness), 0);
+    assert_eq!(alert_count(&harness), 0);
+    push_event(
+        &harness,
+        EventKind::SessionEnded {
+            reason: EndReason::Failed,
+        },
+        json!({}),
+    );
 
     // A re-drive of the ended stream writes nothing new.
-    assert!(matches!(
-        fresh_tick(&harness).await,
-        LoopOutcome::SoftFailed { .. }
-    ));
-    assert_eq!(run_verdict_count(&harness), 1);
-    assert_eq!(alert_count(&harness), 1);
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    assert_eq!(run_verdict_count(&harness), 0);
+    assert_eq!(alert_count(&harness), 0);
 }
 
 #[tokio::test]
@@ -1629,6 +2845,792 @@ async fn a_settled_step_harvests_its_artifact_from_the_final_message() {
             .count(),
         1
     );
+}
+
+#[tokio::test]
+async fn a_binary_receipt_commits_one_verified_event_carried_blob_before_the_verdict() {
+    const BYTES: &[u8] = b"binary-report";
+    let id = kian_superagent::job::artifact::sha256_id(BYTES);
+    let harness = harness_for(binary_plan(1024), vec![online(WORKER, &[])], None);
+    harness.blobs.insert(&id, "application/pdf", BYTES);
+    let events = settle_binary(&harness, |child| {
+        binary_child(
+            child,
+            &[(
+                "put-1",
+                "artifact_put",
+                "report",
+                BYTES.len() as u64,
+                "application/pdf",
+            )],
+        )
+    })
+    .await;
+    let call = events
+        .iter()
+        .find(|event| {
+            event.kind == EventKind::ToolCall
+                && event.bytes.get("call_id").and_then(Value::as_str)
+                    == Some("job:artifact:report:1")
+        })
+        .expect("one artifact call");
+    let result = events
+        .iter()
+        .find(|event| {
+            event.kind == EventKind::ToolResult
+                && event.bytes.get("call_id").and_then(Value::as_str)
+                    == Some("job:artifact:report:1")
+        })
+        .expect("one artifact result");
+    let verdict = verdict(&events, "step:report").expect("the step verdict");
+    assert!(call.seq < result.seq && result.seq < verdict.seq);
+    let artifact = &call.bytes["args"]["artifact"];
+    assert_eq!(artifact["media"], "binary");
+    assert_eq!(artifact["bytes"], BYTES.len());
+    assert_eq!(artifact["sha256"], format!("sha256:{id}"));
+    assert_eq!(
+        artifact["blob"],
+        json!({"artifact": {"id": id, "size": BYTES.len(), "media_type": "application/pdf"}})
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| {
+                event.kind == EventKind::ToolCall
+                    && event.bytes.get("call_id").and_then(Value::as_str)
+                        == Some("job:artifact:report:1")
+            })
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| {
+                event.kind == EventKind::ToolResult
+                    && event.bytes.get("call_id").and_then(Value::as_str)
+                        == Some("job:artifact:report:1")
+            })
+            .count(),
+        1
+    );
+    assert_eq!(verdict.bytes["job"]["outcome"], "succeeded");
+    assert_eq!(
+        status::artifacts(&events, &binary_plan(1024))[0].bytes,
+        BYTES.len() as u64
+    );
+}
+
+#[tokio::test]
+async fn binary_receipt_missing_ambiguous_and_malformed_are_unavailable_without_a_pair() {
+    for (receipts, malformed) in [
+        (vec![], false),
+        (
+            vec![
+                ("put-1", "artifact_put", "report", 13, "application/pdf"),
+                ("put-2", "artifact_put", "report", 13, "application/pdf"),
+            ],
+            false,
+        ),
+        (
+            vec![("put-1", "artifact_put", "report", 13, "application/pdf")],
+            true,
+        ),
+    ] {
+        let harness = harness_for(binary_plan(1024), vec![online(WORKER, &[])], None);
+        let id = kian_superagent::job::artifact::sha256_id(b"binary-report");
+        harness
+            .blobs
+            .insert(&id, "application/pdf", b"binary-report");
+        let events = settle_binary(&harness, move |child| {
+            if malformed {
+                vec![
+                    event(
+                        child,
+                        1,
+                        EventKind::InputAdmitted,
+                        json!({"role": "user", "content": "do the step"}),
+                        1_700_000_000_100,
+                    ),
+                    event(
+                        child,
+                        2,
+                        EventKind::ToolCall,
+                        json!({
+                            "role": "assistant",
+                            "content": {"id": "put-1", "name": "artifact_put", "arguments": {}}
+                        }),
+                        1_700_000_000_101,
+                    ),
+                    event(
+                        child,
+                        3,
+                        EventKind::AssistantMessage,
+                        json!({"role": "assistant", "content": {"text": "report ready"}}),
+                        1_700_000_000_102,
+                    ),
+                    event(
+                        child,
+                        4,
+                        EventKind::SessionEnded {
+                            reason: EndReason::Completed,
+                        },
+                        json!({}),
+                        1_700_000_000_103,
+                    ),
+                ]
+            } else {
+                binary_child(child, &receipts)
+            }
+        })
+        .await;
+        let verdict = verdict(&events, "step:report").expect("the failed verdict");
+        assert_eq!(verdict.bytes["job"]["outcome"], "failed");
+        assert!(
+            verdict.bytes["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|check| {
+                    check["name"] == "artifact_unavailable" && check["passed"] == false
+                })
+        );
+        assert!(!events.iter().any(|event| {
+            event.kind == EventKind::ToolCall
+                && event.bytes.get("tool").and_then(Value::as_str) == Some(status::ARTIFACT_TOOL)
+        }));
+        assert_eq!(harness.blobs.reads.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[tokio::test]
+async fn binary_blob_missing_digest_mismatch_and_over_cap_map_to_closed_checks() {
+    let id = kian_superagent::job::artifact::sha256_id(b"binary-report");
+    let missing = harness_for(binary_plan(1024), vec![online(WORKER, &[])], None);
+    let events = settle_binary(&missing, |child| {
+        binary_child(
+            child,
+            &[("put-1", "artifact_put", "report", 13, "application/pdf")],
+        )
+    })
+    .await;
+    let missing_verdict = verdict(&events, "step:report").expect("missing blob verdict");
+    assert!(
+        missing_verdict.bytes["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|check| { check["name"] == "artifact_unavailable" && check["passed"] == false })
+    );
+
+    let mismatch = harness_for(binary_plan(1024), vec![online(WORKER, &[])], None);
+    mismatch
+        .blobs
+        .insert(&id, "application/pdf", b"corrupt-byte!");
+    let events = settle_binary(&mismatch, |child| {
+        binary_child(
+            child,
+            &[("put-1", "artifact_put", "report", 13, "application/pdf")],
+        )
+    })
+    .await;
+    let mismatch_verdict = verdict(&events, "step:report").expect("digest mismatch verdict");
+    assert!(
+        mismatch_verdict.bytes["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|check| {
+                check["name"] == "artifact_digest_mismatch" && check["passed"] == false
+            })
+    );
+
+    let capped = harness_for(binary_plan(4), vec![online(WORKER, &[])], None);
+    capped
+        .blobs
+        .insert(&id, "application/pdf", b"binary-report");
+    let events = settle_binary(&capped, |child| {
+        binary_child(
+            child,
+            &[("put-1", "artifact_put", "report", 13, "application/pdf")],
+        )
+    })
+    .await;
+    let cap_verdict = verdict(&events, "step:report").expect("over-cap verdict");
+    assert!(
+        cap_verdict.bytes["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|check| { check["name"] == "artifact_within_cap" && check["passed"] == false })
+    );
+    assert!(!events.iter().any(|event| {
+        event.kind == EventKind::ToolCall
+            && event.bytes.get("call_id").and_then(Value::as_str) == Some("job:artifact:report:1")
+    }));
+}
+
+#[tokio::test]
+async fn a_binary_artifact_pair_repairs_a_missing_result_without_a_second_call() {
+    const BYTES: &[u8] = b"binary-report";
+    let id = kian_superagent::job::artifact::sha256_id(BYTES);
+    let harness = harness_for(binary_plan(1024), vec![online(WORKER, &[])], None);
+    harness.blobs.insert(&id, "application/pdf", BYTES);
+    let mut stream = harness.driver.drive(context(&harness));
+    assert!(matches!(
+        next_outcome(&mut stream).await,
+        LoopOutcome::TurnDone
+    ));
+    let child = dispatched_child(&harness);
+    harness.world.children.lock().expect("children").insert(
+        child,
+        binary_child(
+            child,
+            &[(
+                "put-1",
+                "artifact_put",
+                "report",
+                BYTES.len() as u64,
+                "application/pdf",
+            )],
+        ),
+    );
+    assert!(matches!(
+        next_outcome(&mut stream).await,
+        LoopOutcome::TurnDone
+    ));
+    drop(stream);
+    let before = harness.world.run_events();
+    assert!(before.iter().any(|event| {
+        event.kind == EventKind::ToolCall
+            && event.bytes.get("call_id").and_then(Value::as_str) == Some("job:artifact:report:1")
+    }));
+    assert!(!before.iter().any(|event| {
+        event.kind == EventKind::ToolResult
+            && event.bytes.get("call_id").and_then(Value::as_str) == Some("job:artifact:report:1")
+    }));
+
+    for _ in 0..4 {
+        let _ = fresh_tick(&harness).await;
+        if verdict(&harness.world.run_events(), "step:report").is_some() {
+            break;
+        }
+    }
+    let events = harness.world.run_events();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| {
+                event.kind == EventKind::ToolCall
+                    && event.bytes.get("call_id").and_then(Value::as_str)
+                        == Some("job:artifact:report:1")
+            })
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| {
+                event.kind == EventKind::ToolResult
+                    && event.bytes.get("call_id").and_then(Value::as_str)
+                        == Some("job:artifact:report:1")
+            })
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn an_existing_binary_pair_is_reverified_with_closed_failure_checks() {
+    const BYTES: &[u8] = b"binary-report";
+    let id = kian_superagent::job::artifact::sha256_id(BYTES);
+    for (corrupt, check) in [
+        (Some(b"corrupt-byte!"), "artifact_digest_mismatch"),
+        (None, "artifact_unavailable"),
+    ] {
+        let harness = harness_for(binary_plan(1024), vec![online(WORKER, &[])], None);
+        harness.blobs.insert(&id, "application/pdf", BYTES);
+        let mut stream = harness.driver.drive(context(&harness));
+        assert!(matches!(
+            next_outcome(&mut stream).await,
+            LoopOutcome::TurnDone
+        ));
+        let child = dispatched_child(&harness);
+        harness.world.children.lock().expect("children").insert(
+            child,
+            binary_child(
+                child,
+                &[(
+                    "put-1",
+                    "artifact_put",
+                    "report",
+                    BYTES.len() as u64,
+                    "application/pdf",
+                )],
+            ),
+        );
+        assert!(matches!(
+            next_outcome(&mut stream).await,
+            LoopOutcome::TurnDone
+        ));
+        assert!(matches!(
+            next_outcome(&mut stream).await,
+            LoopOutcome::TurnDone
+        ));
+        assert!(status::verdicts(&harness.world.run_events()).is_empty());
+        drop(stream);
+
+        match corrupt {
+            Some(bytes) => harness.blobs.insert(&id, "application/pdf", bytes),
+            None => harness.blobs.remove(&id),
+        }
+        for _ in 0..4 {
+            let _ = fresh_tick(&harness).await;
+            if verdict(&harness.world.run_events(), "step:report").is_some() {
+                break;
+            }
+        }
+        let events = harness.world.run_events();
+        let failed = verdict(&events, "step:report").expect("reverified verdict");
+        assert!(
+            failed.bytes["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|seen| { seen["name"] == check && seen["passed"] == false })
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| {
+                    event.kind == EventKind::ToolCall
+                        && event.bytes.get("call_id").and_then(Value::as_str)
+                            == Some("job:artifact:report:1")
+                })
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn binary_delivery_passes_the_exact_verified_bytes_to_a_capable_adapter() {
+    const BYTES: &[u8] = b"binary-report";
+    let id = kian_superagent::job::artifact::sha256_id(BYTES);
+    let harness = harness_for(binary_deliver_plan(), vec![online(WORKER, &[])], None);
+    harness.blobs.insert(&id, "application/pdf", BYTES);
+    let _ = settle_binary(&harness, |child| {
+        binary_child(
+            child,
+            &[(
+                "put-1",
+                "artifact_put",
+                "report",
+                BYTES.len() as u64,
+                "application/pdf",
+            )],
+        )
+    })
+    .await;
+    let events = tick_until_verdict(&harness, "notify").await;
+    let receipt = events
+        .iter()
+        .find(|event| event.kind == EventKind::ChannelDelivered)
+        .unwrap_or_else(|| panic!("the delivery receipt: {events:#?}"));
+    assert_eq!(receipt.bytes["call_id"], "job:deliver:notify:1");
+    let attachments = harness.world.attachments.lock().expect("attachments");
+    assert_eq!(attachments.len(), 1);
+    assert_eq!(
+        attachments[0],
+        Some(ChannelAttachment {
+            media_type: "application/pdf".into(),
+            bytes: BYTES.to_vec(),
+        })
+    );
+    let verdict = verdict(&events, "step:notify").expect("delivery verdict");
+    assert_eq!(verdict.bytes["job"]["outcome"], "succeeded");
+}
+
+#[tokio::test]
+async fn a_non_capable_binary_delivery_is_refused_before_intent_or_send() {
+    const BYTES: &[u8] = b"binary-report";
+    let id = kian_superagent::job::artifact::sha256_id(BYTES);
+    let harness = harness_for(binary_deliver_plan(), vec![online(WORKER, &[])], None);
+    harness.blobs.insert(&id, "application/pdf", BYTES);
+    let _ = settle_binary(&harness, |child| {
+        binary_child(
+            child,
+            &[(
+                "put-1",
+                "artifact_put",
+                "report",
+                BYTES.len() as u64,
+                "application/pdf",
+            )],
+        )
+    })
+    .await;
+    let reads = harness.blobs.reads.load(Ordering::Relaxed);
+    harness.world.supports_media.store(false, Ordering::Release);
+    let events = tick_until_verdict(&harness, "notify").await;
+    let verdict = verdict(&events, "step:notify").expect("delivery verdict");
+    assert!(
+        verdict.bytes["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|check| {
+                check["name"] == "delivery_media_unsupported" && check["passed"] == false
+            })
+    );
+    assert!(!events.iter().any(|event| {
+        event.kind == EventKind::ToolCall
+            && event.bytes.get("call_id").and_then(Value::as_str) == Some("job:deliver:notify:1")
+    }));
+    assert!(harness.world.sends.lock().expect("sends").is_empty());
+    assert_eq!(
+        harness.blobs.reads.load(Ordering::Relaxed),
+        reads,
+        "capability refusal precedes any blob read"
+    );
+}
+
+#[tokio::test]
+async fn a_binary_blob_lost_before_delivery_intent_sends_nothing() {
+    const BYTES: &[u8] = b"binary-report";
+    let id = kian_superagent::job::artifact::sha256_id(BYTES);
+    let harness = harness_for(binary_deliver_plan(), vec![online(WORKER, &[])], None);
+    harness.blobs.insert(&id, "application/pdf", BYTES);
+    let _ = settle_binary(&harness, |child| {
+        binary_child(
+            child,
+            &[(
+                "put-1",
+                "artifact_put",
+                "report",
+                BYTES.len() as u64,
+                "application/pdf",
+            )],
+        )
+    })
+    .await;
+    harness.blobs.remove(&id);
+    let events = tick_until_verdict(&harness, "notify").await;
+    let failed = verdict(&events, "step:notify").expect("delivery verdict");
+    assert!(
+        failed.bytes["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|check| { check["name"] == "artifact_unavailable" && check["passed"] == false })
+    );
+    assert!(!events.iter().any(|event| {
+        event.kind == EventKind::ToolCall
+            && event.bytes.get("call_id").and_then(Value::as_str) == Some("job:deliver:notify:1")
+    }));
+    assert!(harness.world.sends.lock().expect("sends").is_empty());
+}
+
+#[tokio::test]
+async fn a_binary_delivery_retry_reuses_committed_bytes_without_rereading_the_blob() {
+    const BYTES: &[u8] = b"binary-report";
+    let id = kian_superagent::job::artifact::sha256_id(BYTES);
+    let mut plan = binary_deliver_plan();
+    plan.steps[1].retries = 1;
+    let harness = harness_for(plan, vec![online(WORKER, &[])], None);
+    harness.blobs.insert(&id, "application/pdf", BYTES);
+    let _ = settle_binary(&harness, |child| {
+        binary_child(
+            child,
+            &[(
+                "put-1",
+                "artifact_put",
+                "report",
+                BYTES.len() as u64,
+                "application/pdf",
+            )],
+        )
+    })
+    .await;
+    *harness.world.deliver_error.lock().expect("delivery error") =
+        Some(ChannelError::Unavailable("try again".into()));
+    let before_delivery = harness.blobs.reads.load(Ordering::Relaxed);
+    let first = tick_until_verdict(&harness, "notify").await;
+    assert_eq!(
+        verdict(&first, "step:notify").expect("first verdict").bytes["job"]["outcome"],
+        "failed"
+    );
+    let reads = harness.blobs.reads.load(Ordering::Relaxed);
+    assert!(
+        reads > before_delivery,
+        "the first delivery verifies the blob before its intent"
+    );
+
+    harness.blobs.remove(&id);
+    let later = harness.world.now_ms() + 5_000;
+    *harness.world.clock.lock().expect("clock") = later;
+    for _ in 0..10 {
+        let _ = fresh_tick(&harness).await;
+        if status::step_verdicts(&harness.world.run_events())
+            .iter()
+            .any(|verdict| verdict.step == "notify" && verdict.attempt == 2 && verdict.passed)
+        {
+            break;
+        }
+    }
+    let events = harness.world.run_events();
+    assert!(
+        status::step_verdicts(&events)
+            .iter()
+            .any(|verdict| verdict.step == "notify" && verdict.attempt == 2 && verdict.passed)
+    );
+    assert_eq!(
+        harness.blobs.reads.load(Ordering::Relaxed),
+        reads,
+        "the retry reconstructs exact bytes from the committed intent"
+    );
+    let attachments = harness.world.attachments.lock().expect("attachments");
+    assert_eq!(attachments.len(), 2);
+    assert!(attachments.iter().all(|attachment| {
+        attachment.as_ref().is_some_and(|attachment| {
+            attachment.media_type == "application/pdf" && attachment.bytes == BYTES
+        })
+    }));
+}
+
+#[tokio::test]
+async fn structured_output_refusals_settle_invalid_output_without_an_artifact() {
+    for (text, expected) in [
+        (None, "no non-empty final assistant output"),
+        (Some(""), "no non-empty final assistant output"),
+        (Some("not json"), "not a single JSON value"),
+        (Some(r#"{"value":"wrong"}"#), "type: "),
+    ] {
+        let (_, events, _) = settle_structured(text, EndReason::Completed).await;
+        let verdict = status::verdicts(&events)
+            .into_iter()
+            .find(|verdict| verdict.step == "report")
+            .expect("a step verdict");
+        assert_eq!(verdict.outcome, Some(AttemptOutcome::InvalidOutput));
+        assert!(!verdict.passed);
+        let report = events
+            .iter()
+            .find(|event| {
+                event.kind == EventKind::EvidenceVerdict
+                    && event.bytes.get("gate").and_then(Value::as_str) == Some("step:report")
+            })
+            .and_then(|event| event.bytes.get("checks"))
+            .and_then(Value::as_array)
+            .and_then(|checks| {
+                checks
+                    .iter()
+                    .find(|check| check["name"] == "report_matches_schema")
+            })
+            .expect("the schema check");
+        assert_eq!(report["passed"], false);
+        assert!(
+            report["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.starts_with(expected)),
+            "{report}"
+        );
+        assert!(
+            !report["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("wrong")),
+            "the refusal never copies the rejected value"
+        );
+        assert!(
+            events.iter().any(|event| {
+                event.kind == EventKind::EvidenceVerdict
+                    && event.bytes.get("gate").and_then(Value::as_str) == Some("step:report")
+                    && event.bytes["checks"].as_array().is_some_and(|checks| {
+                        checks.iter().any(|check| {
+                            check["name"] == "artifact_within_cap" && check["passed"] == false
+                        })
+                    })
+            }),
+            "invalid output cannot claim an artifact"
+        );
+        assert!(
+            !events.iter().any(|event| {
+                event.kind == EventKind::ToolCall
+                    && event.bytes.get("call_id").and_then(Value::as_str)
+                        == Some("job:artifact:report:1")
+            }),
+            "invalid structured output never gets an artifact"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_failed_child_with_invalid_schema_output_is_invalid_output() {
+    let (_, events, _) = settle_structured(Some("not json"), EndReason::Failed).await;
+    let verdict = status::verdicts(&events)
+        .into_iter()
+        .find(|verdict| verdict.step == "report")
+        .expect("a step verdict");
+    assert_eq!(verdict.outcome, Some(AttemptOutcome::InvalidOutput));
+}
+
+#[tokio::test]
+async fn an_unknown_effect_outranks_invalid_structured_output() {
+    let job: JobPlan = serde_json::from_value(json!({
+        "id": JOB,
+        "steps": [{
+            "id": "report",
+            "prompt": "report a value",
+            "requires": ["net.unrestricted"],
+            "effect": "write",
+            "produces": {"name": "report", "max_bytes": 4096},
+            "output_schema": {
+                "type": "object",
+                "required": ["value"],
+                "properties": {"value": {"type": "integer"}},
+                "additionalProperties": false
+            }
+        }]
+    }))
+    .expect("a valid structured-output write plan");
+    let harness = harness_for(job, vec![online(WORKER, &["net.unrestricted"])], None);
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    let child = dispatched_child(&harness);
+    let now = 1_700_000_000_100;
+    harness.world.children.lock().expect("children").insert(
+        child,
+        vec![
+            event(
+                child,
+                1,
+                EventKind::InputAdmitted,
+                json!({"role": "user", "content": "report a value"}),
+                now,
+            ),
+            event(
+                child,
+                2,
+                EventKind::ToolCall,
+                json!({"call_id": "c1", "tool": "write", "args": {}}),
+                now + 1,
+            ),
+            event(
+                child,
+                3,
+                EventKind::AssistantMessage,
+                json!({"role": "assistant", "content": {"text": "not json"}}),
+                now + 2,
+            ),
+            event(
+                child,
+                4,
+                EventKind::SessionEnded {
+                    reason: EndReason::Completed,
+                },
+                json!({}),
+                now + 3,
+            ),
+        ],
+    );
+    for _ in 0..4 {
+        if !status::verdicts(&harness.world.run_events()).is_empty() {
+            break;
+        }
+        assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    }
+    let events = harness.world.run_events();
+    let verdict = status::verdicts(&events)
+        .into_iter()
+        .find(|verdict| verdict.step == "report")
+        .expect("a step verdict");
+    assert_eq!(
+        verdict.outcome,
+        Some(AttemptOutcome::NeedsOperator),
+        "an unknown write outranks the schema refusal"
+    );
+    assert!(!verdict.passed);
+    let report = events
+        .iter()
+        .find(|event| {
+            event.kind == EventKind::EvidenceVerdict
+                && event.bytes.get("gate").and_then(Value::as_str) == Some("step:report")
+        })
+        .and_then(|event| event.bytes.get("checks"))
+        .and_then(Value::as_array)
+        .expect("the step checks");
+    assert!(
+        report
+            .iter()
+            .any(|check| { check["name"] == "effect_gate" && check["passed"] == false })
+    );
+    assert!(
+        report
+            .iter()
+            .any(|check| { check["name"] == "report_matches_schema" && check["passed"] == false })
+    );
+    assert!(
+        status::run_verdict(&events).is_none(),
+        "an operator hold has no run verdict"
+    );
+    assert!(
+        !events.iter().any(|event| {
+            event.kind == EventKind::ToolCall
+                && event.bytes.get("tool").and_then(Value::as_str) == Some(status::ARTIFACT_TOOL)
+        }),
+        "invalid output commits no artifact"
+    );
+}
+
+#[tokio::test]
+async fn valid_structured_output_preserves_child_bytes_before_the_verdict() {
+    let text = "{\n  \"value\": 1.0,\n  \"answer\": \"\\u0061\"\n}\n";
+    let (job, events, child_events) = settle_structured(Some(text), EndReason::Completed).await;
+    let child_event = child_events
+        .iter()
+        .find(|event| event.kind == EventKind::AssistantMessage)
+        .expect("the child final answer");
+    assert_eq!(child_event.bytes["content"]["text"], text);
+
+    let artifact_call = events
+        .iter()
+        .find(|event| {
+            event.kind == EventKind::ToolCall
+                && event.bytes.get("call_id").and_then(Value::as_str)
+                    == Some("job:artifact:report:1")
+        })
+        .expect("the artifact intent");
+    let artifact = &artifact_call.bytes["args"]["artifact"];
+    assert_eq!(artifact["bytes"].as_u64(), Some(text.len() as u64));
+    assert_eq!(artifact["sha256"], plan::digest_text(text));
+    let artifact_result = events
+        .iter()
+        .find(|event| {
+            event.kind == EventKind::ToolResult
+                && event.bytes.get("call_id").and_then(Value::as_str)
+                    == Some("job:artifact:report:1")
+        })
+        .expect("the artifact result");
+    let verdict = events
+        .iter()
+        .find(|event| {
+            event.kind == EventKind::EvidenceVerdict
+                && event.bytes.get("gate").and_then(Value::as_str) == Some("step:report")
+        })
+        .expect("the step verdict");
+    assert!(
+        artifact_call.seq < artifact_result.seq && artifact_result.seq < verdict.seq,
+        "the artifact pair settles before the verdict"
+    );
+    assert!(
+        verdict.bytes["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|check| check["name"] == "report_matches_schema" && check["passed"] == true)
+    );
+    let artifacts = status::artifacts(&events, &job);
+    assert_eq!(artifacts.len(), 1);
+    assert!(artifacts[0].within_cap);
 }
 
 #[tokio::test]
@@ -1875,6 +3877,65 @@ async fn an_occupied_worktree_needs_an_operator_and_is_never_retried() {
 }
 
 #[tokio::test]
+async fn a_timed_out_publish_uses_its_intent_as_the_effect_fact() {
+    let mut plan = publish_plan();
+    plan.steps[1].timeout_ms = 1_000;
+    let harness = harness_for(plan, vec![online(WORKER, &["repo.kian"])], None);
+    *harness
+        .world
+        .publish_behavior
+        .lock()
+        .expect("the publish behavior") = PublishBehavior::Hang;
+    let mut stream = harness.driver.drive(context(&harness));
+    for _ in 0..5 {
+        assert!(matches!(
+            next_outcome(&mut stream).await,
+            LoopOutcome::TurnDone
+        ));
+        if harness
+            .world
+            .children
+            .lock()
+            .expect("the children")
+            .is_empty()
+        {
+            let child = dispatched_child(&harness);
+            harness
+                .world
+                .children
+                .lock()
+                .expect("the children")
+                .insert(child, proposal_child(child));
+        }
+    }
+    assert!(matches!(
+        next_outcome(&mut stream).await,
+        LoopOutcome::SoftFailed { .. }
+    ));
+    let events = harness.world.run_events();
+    let verdict = status::verdicts(&events)
+        .into_iter()
+        .find(|verdict| verdict.step == "publish")
+        .expect("a publish verdict");
+    assert_eq!(verdict.outcome, Some(AttemptOutcome::NeedsOperator));
+    let payload = events
+        .iter()
+        .rev()
+        .find(|event| {
+            event.kind == EventKind::EvidenceVerdict
+                && event.bytes["gate"].as_str() == Some("step:publish")
+        })
+        .expect("publish verdict payload");
+    let checks = payload.bytes["checks"].as_array().unwrap();
+    assert!(checks.iter().any(|check| check["name"] == "timeout"));
+    assert!(
+        checks
+            .iter()
+            .any(|check| check["name"] == "effect_gate" && check["passed"] == false)
+    );
+}
+
+#[tokio::test]
 async fn cancel_before_dispatch_writes_one_cancelled_verdict_and_no_child() {
     let harness = harness(vec![online(WORKER, &["net.unrestricted"])], None);
     harness
@@ -1987,6 +4048,304 @@ async fn cancel_wins_over_a_completed_child_that_was_not_yet_observed() {
         1,
         "cancel dispatches no second step"
     );
+    let cancels = harness.world.cancels.lock().expect("cancels");
+    assert_eq!(cancels.len(), 1);
+    assert!(cancels[0].1, "the step verdict precedes the child intent");
+}
+
+#[tokio::test]
+async fn cancel_settles_a_write_effect_then_its_intent_then_one_run_verdict() {
+    let harness = harness_for(
+        deadline_agent_plan("write"),
+        vec![online(WORKER, &["net.unrestricted"])],
+        None,
+    );
+    let input_ts = harness.world.now_ms();
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    let child = dispatched_child(&harness);
+    harness.world.children.lock().expect("children").insert(
+        child,
+        vec![
+            event(
+                child,
+                1,
+                EventKind::InputAdmitted,
+                json!({"role": "user", "content": "running"}),
+                input_ts,
+            ),
+            event(
+                child,
+                2,
+                EventKind::ToolCall,
+                json!({"call_id": "c1", "tool": "write", "args": {}}),
+                input_ts + 1,
+            ),
+        ],
+    );
+    harness
+        .world
+        .queue_input(json!({"role": "user", "content": "cancel"}));
+    assert!(matches!(
+        fresh_tick(&harness).await,
+        LoopOutcome::Stopped { .. }
+    ));
+
+    let events = harness.world.run_events();
+    let step = verdict(&events, "step:fetch").expect("cut-off step verdict");
+    assert_eq!(step.bytes["job"]["outcome"], "needs_operator");
+    assert_eq!(step.bytes["checks"][0]["name"], "cancelled");
+    assert!(
+        step.bytes["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|check| check["name"] == "effect_gate" && check["passed"] == false)
+    );
+    let run = status::run_verdict(&events).expect("one run verdict");
+    assert_eq!(
+        run.outcome,
+        kian_superagent::job::outcome::RunOutcome::Cancelled
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind == EventKind::EvidenceVerdict)
+            .filter(|event| event.bytes["gate"] == "run")
+            .count(),
+        1
+    );
+    let cancels = harness.world.cancels.lock().expect("cancels");
+    assert_eq!(cancels.len(), 1);
+    assert!(cancels[0].1);
+    assert_eq!(alert_count(&harness), 0);
+}
+
+#[tokio::test]
+async fn cancel_closes_an_operator_hold_as_cancelled_without_rewriting_the_step() {
+    let harness = harness_for(
+        deliver_only_plan(true),
+        Vec::new(),
+        Some(ChannelError::Timeout),
+    );
+    let mut stream = harness.driver.drive(context(&harness));
+    assert!(matches!(
+        next_outcome(&mut stream).await,
+        LoopOutcome::TurnDone
+    ));
+    assert!(matches!(
+        next_outcome(&mut stream).await,
+        LoopOutcome::SoftFailed { .. }
+    ));
+    push_event(
+        &harness,
+        EventKind::SessionEnded {
+            reason: EndReason::Failed,
+        },
+        json!({}),
+    );
+    drop(stream);
+
+    harness
+        .world
+        .queue_input(json!({"role": "user", "content": "cancel"}));
+    assert!(matches!(
+        fresh_tick(&harness).await,
+        LoopOutcome::Stopped { .. }
+    ));
+    let events = harness.world.run_events();
+    let step = verdict(&events, "step:notify").expect("held step verdict");
+    assert_eq!(step.bytes["job"]["outcome"], "needs_operator");
+    let run = status::run_verdict(&events).expect("cancelled run verdict");
+    assert_eq!(
+        run.outcome,
+        kian_superagent::job::outcome::RunOutcome::Cancelled
+    );
+    assert_eq!(run.payload["job"]["reason"], "cancelled");
+    assert_eq!(alert_count(&harness), 0);
+}
+
+#[tokio::test]
+async fn an_accepted_assumption_derives_exactly_one_continuation_attempt() {
+    let harness = harness_for(
+        effect_hold_plan(),
+        vec![online(WORKER, &["net.unrestricted"])],
+        None,
+    );
+    enter_effect_hold(&harness).await;
+    push_assumption(&harness, 1);
+
+    let outcome = fresh_tick(&harness).await;
+    assert!(matches!(outcome, LoopOutcome::TurnDone));
+    let dispatches = status::dispatches(&harness.world.run_events());
+    assert_eq!(dispatches.len(), 2);
+    assert_eq!(dispatches[0].attempt, 1);
+    assert_eq!(dispatches[1].attempt, 2);
+    assert_eq!(admit_count(&harness), 2);
+
+    push_assumption(&harness, 1);
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    assert_eq!(
+        status::dispatches(&harness.world.run_events()).len(),
+        2,
+        "a duplicate committed assumption cannot derive a third attempt"
+    );
+
+    let second = status::dispatches(&harness.world.run_events())
+        .into_iter()
+        .find(|record| record.attempt == 2)
+        .expect("the continuation dispatch");
+    harness.world.children.lock().expect("children").insert(
+        second.child,
+        child_stream(second.child, EndReason::Completed),
+    );
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    assert!(matches!(
+        fresh_tick(&harness).await,
+        LoopOutcome::Stopped { .. }
+    ));
+    let verdict = status::run_verdict(&harness.world.run_events()).expect("run verdict");
+    assert_eq!(
+        verdict.outcome,
+        kian_superagent::job::outcome::RunOutcome::Succeeded
+    );
+}
+
+#[tokio::test]
+async fn a_needs_operator_continuation_is_final_effect_unknown() {
+    let harness = harness_for(
+        effect_hold_plan(),
+        vec![online(WORKER, &["net.unrestricted"])],
+        None,
+    );
+    enter_effect_hold(&harness).await;
+    push_assumption(&harness, 1);
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    let second = status::dispatches(&harness.world.run_events())
+        .into_iter()
+        .find(|record| record.attempt == 2)
+        .expect("the continuation dispatch");
+    harness
+        .world
+        .children
+        .lock()
+        .expect("children")
+        .insert(second.child, interrupted_write_child(second.child));
+
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    assert!(matches!(
+        fresh_tick(&harness).await,
+        LoopOutcome::SoftFailed { .. }
+    ));
+    let events = harness.world.run_events();
+    let run = status::run_verdict(&events).expect("the final run verdict");
+    assert_eq!(
+        run.outcome,
+        kian_superagent::job::outcome::RunOutcome::Failed
+    );
+    assert_eq!(run.payload["job"]["reason"], "effect_unknown");
+    assert_eq!(run.payload["job"]["failed_step"], "publish");
+    assert_eq!(
+        status::verdicts(&events)
+            .into_iter()
+            .filter(|verdict| verdict.step == "publish")
+            .count(),
+        2,
+        "the original verdict and continuation verdict both remain"
+    );
+}
+
+#[tokio::test]
+async fn a_cancel_after_acceptance_closes_the_run_cancelled() {
+    let harness = harness_for(
+        effect_hold_plan(),
+        vec![online(WORKER, &["net.unrestricted"])],
+        None,
+    );
+    enter_effect_hold(&harness).await;
+    push_assumption(&harness, 1);
+    harness
+        .world
+        .queue_input(json!({"role": "user", "content": "cancel"}));
+
+    assert!(matches!(
+        fresh_tick(&harness).await,
+        LoopOutcome::Stopped { .. }
+    ));
+    let events = harness.world.run_events();
+    let run = status::run_verdict(&events).expect("cancelled run verdict");
+    assert_eq!(
+        run.outcome,
+        kian_superagent::job::outcome::RunOutcome::Cancelled
+    );
+    assert_eq!(
+        status::dispatches(&events).len(),
+        1,
+        "cancel won before the authorized continuation dispatched"
+    );
+}
+
+#[tokio::test]
+async fn a_cancel_interrupts_an_authorized_continuation_and_closes_cancelled() {
+    let harness = harness_for(
+        effect_hold_plan(),
+        vec![online(WORKER, &["net.unrestricted"])],
+        None,
+    );
+    enter_effect_hold(&harness).await;
+    push_assumption(&harness, 1);
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    let second = status::dispatches(&harness.world.run_events())
+        .into_iter()
+        .find(|record| record.attempt == 2)
+        .expect("the continuation dispatch");
+    harness.world.children.lock().expect("children").insert(
+        second.child,
+        vec![event(
+            second.child,
+            1,
+            EventKind::InputAdmitted,
+            json!({"role": "user", "content": "writing"}),
+            harness.world.now_ms(),
+        )],
+    );
+    harness
+        .world
+        .queue_input(json!({"role": "user", "content": "cancel"}));
+
+    assert!(matches!(
+        fresh_tick(&harness).await,
+        LoopOutcome::Stopped { .. }
+    ));
+    let events = harness.world.run_events();
+    let run = status::run_verdict(&events).expect("cancelled run verdict");
+    assert_eq!(
+        run.outcome,
+        kian_superagent::job::outcome::RunOutcome::Cancelled
+    );
+    assert_eq!(
+        status::verdicts(&events)
+            .into_iter()
+            .filter(|verdict| verdict.step == "publish")
+            .count(),
+        2,
+        "the continuation is settled before the cancelled run verdict"
+    );
+}
+
+#[tokio::test]
+async fn a_deadline_during_the_hold_leaves_no_run_verdict() {
+    let harness = harness_for(
+        effect_hold_plan(),
+        vec![online(WORKER, &["net.unrestricted"])],
+        None,
+    );
+    enter_effect_hold(&harness).await;
+    let input_ts = harness.world.run_events()[0].ts;
+    *harness.world.clock.lock().expect("clock") = input_ts + 60_001;
+
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    assert!(status::run_verdict(&harness.world.run_events()).is_none());
+    assert_eq!(status::dispatches(&harness.world.run_events()).len(), 1);
 }
 
 fn verdict<'a>(events: &'a [Event], gate: &str) -> Option<&'a Event> {
@@ -2151,7 +4510,7 @@ async fn optional_unverified_makes_the_run_unverified() {
 }
 
 #[tokio::test]
-async fn optional_needs_operator_fails_the_run_with_effect_unknown() {
+async fn optional_needs_operator_still_enters_the_operator_hold() {
     let harness = harness_for(
         deliver_only_plan(true),
         Vec::new(),
@@ -2166,10 +4525,16 @@ async fn optional_needs_operator_fails_the_run_with_effect_unknown() {
         next_outcome(&mut stream).await,
         LoopOutcome::SoftFailed { .. }
     ));
-    let run = status::run_verdict(&harness.world.run_events()).expect("run verdict");
-    assert_eq!(run.payload["job"]["outcome"], "failed");
-    assert_eq!(run.payload["job"]["reason"], "effect_unknown");
-    assert_eq!(run.payload["job"]["failed_step"], "notify");
+    assert!(status::run_verdict(&harness.world.run_events()).is_none());
+    assert_eq!(alert_count(&harness), 0);
+    push_event(
+        &harness,
+        EventKind::SessionEnded {
+            reason: EndReason::Failed,
+        },
+        json!({}),
+    );
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
 }
 
 #[tokio::test]
@@ -2358,7 +4723,7 @@ async fn the_deadline_starts_at_the_first_job_input_not_session_creation() {
 }
 
 #[tokio::test]
-async fn a_deadline_with_a_possible_write_effect_is_effect_unknown() {
+async fn a_deadline_with_a_possible_write_effect_enters_the_operator_hold() {
     let harness = harness_for(
         deadline_agent_plan("write"),
         vec![online(WORKER, &["net.unrestricted"])],
@@ -2396,9 +4761,295 @@ async fn a_deadline_with_a_possible_write_effect_is_effect_unknown() {
         fresh_tick(&harness).await,
         LoopOutcome::SoftFailed { .. }
     ));
-    let run = status::run_verdict(&harness.world.run_events()).expect("run verdict");
-    assert_eq!(run.payload["job"]["reason"], "effect_unknown");
-    assert_eq!(run.payload["job"]["failed_step"], "fetch");
+    let events = harness.world.run_events();
+    assert!(status::run_verdict(&events).is_none());
+    let step = status::verdicts(&events)
+        .into_iter()
+        .find(|verdict| verdict.step == "fetch")
+        .expect("the held timeout verdict");
+    assert_eq!(step.outcome, Some(AttemptOutcome::NeedsOperator));
+    push_event(
+        &harness,
+        EventKind::SessionEnded {
+            reason: EndReason::Failed,
+        },
+        json!({}),
+    );
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+}
+
+#[derive(Clone, Copy)]
+enum TimeoutChildFacts {
+    Running,
+    ToolCall,
+    Receipt,
+}
+
+async fn assert_timeout_cutoff(
+    effect: &str,
+    child_facts: Option<TimeoutChildFacts>,
+    expected: AttemptOutcome,
+) {
+    let harness = harness_for(
+        deadline_agent_plan(effect),
+        vec![online(WORKER, &["net.unrestricted"])],
+        None,
+    );
+    let input_ts = harness.world.now_ms();
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    let child = dispatched_child(&harness);
+    if let Some(facts) = child_facts {
+        let mut events = vec![event(
+            child,
+            1,
+            EventKind::InputAdmitted,
+            json!({"role": "user", "content": "running"}),
+            input_ts,
+        )];
+        match facts {
+            TimeoutChildFacts::Running => {}
+            TimeoutChildFacts::ToolCall => events.push(event(
+                child,
+                2,
+                EventKind::ToolCall,
+                json!({"call_id": "c1", "tool": "write", "args": {}}),
+                input_ts + 1,
+            )),
+            TimeoutChildFacts::Receipt => events.push(event(
+                child,
+                2,
+                EventKind::ChannelDelivered,
+                json!({
+                    "call_id": "job:deliver:fetch:1",
+                    "channel": "mock-im",
+                    "target": {"handle": "owner"},
+                    "parts_sent": 1,
+                    "parts_total": 1
+                }),
+                input_ts + 1,
+            )),
+        }
+        harness
+            .world
+            .children
+            .lock()
+            .expect("children")
+            .insert(child, events);
+    }
+    *harness.world.clock.lock().expect("clock") = input_ts + 1_000;
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+
+    let events = harness.world.run_events();
+    let verdict = status::verdicts(&events)
+        .into_iter()
+        .find(|verdict| verdict.step == "fetch")
+        .expect("the cutoff verdict");
+    assert_eq!(verdict.outcome, Some(expected));
+    let payload = events
+        .iter()
+        .rev()
+        .find(|event| {
+            event.kind == EventKind::EvidenceVerdict
+                && event.bytes["gate"].as_str() == Some("step:fetch")
+        })
+        .expect("the timeout verdict payload");
+    assert!(
+        payload.bytes["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|check| check["name"] == "timeout")
+    );
+    assert!(
+        payload.bytes["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|check| check["name"] == "effect_gate")
+    );
+    let cancels = harness.world.cancels.lock().expect("cancels");
+    assert_eq!(cancels.len(), 1);
+    assert!(
+        cancels[0].1,
+        "the attempt verdict must commit before the child-cancel intent"
+    );
+}
+
+#[tokio::test]
+async fn timeout_classification_uses_terminal_child_facts_and_the_effect_gate() {
+    assert_timeout_cutoff(
+        "read",
+        Some(TimeoutChildFacts::Running),
+        AttemptOutcome::TimedOut,
+    )
+    .await;
+    assert_timeout_cutoff(
+        "write",
+        Some(TimeoutChildFacts::ToolCall),
+        AttemptOutcome::NeedsOperator,
+    )
+    .await;
+    assert_timeout_cutoff(
+        "write",
+        Some(TimeoutChildFacts::Receipt),
+        AttemptOutcome::NeedsOperator,
+    )
+    .await;
+    assert_timeout_cutoff(
+        "write",
+        Some(TimeoutChildFacts::Running),
+        AttemptOutcome::TimedOut,
+    )
+    .await;
+    assert_timeout_cutoff("write", None, AttemptOutcome::NeedsOperator).await;
+}
+
+#[tokio::test]
+async fn a_committed_child_end_wins_over_the_timeout_cutoff() {
+    let harness = harness_for(
+        deadline_agent_plan("write"),
+        vec![online(WORKER, &["net.unrestricted"])],
+        None,
+    );
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    let child = dispatched_child(&harness);
+    harness
+        .world
+        .children
+        .lock()
+        .expect("children")
+        .insert(child, child_stream(child, EndReason::Completed));
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    assert_eq!(
+        status::verdicts(&harness.world.run_events())[0].outcome,
+        Some(AttemptOutcome::Succeeded)
+    );
+    assert!(
+        harness.world.cancels.lock().expect("cancels").is_empty(),
+        "an already terminal child needs no cancellation obligation"
+    );
+}
+
+#[tokio::test]
+async fn ambiguous_child_cancel_parks_and_retries_the_same_intent() {
+    let harness = harness_for(
+        deadline_agent_plan("read"),
+        vec![online(WORKER, &["net.unrestricted"])],
+        None,
+    );
+    let input_ts = harness.world.now_ms();
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    let child = dispatched_child(&harness);
+    harness.world.children.lock().expect("children").insert(
+        child,
+        vec![event(
+            child,
+            1,
+            EventKind::InputAdmitted,
+            json!({"role": "user", "content": "running"}),
+            input_ts,
+        )],
+    );
+    *harness
+        .world
+        .cancel_failures
+        .lock()
+        .expect("cancel failures") = 1;
+    *harness.world.clock.lock().expect("clock") = input_ts + 1_000;
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    assert!(
+        status::run_verdict(&harness.world.run_events()).is_none(),
+        "an ambiguous admission cannot settle the run"
+    );
+    let first = harness.world.cancels.lock().expect("cancels").clone();
+    assert_eq!(first.len(), 1);
+    let first_key = kian_core::control::InterruptIntent::job_child_cancel_idempotency_key(
+        &first[0].0.run,
+        &first[0].0.step,
+        first[0].0.attempt,
+        first[0].0.target_epoch,
+    );
+
+    assert!(matches!(
+        fresh_tick(&harness).await,
+        LoopOutcome::SoftFailed { .. }
+    ));
+    let cancels = harness.world.cancels.lock().expect("cancels").clone();
+    assert_eq!(cancels.len(), 2);
+    let second_key = kian_core::control::InterruptIntent::job_child_cancel_idempotency_key(
+        &cancels[1].0.run,
+        &cancels[1].0.step,
+        cancels[1].0.attempt,
+        cancels[1].0.target_epoch,
+    );
+    assert_eq!(first_key, second_key);
+    assert!(status::run_verdict(&harness.world.run_events()).is_some());
+}
+
+#[tokio::test]
+async fn child_cancel_port_converges_on_already_terminal_no_child_and_dedupe() {
+    let world = World::new();
+    let port = FakeCancelPort(Arc::clone(&world));
+    let child = SessionId::new();
+    let request = ChildCancelRequest {
+        run: format!("{JOB}@{SLOT}"),
+        step: "fetch".to_string(),
+        attempt: 1,
+        child,
+        target_epoch: Some(1),
+        requested_by: "job".to_string(),
+        requested_at_ms: 10,
+        reason: "timeout".to_string(),
+    };
+
+    assert_eq!(
+        port.cancel(request.clone()).await,
+        Ok(ChildCancelOutcome::SatisfiedNoChild)
+    );
+    world.children.lock().expect("children").insert(
+        child,
+        vec![
+            event(
+                child,
+                1,
+                EventKind::InputAdmitted,
+                json!({"role": "user", "content": "running"}),
+                1,
+            ),
+            event(
+                child,
+                2,
+                EventKind::SessionEnded {
+                    reason: EndReason::Completed,
+                },
+                json!({}),
+                2,
+            ),
+        ],
+    );
+    assert_eq!(
+        port.cancel(request.clone()).await,
+        Ok(ChildCancelOutcome::AlreadyTerminal)
+    );
+
+    world.children.lock().expect("children").insert(
+        child,
+        vec![event(
+            child,
+            1,
+            EventKind::InputAdmitted,
+            json!({"role": "user", "content": "running"}),
+            1,
+        )],
+    );
+    assert_eq!(
+        port.cancel(request.clone()).await,
+        Ok(ChildCancelOutcome::Accepted)
+    );
+    assert_eq!(
+        port.cancel(request).await,
+        Ok(ChildCancelOutcome::Deduplicated)
+    );
 }
 
 #[tokio::test]
@@ -2918,4 +5569,616 @@ fn publish_ok_judges_the_receipt_not_the_intent() {
             .unwrap_or_default()
             .contains("does not apply")
     );
+}
+
+fn parallel_read_plan(count: usize, max_parallel: u32) -> JobPlan {
+    let steps: Vec<Value> = (0..count)
+        .map(|index| {
+            json!({
+                "id": format!("read-{index}"),
+                "prompt": format!("read {index}"),
+                "verify": [{"check": "final_message_present"}]
+            })
+        })
+        .collect();
+    serde_json::from_value(json!({
+        "id": JOB,
+        "limits": {"max_parallel": max_parallel},
+        "steps": steps,
+    }))
+    .expect("a parallel read plan")
+}
+
+fn retrying_read_plan(count: usize, max_parallel: u32) -> JobPlan {
+    let steps: Vec<Value> = (0..count)
+        .map(|index| {
+            json!({
+                "id": format!("read-{index}"),
+                "prompt": format!("read {index}"),
+                "retries": 1,
+                "timeout_ms": 1_000,
+                "verify": [{"check": "final_message_present"}]
+            })
+        })
+        .collect();
+    serde_json::from_value(json!({
+        "id": JOB,
+        "limits": {"max_parallel": max_parallel},
+        "steps": steps,
+    }))
+    .expect("a retrying parallel read plan")
+}
+
+fn parallel_deadline_plan(count: usize) -> JobPlan {
+    let steps: Vec<Value> = (0..count)
+        .map(|index| {
+            json!({
+                "id": format!("read-{index}"),
+                "prompt": format!("read {index}"),
+                "verify": [{"check": "final_message_present"}]
+            })
+        })
+        .collect();
+    serde_json::from_value(json!({
+        "id": JOB,
+        "limits": {"max_parallel": 2, "deadline_ms": 60_000},
+        "steps": steps,
+    }))
+    .expect("a parallel deadline plan")
+}
+
+fn mixed_parallel_plan(write_first: bool) -> JobPlan {
+    let read = json!({
+        "id": "read",
+        "prompt": "read",
+        "verify": [{"check": "final_message_present"}]
+    });
+    let write = json!({
+        "id": "write",
+        "prompt": "write",
+        "effect": "write",
+        "verify": [{"check": "final_message_present"}]
+    });
+    let steps = if write_first {
+        vec![write, read]
+    } else {
+        vec![read, write]
+    };
+    serde_json::from_value(json!({
+        "id": JOB,
+        "limits": {"max_parallel": 2},
+        "steps": steps,
+    }))
+    .expect("a mixed read/write plan")
+}
+
+fn dependent_parallel_plan() -> JobPlan {
+    serde_json::from_value(json!({
+        "id": JOB,
+        "limits": {"max_parallel": 3},
+        "steps": [
+            {
+                "id": "read-0",
+                "prompt": "read zero",
+                "verify": [{"check": "final_message_present"}]
+            },
+            {
+                "id": "read-1",
+                "prompt": "read one",
+                "depends_on": ["read-0"],
+                "verify": [{"check": "final_message_present"}]
+            },
+            {
+                "id": "read-2",
+                "prompt": "read two",
+                "verify": [{"check": "final_message_present"}]
+            }
+        ]
+    }))
+    .expect("a dependent parallel plan")
+}
+
+fn deliver_and_read_plan() -> JobPlan {
+    serde_json::from_value(json!({
+        "id": JOB,
+        "limits": {"max_parallel": 2},
+        "steps": [
+            {
+                "id": "send",
+                "action": "deliver",
+                "channel": "mock-im",
+                "target": {"handle": "owner"},
+                "content": {"text": "hello"},
+                "verify": [{
+                    "check": "delivery_receipt",
+                    "channel": "mock-im",
+                    "target": {"handle": "owner"}
+                }]
+            },
+            {
+                "id": "read",
+                "prompt": "read",
+                "verify": [{"check": "final_message_present"}]
+            }
+        ]
+    }))
+    .expect("a deliver/read plan")
+}
+
+fn put_child(harness: &Harness, child: SessionId, ended: EndReason) {
+    harness
+        .world
+        .children
+        .lock()
+        .expect("children")
+        .insert(child, child_stream(child, ended));
+}
+
+fn put_live_child(harness: &Harness, child: SessionId) {
+    let now = harness.world.now_ms();
+    harness.world.children.lock().expect("children").insert(
+        child,
+        vec![event(
+            child,
+            1,
+            EventKind::InputAdmitted,
+            json!({"role": "user", "content": "work"}),
+            now,
+        )],
+    );
+}
+
+fn put_failed_released_child(harness: &Harness, child: SessionId) {
+    let mut events = child_stream(child, EndReason::Failed);
+    events.push(event(
+        child,
+        6,
+        EventKind::ThreadCompleted,
+        json!({"status": "completed"}),
+        harness.world.now_ms(),
+    ));
+    harness
+        .world
+        .children
+        .lock()
+        .expect("children")
+        .insert(child, events);
+}
+
+fn advance_clock(harness: &Harness, delta_ms: u64) {
+    let mut clock = harness.world.clock.lock().expect("clock");
+    *clock = clock.saturating_add(delta_ms);
+}
+
+#[tokio::test]
+async fn independent_reads_overlap_within_the_effective_ceiling() {
+    let plan = parallel_read_plan(3, 2);
+    let harness = harness_for(
+        plan,
+        vec![online("worker-a", &[]), online("worker-b", &[])],
+        None,
+    );
+
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    let dispatches = status::dispatches(&harness.world.run_events());
+    assert_eq!(dispatches.len(), 2, "the cap admits exactly two roots");
+    assert_eq!(dispatches[0].step, "read-0");
+    assert_eq!(dispatches[1].step, "read-1");
+    assert_ne!(
+        dispatches[0].worker, dispatches[1].worker,
+        "reservations consume distinct workers before either child exists"
+    );
+    assert_eq!(
+        dispatches
+            .iter()
+            .map(|record| record.step.as_str())
+            .collect::<Vec<_>>(),
+        vec!["read-0", "read-1"],
+        "candidate order is plan declaration order"
+    );
+
+    put_child(&harness, dispatches[0].child, EndReason::Completed);
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    let dispatches = status::dispatches(&harness.world.run_events());
+    assert_eq!(dispatches.len(), 3);
+    assert_eq!(dispatches[2].step, "read-2");
+    assert_eq!(
+        step_verdict_count(&harness),
+        1,
+        "the tick settles one read and uses the freed slot for the next"
+    );
+}
+
+#[tokio::test]
+async fn a_dependent_read_waits_for_success_while_independent_reads_overlap() {
+    let harness = harness_for(
+        dependent_parallel_plan(),
+        vec![
+            online("worker-a", &[]),
+            online("worker-b", &[]),
+            online("worker-c", &[]),
+        ],
+        None,
+    );
+
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    let dispatches = status::dispatches(&harness.world.run_events());
+    assert_eq!(
+        dispatches
+            .iter()
+            .map(|record| record.step.as_str())
+            .collect::<Vec<_>>(),
+        vec!["read-0", "read-2"],
+        "the dependent step waits while both independent roots start"
+    );
+
+    put_child(&harness, dispatches[0].child, EndReason::Completed);
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    let dispatches = status::dispatches(&harness.world.run_events());
+    assert_eq!(dispatches.len(), 3);
+    assert_eq!(dispatches[2].step, "read-1");
+}
+
+#[tokio::test]
+async fn max_parallel_one_keeps_declaration_order_and_serial_dispatch() {
+    let harness = harness_for(
+        parallel_read_plan(2, 1),
+        vec![online("worker-a", &[]), online("worker-b", &[])],
+        None,
+    );
+
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    assert_eq!(dispatch_count(&harness), 1);
+    assert_eq!(
+        status::dispatches(&harness.world.run_events())[0].step,
+        "read-0"
+    );
+
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    assert_eq!(
+        dispatch_count(&harness),
+        1,
+        "the sole slot stays occupied while the first attempt is outstanding"
+    );
+
+    let child = status::dispatches(&harness.world.run_events())[0].child;
+    put_child(&harness, child, EndReason::Completed);
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    assert_eq!(
+        step_verdict_count(&harness),
+        1,
+        "the serial tick commits only the settlement"
+    );
+    assert_eq!(
+        dispatch_count(&harness),
+        1,
+        "the next step waits for the following serial tick"
+    );
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    let dispatches = status::dispatches(&harness.world.run_events());
+    assert_eq!(
+        dispatches
+            .iter()
+            .map(|record| record.step.as_str())
+            .collect::<Vec<_>>(),
+        vec!["read-0", "read-1"]
+    );
+}
+
+#[tokio::test]
+async fn write_effect_steps_are_exclusive_and_block_reads() {
+    for write_first in [true, false] {
+        let harness = harness_for(
+            mixed_parallel_plan(write_first),
+            vec![online("worker-a", &[]), online("worker-b", &[])],
+            None,
+        );
+        assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+        let dispatches = status::dispatches(&harness.world.run_events());
+        let expected = if write_first { "write" } else { "read" };
+        assert_eq!(
+            dispatches.len(),
+            1,
+            "a write cannot overlap a read in either declaration order"
+        );
+        assert_eq!(dispatches[0].step, expected);
+    }
+}
+
+#[tokio::test]
+async fn a_delivery_intent_occupies_an_exclusive_slot_before_observation() {
+    let harness = harness_for(deliver_and_read_plan(), vec![online("worker-a", &[])], None);
+    push_event(
+        &harness,
+        EventKind::ToolCall,
+        json!({
+            "tool": "reply",
+            "call_id": "job:deliver:send:1",
+            "args": {
+                "channel": "mock-im",
+                "target": {"handle": "owner"},
+                "content": {"text": "hello"}
+            }
+        }),
+    );
+
+    assert!(matches!(
+        fresh_tick(&harness).await,
+        LoopOutcome::SoftFailed { .. }
+    ));
+    assert_eq!(
+        dispatch_count(&harness),
+        0,
+        "an outstanding deliver intent blocks every other start"
+    );
+    assert!(
+        harness.world.sends.lock().expect("sends").is_empty(),
+        "observation does not resend an unresolved intent"
+    );
+    assert_eq!(
+        status::verdicts(&harness.world.run_events())
+            .into_iter()
+            .find(|verdict| verdict.step == "send")
+            .and_then(|verdict| verdict.outcome),
+        Some(AttemptOutcome::NeedsOperator)
+    );
+}
+
+#[tokio::test]
+async fn a_never_started_reservation_consumes_a_worker_and_slot() {
+    let harness = harness_for(
+        parallel_read_plan(3, 2),
+        vec![online("worker-a", &[])],
+        None,
+    );
+
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    assert_eq!(dispatch_count(&harness), 1);
+    assert!(
+        harness.world.children.lock().expect("children").is_empty(),
+        "the first reservation has no child stream yet"
+    );
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    assert_eq!(
+        dispatch_count(&harness),
+        1,
+        "NeverStarted is not free capacity and a second read cannot reuse the worker"
+    );
+}
+
+#[tokio::test]
+async fn every_completed_attempt_is_settled_and_retries_wait_for_the_next_tick() {
+    let harness = harness_for(
+        retrying_read_plan(2, 2),
+        vec![online("worker-a", &[]), online("worker-b", &[])],
+        None,
+    );
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    let first = status::dispatches(&harness.world.run_events());
+    assert_eq!(first.len(), 2);
+    for record in &first {
+        put_failed_released_child(&harness, record.child);
+    }
+
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    assert_eq!(
+        step_verdict_count(&harness),
+        2,
+        "one tick settles every in-flight attempt"
+    );
+    assert_eq!(
+        dispatch_count(&harness),
+        2,
+        "a settlement is never followed by its own retry in the same tick"
+    );
+
+    advance_clock(&harness, 2_000);
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    let dispatches = status::dispatches(&harness.world.run_events());
+    assert_eq!(dispatches.len(), 4);
+    assert_eq!(
+        dispatches[2..]
+            .iter()
+            .map(|record| (record.step.as_str(), record.attempt))
+            .collect::<Vec<_>>(),
+        vec![("read-0", 2), ("read-1", 2)],
+        "due retries are dispatched in plan declaration order on the next tick"
+    );
+}
+
+#[tokio::test]
+async fn simultaneous_failures_keep_declaration_order_in_the_run_verdict() {
+    let harness = harness_for(
+        parallel_read_plan(2, 2),
+        vec![online("worker-a", &[]), online("worker-b", &[])],
+        None,
+    );
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    let dispatches = status::dispatches(&harness.world.run_events());
+    for record in &dispatches {
+        put_child(&harness, record.child, EndReason::Failed);
+    }
+
+    assert!(matches!(
+        fresh_tick(&harness).await,
+        LoopOutcome::SoftFailed { .. }
+    ));
+    let events = harness.world.run_events();
+    assert_eq!(step_verdict_count(&harness), 2);
+    let run = status::run_verdict(&events).expect("run verdict");
+    assert_eq!(run.payload["job"]["failed_step"], "read-0");
+    assert_eq!(run.payload["job"]["reason"], "step_failed");
+}
+
+#[tokio::test]
+async fn abandoned_live_children_keep_slots_and_workers_after_timeout_settlement() {
+    let harness = harness_for(
+        retrying_read_plan(3, 2),
+        vec![online("worker-a", &[]), online("worker-b", &[])],
+        None,
+    );
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    let first = status::dispatches(&harness.world.run_events());
+    assert_eq!(first.len(), 2);
+    for record in &first {
+        put_live_child(&harness, record.child);
+    }
+
+    advance_clock(&harness, 2_000);
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    assert_eq!(
+        step_verdict_count(&harness),
+        2,
+        "timeout settles both in-flight attempts"
+    );
+    assert_eq!(
+        dispatch_count(&harness),
+        2,
+        "two abandoned live children still occupy both slots"
+    );
+
+    advance_clock(&harness, 2_000);
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    assert_eq!(
+        dispatch_count(&harness),
+        2,
+        "the live children keep both work slots and workers after settlement"
+    );
+}
+
+#[tokio::test]
+async fn the_run_deadline_settles_every_in_flight_attempt_then_the_run() {
+    let harness = harness_for(
+        parallel_deadline_plan(2),
+        vec![online("worker-a", &[]), online("worker-b", &[])],
+        None,
+    );
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    let first = status::dispatches(&harness.world.run_events());
+    assert_eq!(first.len(), 2);
+    for record in &first {
+        put_live_child(&harness, record.child);
+    }
+
+    advance_clock(&harness, 60_000);
+    assert!(matches!(
+        fresh_tick(&harness).await,
+        LoopOutcome::SoftFailed { .. }
+    ));
+    let events = harness.world.run_events();
+    let step_verdicts = status::verdicts(&events)
+        .into_iter()
+        .filter(|verdict| verdict.step.starts_with("read-"))
+        .collect::<Vec<_>>();
+    assert_eq!(step_verdicts.len(), 2);
+    assert!(
+        step_verdicts
+            .iter()
+            .all(|verdict| verdict.outcome == Some(AttemptOutcome::TimedOut))
+    );
+    assert_eq!(harness.world.cancels.lock().expect("cancels").len(), 2);
+    let run = status::run_verdict(&events).expect("deadline run verdict");
+    assert_eq!(run.payload["job"]["reason"], "deadline_exceeded");
+}
+
+#[tokio::test]
+async fn a_waiting_cross_run_gate_uses_no_slot_and_fails_at_the_defer_bound() {
+    let harness = harness_for(
+        cross_run_agent_plan(100, 2),
+        vec![online("worker-a", &[]), online("worker-b", &[])],
+        None,
+    );
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    assert_eq!(
+        dispatch_count(&harness),
+        0,
+        "a pending lookup is not an attempt"
+    );
+    assert_eq!(
+        harness
+            .world
+            .run_events()
+            .iter()
+            .filter(|event| event.kind == EventKind::ChannelDelivered)
+            .count(),
+        1,
+        "an independent deliver step runs while the lookup waits"
+    );
+
+    advance_clock(&harness, 100);
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    let events = harness.world.run_events();
+    let dependency = status::step_verdicts(&events)
+        .into_iter()
+        .filter(|verdict| verdict.step == "consume")
+        .collect::<Vec<_>>();
+    assert_eq!(dependency.len(), 1);
+    assert_eq!(dependency[0].outcome, Some(AttemptOutcome::Failed));
+    assert_eq!(
+        dependency[0].checks.as_ref().unwrap()[0]["name"],
+        "dependency_failed"
+    );
+    assert_eq!(
+        dependency[0].checks.as_ref().unwrap()[0]["detail"],
+        "run_not_found"
+    );
+
+    assert!(matches!(
+        fresh_tick(&harness).await,
+        LoopOutcome::SoftFailed { .. }
+    ));
+    assert_eq!(
+        status::step_verdicts(&harness.world.run_events())
+            .into_iter()
+            .filter(|verdict| verdict.step == "consume")
+            .count(),
+        1,
+        "the failed dependency is terminal and is not retried"
+    );
+    let run = status::run_verdict(&harness.world.run_events()).expect("run verdict");
+    assert_eq!(run.payload["job"]["reason"], "dependency_failed");
+}
+
+#[tokio::test]
+async fn a_satisfied_exact_cross_run_gate_dispatches_the_consumer() {
+    let harness = harness_for(
+        cross_run_agent_plan(100, 0),
+        vec![online("worker-a", &[]), online("worker-b", &[])],
+        None,
+    );
+    seed_upstream(
+        &harness,
+        kian_superagent::job::outcome::RunOutcome::Succeeded,
+        AttemptOutcome::Succeeded,
+    );
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    let events = harness.world.run_events();
+    assert_eq!(dispatch_count(&harness), 1);
+    let started = events
+        .iter()
+        .find(|event| event.kind == EventKind::ThreadStarted)
+        .expect("consumer dispatch");
+    assert_eq!(started.bytes["job"]["step"], "consume");
+    assert!(
+        status::step_verdicts(&events)
+            .iter()
+            .all(|verdict| verdict.step != "consume")
+    );
+}
+
+#[tokio::test]
+async fn a_stalled_lookup_read_is_bounded_by_the_conductor_tick() {
+    let harness = harness_for(
+        cross_run_agent_plan(100, 0),
+        vec![online("worker-a", &[]), online("worker-b", &[])],
+        None,
+    );
+    harness.world.lookup_hangs.store(true, Ordering::Release);
+    let started = std::time::Instant::now();
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "a stalled lookup must be cancelled at the tick ceiling"
+    );
+    assert_eq!(dispatch_count(&harness), 0);
 }

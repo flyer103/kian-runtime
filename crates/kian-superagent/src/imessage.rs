@@ -48,6 +48,8 @@ use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 use tracing::warn;
 
+use crate::delivery::{delivery_part_key, validate_delivery_key};
+
 pub mod bridge;
 pub mod handle;
 
@@ -627,6 +629,10 @@ impl ChannelAdapter for ImessageChannel {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move { send_delivery(&inner, &out).await })
     }
+
+    fn supports_delivery_idempotency(&self) -> bool {
+        true
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -828,11 +834,21 @@ fn own_echo(inner: &Inner, guid: &str) -> Option<String> {
 /// Sends one delivery. Every failure is an honest [`ChannelError`] with
 /// redacted text (no token, no headers).
 async fn send_delivery(inner: &Inner, out: &ChannelDelivery) -> Result<SendReceipt, ChannelError> {
+    if out.attachment.is_some() {
+        return Err(ChannelError::DeliveryFailed(
+            "imessage exact-byte artifact attachments are not implemented; refused before send"
+                .into(),
+        ));
+    }
     if out.channel != inner.name {
         return Err(ChannelError::DeliveryFailed(format!(
             "delivery named channel `{}` handed to the imessage channel `{}`",
             out.channel, inner.name
         )));
+    }
+    if let Some(key) = out.delivery_key.as_deref() {
+        validate_delivery_key(key)
+            .map_err(|reason| ChannelError::DeliveryFailed(format!("imessage {reason}")))?;
     }
     // The channel-defined target may arrive as a JSON object or as a
     // JSON-encoded string (tool-argument dialects differ); parse the
@@ -875,7 +891,14 @@ async fn send_delivery(inner: &Inner, out: &ChannelDelivery) -> Result<SendRecei
         .get(&handle)
         .cloned();
     if let Some(voice) = voice_payload(&out.content)? {
-        return send_voice(inner, &handle, chat_guid, voice).await;
+        return send_voice(
+            inner,
+            &handle,
+            chat_guid,
+            voice,
+            out.delivery_key.as_deref(),
+        )
+        .await;
     }
     let text = match &out.content {
         Value::String(s) => s.clone(),
@@ -899,7 +922,12 @@ async fn send_delivery(inner: &Inner, out: &ChannelDelivery) -> Result<SendRecei
     let total = parts.len();
     let mut last_receipt = None;
     for (index, part) in parts.into_iter().enumerate() {
-        let client_id = delivery_client_id(&inner.name, &handle, index, total, &part);
+        let client_id = if let Some(key) = out.delivery_key.as_deref() {
+            delivery_part_key(key, index + 1, total)
+                .map_err(|reason| ChannelError::DeliveryFailed(format!("imessage {reason}")))?
+        } else {
+            delivery_client_id(&inner.name, &handle, index, total, &part)
+        };
         let request = SendRequest::new(
             client_id.clone(),
             handle.clone(),
@@ -1015,8 +1043,12 @@ async fn send_voice(
     handle: &str,
     chat_guid: Option<String>,
     voice: VoiceRequest,
+    delivery_key: Option<&str>,
 ) -> Result<SendReceipt, ChannelError> {
-    let client_id = voice_client_id(&inner.name, handle, &voice.payload.media_type, &voice.text);
+    let client_id = delivery_key.map_or_else(
+        || voice_client_id(&inner.name, handle, &voice.payload.media_type, &voice.text),
+        str::to_string,
+    );
     let request = SendRequest::new(
         client_id.clone(),
         handle,
@@ -1640,6 +1672,11 @@ mod tests {
         let c = delivery_client_id("imessage", "+14155551212", 1, 2, "hello");
         let d = delivery_client_id("imessage", "+14155551212", 0, 2, "hell0");
         assert_eq!(a, b);
+        assert_eq!(a, "5ccf3eae1fb8a513d5803d4d3d7b4d71");
+        assert_eq!(
+            delivery_client_id("imessage", "+14155551212", 0, 1, "hello"),
+            "185829bd627664755c76d66c36808922"
+        );
         assert_ne!(a, c);
         assert_ne!(a, d);
         assert_eq!(a.len(), 32);

@@ -83,8 +83,12 @@ pub const MIN_STEP_TIMEOUT_MS: u64 = 1_000;
 /// The shortest run budget (§7.4 V9).
 pub const MIN_DEADLINE_MS: u64 = 60_000;
 
-/// `limits.max_parallel` in v1 (§7.4 V10).
-pub const MAX_PARALLEL_V1: u32 = 1;
+/// The ceiling of `limits.max_parallel` (§7.4 V10).
+pub const MAX_PARALLEL: u32 = 32;
+
+/// The `limits.max_parallel` default: a run starts serial unless the plan
+/// asks for more (§7.4 V10).
+pub const DEFAULT_MAX_PARALLEL: u32 = 1;
 
 /// How many consecutive failed runs close the manual-trigger breaker when a
 /// job does not declare `limits.consecutive_failures`
@@ -121,7 +125,7 @@ pub struct JobLimits {
     /// input ts (§8.7).
     #[serde(default = "default_deadline_ms")]
     pub deadline_ms: u64,
-    /// Steps dispatched at once. v1 is serial (§7.4 V10).
+    /// Steps dispatched at once, at most [`MAX_PARALLEL`] (§7.4 V10).
     #[serde(default = "default_max_parallel")]
     pub max_parallel: u32,
     /// Soft worker preference inherited by steps that declare none (§9.3).
@@ -177,7 +181,7 @@ impl Default for JobLimits {
     fn default() -> Self {
         Self {
             deadline_ms: DEFAULT_DEADLINE_MS,
-            max_parallel: MAX_PARALLEL_V1,
+            max_parallel: DEFAULT_MAX_PARALLEL,
             prefer: Vec::new(),
             accept_unverified: Vec::new(),
             defer_budget_ms: DEFAULT_DEFER_BUDGET_MS,
@@ -187,6 +191,23 @@ impl Default for JobLimits {
             consecutive_failures: DEFAULT_CONSECUTIVE_FAILURES,
         }
     }
+}
+
+/// One exact cross-run dependency (ADR-096): the target run is `job@slot` and
+/// the target fact is `step`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunDependency {
+    /// The target job id.
+    pub job: String,
+    /// The exact target slot token.
+    pub slot: String,
+    /// The target step id.
+    pub step: String,
+    /// Whether an unverified target step may satisfy this edge when the
+    /// target run itself is unverified.
+    #[serde(default)]
+    pub accept_unverified: bool,
 }
 
 /// One step of a plan (§7.2).
@@ -221,6 +242,10 @@ pub struct StepPlan {
     /// Steps that must reach a success outcome first (§8.1).
     #[serde(default)]
     pub depends_on: Vec<String>,
+    /// Exact cross-run gates. Omitted when empty so older plans keep their
+    /// frozen bytes and digest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on_runs: Vec<RunDependency>,
     /// Artifact references this step consumes (§12).
     #[serde(default)]
     pub inputs: Vec<ArtifactInput>,
@@ -286,6 +311,8 @@ struct StepPlanWire {
     #[serde(default)]
     depends_on: Vec<String>,
     #[serde(default)]
+    depends_on_runs: Vec<RunDependency>,
+    #[serde(default)]
     inputs: Vec<ArtifactInput>,
     #[serde(default)]
     produces: Option<ArtifactSpec>,
@@ -320,14 +347,27 @@ impl<'de> Deserialize<'de> for StepPlan {
         D: serde::Deserializer<'de>,
     {
         let wire = StepPlanWire::deserialize(deserializer)?;
-        let verify = wire.verify.unwrap_or_else(|| {
-            default_checks(
+        let has_output_schema = wire.output_schema.is_some();
+        let verify = match wire.verify {
+            Some(mut checks) => {
+                if has_output_schema
+                    && matches!(wire.action, StepAction::Agent)
+                    && !checks
+                        .iter()
+                        .any(|check| matches!(check, JobCheck::ReportMatchesSchema))
+                {
+                    checks.push(JobCheck::ReportMatchesSchema);
+                }
+                checks
+            }
+            None => default_checks(
                 wire.action,
                 wire.produces.as_ref(),
+                has_output_schema,
                 wire.channel.as_deref(),
                 wire.target.as_ref(),
-            )
-        });
+            ),
+        };
         Ok(Self {
             id: wire.id,
             action: wire.action,
@@ -337,6 +377,7 @@ impl<'de> Deserialize<'de> for StepPlan {
             allow_offline: wire.allow_offline,
             prefer: wire.prefer,
             depends_on: wire.depends_on,
+            depends_on_runs: wire.depends_on_runs,
             inputs: wire.inputs,
             produces: wire.produces,
             output_schema: wire.output_schema,
@@ -358,6 +399,7 @@ impl<'de> Deserialize<'de> for StepPlan {
 fn default_checks(
     action: StepAction,
     produces: Option<&ArtifactSpec>,
+    output_schema: bool,
     channel: Option<&str>,
     target: Option<&Value>,
 ) -> Vec<JobCheck> {
@@ -368,6 +410,9 @@ fn default_checks(
                 checks.push(JobCheck::ArtifactWithinCap {
                     name: produces.name.clone(),
                 });
+            }
+            if output_schema {
+                checks.push(JobCheck::ReportMatchesSchema);
             }
             checks
         }
@@ -527,8 +572,8 @@ pub enum ArtifactMedia {
     /// no TTL (§12).
     #[default]
     Text,
-    /// A content-addressed blob under the artifact root. Designed, not
-    /// v1 (§21.2).
+    /// A content-addressed blob under the artifact root, carried by an
+    /// event reference rather than inline bytes (§12).
     Binary,
 }
 
@@ -548,12 +593,25 @@ pub struct ArtifactInput {
 pub struct ArtifactSpec {
     /// Artifact name, unique within its producer.
     pub name: String,
-    /// How the bytes are carried; v1 accepts `text` only (V11).
+    /// How the bytes are carried (V11).
     #[serde(default)]
     pub media: ArtifactMedia,
     /// The cap: breaching it fails the step, never truncates (§12.2).
     #[serde(default = "default_max_bytes")]
     pub max_bytes: u64,
+    /// The frozen child-side receipt selector for a binary artifact (V36).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<ArtifactSelector>,
+}
+
+/// The exact child-side tool receipt that produces a binary artifact (§12.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactSelector {
+    /// The tool whose committed call/result pair carries the receipt.
+    pub tool: String,
+    /// The receipt's artifact name; it must equal the producer name.
+    pub artifact_name: String,
 }
 
 /// What a `deliver` step sends (§7.2, §13.2).
@@ -651,7 +709,13 @@ pub enum JobCheck {
         #[serde(default)]
         deny: Vec<String>,
     },
+    /// The child's final answer validates against the step's schema (§11.2).
+    ReportMatchesSchema,
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoCheckParameters {}
 
 #[derive(Deserialize)]
 #[serde(tag = "check", rename_all = "snake_case")]
@@ -680,10 +744,7 @@ enum JobCheckWire {
         #[serde(default)]
         deny: Vec<String>,
     },
-    ReportMatchesSchema {
-        #[serde(default, rename = "schema")]
-        _schema: Value,
-    },
+    ReportMatchesSchema(NoCheckParameters),
 }
 
 impl<'de> Deserialize<'de> for JobCheck {
@@ -713,9 +774,7 @@ impl<'de> Deserialize<'de> for JobCheck {
                 allow,
                 deny,
             }),
-            JobCheckWire::ReportMatchesSchema { .. } => Err(serde::de::Error::custom(
-                "phase_unavailable: report_matches_schema is not available in v1 (V30)",
-            )),
+            JobCheckWire::ReportMatchesSchema(_) => Ok(Self::ReportMatchesSchema),
         }
     }
 }
@@ -733,6 +792,7 @@ impl JobCheck {
             Self::DeliveryReceipt { .. } => "delivery_receipt",
             Self::PublishOk => "publish_ok",
             Self::PatchPathsAllowed { .. } => "patch_paths_allowed",
+            Self::ReportMatchesSchema => "report_matches_schema",
         }
     }
 
@@ -754,7 +814,8 @@ impl JobCheck {
             Self::ArtifactWithinCap { .. }
             | Self::DeliveryReceipt { .. }
             | Self::PublishOk
-            | Self::PatchPathsAllowed { .. } => None,
+            | Self::PatchPathsAllowed { .. }
+            | Self::ReportMatchesSchema => None,
         }
     }
 }
@@ -996,22 +1057,6 @@ pub fn validate_plan(plan: &JobPlan) -> Vec<PlanViolation> {
     validate_evidence(plan, &mut out);
     validate_edges(plan, &mut out);
 
-    if plan.limits.max_parallel != MAX_PARALLEL_V1 {
-        out.push(violation(
-            "V10",
-            "limits.max_parallel",
-            format!(
-                "v1 admits one step at a time; found {}",
-                plan.limits.max_parallel
-            ),
-        ));
-        out.push(violation(
-            "V30",
-            "limits.max_parallel",
-            "phase_unavailable: max_parallel > 1 is not available in v1",
-        ));
-    }
-
     let plan_bytes = canonical_json(&plan.frozen_json()).len();
     if plan_bytes > usize::try_from(plan.limits.max_plan_bytes).unwrap_or(usize::MAX) {
         out.push(violation(
@@ -1025,6 +1070,68 @@ pub fn validate_plan(plan: &JobPlan) -> Vec<PlanViolation> {
     }
 
     out
+}
+
+/// The load-time V38 cycle check across declared jobs.
+///
+/// The graph deliberately follows job ids, not exact slots: if two declared
+/// jobs can name one another, the configuration is refused even when the
+/// particular frozen slots would not form a cycle.
+#[must_use]
+pub fn declared_run_dependency_cycle<'a>(
+    jobs: impl IntoIterator<Item = (&'a str, &'a JobPlan)>,
+) -> Option<Vec<String>> {
+    let jobs: BTreeMap<&str, &JobPlan> = jobs.into_iter().collect();
+    let mut edges: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for (job, plan) in &jobs {
+        let targets = edges.entry(job).or_default();
+        for step in &plan.steps {
+            for dependency in &step.depends_on_runs {
+                if jobs.contains_key(dependency.job.as_str()) {
+                    targets.insert(dependency.job.as_str());
+                }
+            }
+        }
+    }
+
+    fn visit<'a>(
+        node: &'a str,
+        edges: &BTreeMap<&'a str, BTreeSet<&'a str>>,
+        visiting: &mut Vec<&'a str>,
+        done: &mut BTreeSet<&'a str>,
+    ) -> Option<Vec<String>> {
+        if let Some(start) = visiting.iter().position(|candidate| *candidate == node) {
+            let mut cycle: Vec<String> = visiting[start..]
+                .iter()
+                .map(|node| (*node).to_string())
+                .collect();
+            cycle.push(node.to_string());
+            return Some(cycle);
+        }
+        if done.contains(node) {
+            return None;
+        }
+        visiting.push(node);
+        if let Some(next) = edges.get(node) {
+            for child in next {
+                if let Some(cycle) = visit(child, edges, visiting, done) {
+                    return Some(cycle);
+                }
+            }
+        }
+        visiting.pop();
+        done.insert(node);
+        None
+    }
+
+    let mut visiting = Vec::new();
+    let mut done = BTreeSet::new();
+    for node in edges.keys().copied() {
+        if let Some(cycle) = visit(node, &edges, &mut visiting, &mut done) {
+            return Some(cycle);
+        }
+    }
+    None
 }
 
 fn validate_limits(plan: &JobPlan, out: &mut Vec<PlanViolation>) {
@@ -1049,11 +1156,11 @@ fn validate_limits(plan: &JobPlan, out: &mut Vec<PlanViolation>) {
             ));
         }
     }
-    if limits.max_parallel == 0 {
+    if limits.max_parallel == 0 || limits.max_parallel > MAX_PARALLEL {
         out.push(violation(
             "V10",
             "limits.max_parallel",
-            "must be at least 1",
+            format!("must be in 1..={MAX_PARALLEL}"),
         ));
     }
     if limits.inline_max_bytes == 0 || limits.inline_max_bytes > MAX_ARTIFACT_BYTES {
@@ -1154,6 +1261,56 @@ fn validate_step(plan: &JobPlan, index: usize, step: &StepPlan, out: &mut Vec<Pl
         ));
     }
 
+    let mut run_dependencies = BTreeSet::new();
+    for (at, dependency) in step.depends_on_runs.iter().enumerate() {
+        let at_path = format!("{path}.depends_on_runs[{at}]");
+        if !valid_capability_name(&dependency.job) {
+            out.push(violation(
+                "V38",
+                format!("{at_path}.job"),
+                format!("invalid job id {:?}", dependency.job),
+            ));
+        }
+        if dependency.job == plan.id {
+            out.push(violation(
+                "V38",
+                format!("{at_path}.job"),
+                "a step cannot depend on its own job",
+            ));
+        }
+        if !valid_exact_slot(&dependency.slot) {
+            out.push(violation(
+                "V38",
+                format!("{at_path}.slot"),
+                format!(
+                    "slot {:?} is not one exact token; selectors, ranges and whitespace are refused",
+                    dependency.slot
+                ),
+            ));
+        }
+        if !valid_step_id(&dependency.step) {
+            out.push(violation(
+                "V38",
+                format!("{at_path}.step"),
+                format!("invalid step id {:?}", dependency.step),
+            ));
+        }
+        if !run_dependencies.insert((
+            dependency.job.as_str(),
+            dependency.slot.as_str(),
+            dependency.step.as_str(),
+        )) {
+            out.push(violation(
+                "V38",
+                &at_path,
+                format!(
+                    "duplicate run dependency {}@{}:{}",
+                    dependency.job, dependency.slot, dependency.step
+                ),
+            ));
+        }
+    }
+
     if step.retries > MAX_RETRIES {
         out.push(violation(
             "V8",
@@ -1195,17 +1352,42 @@ fn validate_step(plan: &JobPlan, index: usize, step: &StepPlan, out: &mut Vec<Pl
                 format!("must be in 1..={MAX_ARTIFACT_BYTES}"),
             ));
         }
-        if matches!(produces.media, ArtifactMedia::Binary) {
-            out.push(violation(
-                "V11",
-                format!("{path}.produces.media"),
-                "binary artifacts are P3 (§21.2); v1 carries text only",
-            ));
-            out.push(violation(
-                "V30",
-                format!("{path}.produces.media"),
-                "phase_unavailable: binary artifacts are not available in v1",
-            ));
+        match produces.media {
+            ArtifactMedia::Text => {
+                if produces.selector.is_some() {
+                    out.push(violation(
+                        "V36",
+                        format!("{path}.produces.selector"),
+                        "a text artifact declares no selector",
+                    ));
+                }
+            }
+            ArtifactMedia::Binary => match &produces.selector {
+                None => out.push(violation(
+                    "V36",
+                    format!("{path}.produces.selector"),
+                    "a binary artifact declares exactly one selector",
+                )),
+                Some(selector) => {
+                    if selector.tool.trim().is_empty() {
+                        out.push(violation(
+                            "V36",
+                            format!("{path}.produces.selector.tool"),
+                            "selector.tool must not be empty",
+                        ));
+                    }
+                    if selector.artifact_name != produces.name {
+                        out.push(violation(
+                            "V36",
+                            format!("{path}.produces.selector.artifact_name"),
+                            format!(
+                                "selector.artifact_name {:?} must equal produces.name {:?}",
+                                selector.artifact_name, produces.name
+                            ),
+                        ));
+                    }
+                }
+            },
         }
     }
 
@@ -1234,44 +1416,40 @@ fn validate_step(plan: &JobPlan, index: usize, step: &StepPlan, out: &mut Vec<Pl
                 }
                 if matches!(step.action, StepAction::Agent)
                     && let Some(produces) = producer.produces.as_ref()
-                    && produces.max_bytes > plan.limits.inline_max_bytes
                 {
-                    out.push(violation(
-                        "V23",
-                        &at_path,
-                        format!(
-                            "producer cap {} exceeds limits.inline_max_bytes {}",
-                            produces.max_bytes, plan.limits.inline_max_bytes
-                        ),
-                    ));
+                    if produces.media == ArtifactMedia::Binary {
+                        out.push(violation(
+                            "V23",
+                            &at_path,
+                            "a binary artifact cannot be an input to an agent step",
+                        ));
+                    } else if produces.max_bytes > plan.limits.inline_max_bytes {
+                        out.push(violation(
+                            "V23",
+                            &at_path,
+                            format!(
+                                "producer cap {} exceeds limits.inline_max_bytes {}",
+                                produces.max_bytes, plan.limits.inline_max_bytes
+                            ),
+                        ));
+                    }
                 }
             }
         }
     }
 
-    if let Some(schema) = &step.output_schema {
+    if let Some(schema) = &step.output_schema
+        && let Err(error) = crate::roster::validate_output_schema(schema)
+    {
         out.push(violation(
-            "V30",
+            "V17",
             format!("{path}.output_schema"),
-            "phase_unavailable: structured output is not available in v1",
+            error.to_string(),
         ));
-        if !schema.is_object() {
-            out.push(violation(
-                "V17",
-                format!("{path}.output_schema"),
-                "must be a JSON object",
-            ));
-        }
-        if canonical_json(schema).len() > 16 * 1024 {
-            out.push(violation(
-                "V17",
-                format!("{path}.output_schema"),
-                "an output schema is at most 16 KiB",
-            ));
-        }
     }
 
     let mut patch_checks = 0_usize;
+    let mut schema_checks = 0_usize;
     for (at, check) in step.verify.iter().enumerate() {
         let at_path = format!("{path}.verify[{at}]");
         match check {
@@ -1350,8 +1528,26 @@ fn validate_step(plan: &JobPlan, index: usize, step: &StepPlan, out: &mut Vec<Pl
                     ));
                 }
             }
+            JobCheck::ReportMatchesSchema => schema_checks += 1,
             _ => {}
         }
+    }
+
+    if step.output_schema.is_none() && schema_checks > 0 {
+        out.push(violation(
+            "V34",
+            format!("{path}.verify"),
+            "report_matches_schema requires output_schema on the same step",
+        ));
+    } else if matches!(step.action, StepAction::Agent)
+        && step.output_schema.is_some()
+        && schema_checks != 1
+    {
+        out.push(violation(
+            "V34",
+            format!("{path}.verify"),
+            "a step with output_schema has exactly one implicit report_matches_schema check",
+        ));
     }
 
     if patch_checks > 1 {
@@ -1653,15 +1849,18 @@ fn validate_deliver(path: &str, plan: &JobPlan, step: &StepPlan, out: &mut Vec<P
             "a deliver step has no prompt",
         ));
     }
-    if !step.requires.is_empty()
-        || step.pin.is_some()
-        || step.retries > 0
-        || step.output_schema.is_some()
-    {
+    if !step.requires.is_empty() || step.pin.is_some() || step.retries > 0 {
         out.push(violation(
             "V16",
             path,
-            "a deliver step declares no requires, pin, retries or output_schema: it is never placed",
+            "a deliver step declares no requires, pin or retries: it is never placed",
+        ));
+    }
+    if step.output_schema.is_some() {
+        out.push(violation(
+            "V34",
+            format!("{path}.output_schema"),
+            "a deliver step has no output_schema",
         ));
     }
     if let Some(content) = &step.content
@@ -1837,12 +2036,26 @@ fn valid_step_id(id: &str) -> bool {
         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-' || c == '.')
 }
 
+fn valid_exact_slot(slot: &str) -> bool {
+    let lower = slot.to_ascii_lowercase();
+    !slot.is_empty()
+        && slot.trim() == slot
+        && !slot.chars().any(char::is_whitespace)
+        && lower != "latest"
+        && lower != "version"
+        && !slot.contains('*')
+        && !slot.contains("..")
+        && !slot.contains(">=")
+        && !slot.contains("<=")
+        && !slot.starts_with(['<', '>', '^', '~', '='])
+}
+
 const fn default_deadline_ms() -> u64 {
     DEFAULT_DEADLINE_MS
 }
 
 const fn default_max_parallel() -> u32 {
-    MAX_PARALLEL_V1
+    DEFAULT_MAX_PARALLEL
 }
 
 const fn default_defer_budget_ms() -> u64 {
@@ -1972,6 +2185,142 @@ mod tests {
             }]
         }));
         assert_ne!(a.digest(), c.digest());
+    }
+
+    fn run_dependency_plan(depends_on_runs: serde_json::Value) -> JobPlan {
+        plan(json!({
+            "id": "consumer",
+            "steps": [{
+                "id": "consume",
+                "prompt": "consume",
+                "depends_on_runs": depends_on_runs,
+                "verify": [{"check": "final_message_present"}]
+            }]
+        }))
+    }
+
+    #[test]
+    fn v38_run_dependencies_are_frozen_only_when_present() {
+        let plain = run_dependency_plan(json!([]));
+        assert!(
+            plain.frozen_json()["steps"][0]
+                .get("depends_on_runs")
+                .is_none()
+        );
+        assert_eq!(plain.frozen_json()["steps"][0]["depends_on"], json!([]));
+
+        let exact = run_dependency_plan(json!([{
+            "job": "digest",
+            "slot": "2026-11-23T09:00:00+08:00",
+            "step": "compose"
+        }]));
+        assert!(
+            validate_plan(&exact).is_empty(),
+            "{:?}",
+            validate_plan(&exact)
+        );
+        let frozen = &exact.frozen_json()["steps"][0]["depends_on_runs"][0];
+        assert_eq!(frozen["job"], json!("digest"));
+        assert_eq!(frozen["slot"], json!("2026-11-23T09:00:00+08:00"));
+        assert_eq!(frozen["step"], json!("compose"));
+        assert_eq!(
+            frozen["accept_unverified"],
+            json!(false),
+            "the resolved default is part of the entry"
+        );
+        let explicit_false = run_dependency_plan(json!([{
+            "job": "digest",
+            "slot": "2026-11-23T09:00:00+08:00",
+            "step": "compose",
+            "accept_unverified": false
+        }]));
+        assert_eq!(exact.digest(), explicit_false.digest());
+
+        let accepted = run_dependency_plan(json!([{
+            "job": "digest",
+            "slot": "2026-11-23T09:00:00+08:00",
+            "step": "compose",
+            "accept_unverified": true
+        }]));
+        assert_ne!(exact.digest(), accepted.digest());
+        assert_eq!(
+            accepted.frozen_json()["steps"][0]["depends_on_runs"][0]["accept_unverified"],
+            json!(true)
+        );
+    }
+
+    #[test]
+    fn v38_refuses_bad_shapes_self_references_and_duplicates() {
+        let cases = [
+            json!([{"job": "", "slot": "manual:T1", "step": "compose"}]),
+            json!([{"job": "digest", "slot": "", "step": "compose"}]),
+            json!([{"job": "digest", "slot": "latest", "step": "compose"}]),
+            json!([{"job": "digest", "slot": "version", "step": "compose"}]),
+            json!([{"job": "digest", "slot": "2026-*", "step": "compose"}]),
+            json!([{"job": "digest", "slot": "2026-01..2026-02", "step": "compose"}]),
+            json!([{"job": "digest", "slot": "manual:T1", "step": ""}]),
+            json!([{"job": "consumer", "slot": "manual:OTHER", "step": "compose"}]),
+            json!([
+                {"job": "digest", "slot": "manual:T1", "step": "compose"},
+                {"job": "digest", "slot": "manual:T1", "step": "compose"}
+            ]),
+        ];
+        for value in cases {
+            let plan = run_dependency_plan(value.clone());
+            assert!(
+                rules(&plan).contains(&"V38"),
+                "{value} must be refused: {:?}",
+                validate_plan(&plan)
+            );
+        }
+
+        assert!(
+            serde_json::from_value::<JobPlan>(json!({
+                "id": "consumer",
+                "steps": [{
+                    "id": "consume",
+                    "prompt": "consume",
+                    "depends_on_runs": [{
+                        "job": "digest",
+                        "slot": "manual:T1",
+                        "step": "compose",
+                        "latest": true
+                    }]
+                }]
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn v38_refuses_declared_job_cycles_but_allows_unknown_targets() {
+        let a = plan(json!({
+            "id": "a",
+            "steps": [{
+                "id": "run",
+                "prompt": "a",
+                "depends_on_runs": [
+                    {"job": "b", "slot": "manual:T1", "step": "run"},
+                    {"job": "historical", "slot": "manual:T0", "step": "run"}
+                ]
+            }]
+        }));
+        let b = plan(json!({
+            "id": "b",
+            "steps": [{
+                "id": "run",
+                "prompt": "b",
+                "depends_on_runs": [{"job": "a", "slot": "manual:T1", "step": "run"}]
+            }]
+        }));
+        let cycle = declared_run_dependency_cycle([("a", &a), ("b", &b)])
+            .expect("the declared job graph cycles");
+        assert_eq!(cycle, vec!["a", "b", "a"]);
+        assert_eq!(
+            declared_run_dependency_cycle([("a", &a)]),
+            None,
+            "an absent target job may be an existing historical run"
+        );
     }
 
     #[test]
@@ -2245,14 +2594,31 @@ mod tests {
     }
 
     #[test]
-    fn v11_refuses_binary_artifacts_and_an_oversized_cap() {
+    fn v11_accepts_both_media_and_bounds_the_cap() {
         let binary = plan(json!({
             "id": "digest",
             "steps": [{"id": "fetch", "action": "agent", "prompt": "a",
-                       "produces": {"name": "news", "media": "binary"},
+                       "produces": {
+                           "name": "news",
+                           "media": "binary",
+                           "max_bytes": 262_144,
+                           "selector": {"tool": "artifact_put", "artifact_name": "news"}
+                       },
                        "verify": [{"check": "final_message_present"}]}]
         }));
-        assert!(rules(&binary).contains(&"V11"));
+        assert!(
+            validate_plan(&binary).is_empty(),
+            "{:?}",
+            validate_plan(&binary)
+        );
+
+        let minimum = plan(json!({
+            "id": "digest",
+            "steps": [{"id": "fetch", "action": "agent", "prompt": "a",
+                       "produces": {"name": "news", "media": "text", "max_bytes": 1},
+                       "verify": [{"check": "final_message_present"}]}]
+        }));
+        assert!(validate_plan(&minimum).is_empty());
 
         let oversized = plan(json!({
             "id": "digest",
@@ -2261,6 +2627,22 @@ mod tests {
                        "verify": [{"check": "final_message_present"}]}]
         }));
         assert!(rules(&oversized).contains(&"V11"));
+
+        let zero = plan(json!({
+            "id": "digest",
+            "steps": [{"id": "fetch", "action": "agent", "prompt": "a",
+                       "produces": {"name": "news", "max_bytes": 0},
+                       "verify": [{"check": "final_message_present"}]}]
+        }));
+        assert!(rules(&zero).contains(&"V11"));
+
+        let unknown = serde_json::from_value::<JobPlan>(json!({
+            "id": "digest",
+            "steps": [{"id": "fetch", "action": "agent", "prompt": "a",
+                       "produces": {"name": "news", "media": "audio"},
+                       "verify": [{"check": "final_message_present"}]}]
+        }));
+        assert!(unknown.is_err(), "media is exactly text or binary");
     }
 
     #[test]
@@ -2297,6 +2679,169 @@ mod tests {
                        "verify": [{"check": "final_message_present"}]}]
         }));
         assert!(rules(&scalar).contains(&"V17"));
+    }
+
+    #[test]
+    fn structured_output_uses_the_roster_vocabulary_and_eight_kib_bound() {
+        let schema_for_size = |bytes: usize| {
+            let empty = canonical_json(&json!({"const": ""})).len();
+            let schema = json!({"const": "x".repeat(bytes - empty)});
+            assert_eq!(canonical_json(&schema).len(), bytes);
+            schema
+        };
+        for bytes in [8_191, 8_192] {
+            let valid = plan(json!({
+                "id": "digest",
+                "steps": [{"id": "fetch", "prompt": "a",
+                           "output_schema": schema_for_size(bytes)}]
+            }));
+            assert!(
+                validate_plan(&valid).is_empty(),
+                "{:?}",
+                validate_plan(&valid)
+            );
+        }
+        let oversized = plan(json!({
+            "id": "digest",
+            "steps": [{"id": "fetch", "prompt": "a",
+                       "output_schema": schema_for_size(8_193)}]
+        }));
+        assert_eq!(rules(&oversized), vec!["V17"]);
+
+        let outside_vocabulary = plan(json!({
+            "id": "digest",
+            "steps": [{"id": "fetch", "prompt": "a",
+                       "output_schema": {"type": "string", "pattern": "^x$"}}]
+        }));
+        assert!(rules(&outside_vocabulary).contains(&"V17"));
+    }
+
+    #[test]
+    fn output_schema_adds_one_parameterless_check_after_defaults() {
+        let defaulted = plan(json!({
+            "id": "digest",
+            "steps": [{
+                "id": "fetch",
+                "prompt": "a",
+                "produces": {"name": "report"},
+                "output_schema": {"type": "object"}
+            }]
+        }));
+        assert_eq!(
+            defaulted.steps[0]
+                .verify
+                .iter()
+                .map(JobCheck::name)
+                .collect::<Vec<_>>(),
+            vec![
+                "final_message_present",
+                "artifact_within_cap",
+                "report_matches_schema"
+            ]
+        );
+        assert!(validate_plan(&defaulted).is_empty());
+
+        let explicit = plan(json!({
+            "id": "digest",
+            "steps": [{
+                "id": "fetch",
+                "prompt": "a",
+                "output_schema": {"type": "object"},
+                "verify": [{"check": "min_tool_results", "n": 1}]
+            }]
+        }));
+        assert_eq!(
+            explicit.steps[0]
+                .verify
+                .iter()
+                .map(JobCheck::name)
+                .collect::<Vec<_>>(),
+            vec!["min_tool_results", "report_matches_schema"]
+        );
+        assert!(validate_plan(&explicit).is_empty());
+    }
+
+    #[test]
+    fn a_frozen_structured_output_plan_round_trips_without_another_check() {
+        let frozen = plan(json!({
+            "id": "digest",
+            "steps": [{
+                "id": "fetch",
+                "prompt": "a",
+                "output_schema": {"type": "object"}
+            }]
+        }));
+        let bytes = canonical_json(&frozen.frozen_json());
+        let replay: JobPlan = serde_json::from_str(&bytes).expect("the frozen plan reloads");
+        assert_eq!(canonical_json(&replay.frozen_json()), bytes);
+        assert_eq!(replay.digest(), frozen.digest());
+    }
+
+    #[test]
+    fn v34_refuses_duplicate_missing_and_parameterized_schema_checks() {
+        let duplicate = plan(json!({
+            "id": "digest",
+            "steps": [{
+                "id": "fetch",
+                "prompt": "a",
+                "output_schema": {"type": "object"},
+                "verify": [
+                    {"check": "report_matches_schema"},
+                    {"check": "report_matches_schema"}
+                ]
+            }]
+        }));
+        assert!(rules(&duplicate).contains(&"V34"));
+
+        let missing_schema = plan(json!({
+            "id": "digest",
+            "steps": [{
+                "id": "fetch",
+                "prompt": "a",
+                "verify": [{"check": "report_matches_schema"}]
+            }]
+        }));
+        assert!(rules(&missing_schema).contains(&"V34"));
+
+        let parameterized = serde_json::from_value::<JobCheck>(
+            json!({"check": "report_matches_schema", "schema": {"type": "object"}}),
+        )
+        .expect_err("the check takes no parameters");
+        assert!(
+            parameterized
+                .to_string()
+                .contains("invalid check in the closed V27 set"),
+            "{parameterized}"
+        );
+    }
+
+    #[test]
+    fn v34_refuses_output_schema_on_a_deliver_step() {
+        let deliver = plan(json!({
+            "id": "digest",
+            "steps": [{
+                "id": "send",
+                "action": "deliver",
+                "channel": "imessage",
+                "target": {"handle": "+1"},
+                "content": {"text": "hello"},
+                "output_schema": {"type": "object"}
+            }]
+        }));
+        assert!(rules(&deliver).contains(&"V34"));
+
+        let deliver_check = plan(json!({
+            "id": "digest",
+            "steps": [{
+                "id": "send",
+                "action": "deliver",
+                "channel": "imessage",
+                "target": {"handle": "+1"},
+                "content": {"text": "hello"},
+                "verify": [{"check": "report_matches_schema"}]
+            }]
+        }));
+        assert!(rules(&deliver_check).contains(&"V34"));
     }
 
     #[test]
@@ -2473,6 +3018,58 @@ mod tests {
             validate_plan(&deliver).is_empty(),
             "{:?}",
             validate_plan(&deliver)
+        );
+
+        let binary_agent = plan(json!({
+            "id": "digest",
+            "limits": {"inline_max_bytes": 262_144},
+            "steps": [
+                {
+                    "id": "fetch",
+                    "prompt": "gather",
+                    "produces": {
+                        "name": "blob",
+                        "media": "binary",
+                        "selector": {"tool": "artifact_put", "artifact_name": "blob"}
+                    }
+                },
+                {
+                    "id": "compose",
+                    "prompt": "compose",
+                    "depends_on": ["fetch"],
+                    "inputs": [{"step": "fetch", "name": "blob"}]
+                }
+            ]
+        }));
+        assert!(rules(&binary_agent).contains(&"V23"));
+
+        let binary_deliver = plan(json!({
+            "id": "digest",
+            "limits": {"inline_max_bytes": 1},
+            "steps": [
+                {
+                    "id": "fetch",
+                    "prompt": "gather",
+                    "produces": {
+                        "name": "blob",
+                        "media": "binary",
+                        "selector": {"tool": "artifact_put", "artifact_name": "blob"}
+                    }
+                },
+                {
+                    "id": "send",
+                    "action": "deliver",
+                    "depends_on": ["fetch"],
+                    "channel": "mock",
+                    "target": {"chat_id": 1},
+                    "content": {"from_artifact": {"step": "fetch", "name": "blob"}}
+                }
+            ]
+        }));
+        assert!(
+            validate_plan(&binary_deliver).is_empty(),
+            "{:?}",
+            validate_plan(&binary_deliver)
         );
     }
 
@@ -2723,33 +3320,102 @@ mod tests {
     }
 
     #[test]
-    fn v30_refuses_later_phase_policy_declarations() {
-        let output_schema = plan(json!({
-            "id": "digest",
-            "steps": [{"id": "fetch", "prompt": "a", "output_schema": {"type": "object"}}]
-        }));
-        assert!(rules(&output_schema).contains(&"V30"));
-        let binary = plan(json!({
-            "id": "digest",
-            "steps": [{
-                "id": "fetch",
-                "prompt": "a",
-                "produces": {"name": "blob", "media": "binary"}
-            }]
-        }));
-        assert!(rules(&binary).contains(&"V30"));
-        let parallel = plan(json!({
+    fn v10_bounds_max_parallel() {
+        let two = plan(json!({
             "id": "digest",
             "limits": {"max_parallel": 2},
             "steps": [{"id": "fetch", "prompt": "a"}]
         }));
-        assert!(rules(&parallel).contains(&"V30"));
+        assert!(validate_plan(&two).is_empty());
+        let ceiling = plan(json!({
+            "id": "digest",
+            "limits": {"max_parallel": 32},
+            "steps": [{"id": "fetch", "prompt": "a"}]
+        }));
+        assert!(validate_plan(&ceiling).is_empty());
+        let over = plan(json!({
+            "id": "digest",
+            "limits": {"max_parallel": 33},
+            "steps": [{"id": "fetch", "prompt": "a"}]
+        }));
+        assert!(rules(&over).contains(&"V10"));
+    }
 
-        let error = serde_json::from_value::<JobCheck>(
-            json!({"check": "report_matches_schema", "schema": {"type": "object"}}),
-        )
-        .expect_err("P2 schema checks are unavailable in v1");
-        assert!(error.to_string().contains("phase_unavailable"), "{error}");
+    #[test]
+    fn v36_enforces_the_binary_selector_and_forbids_it_for_text() {
+        let text_selector = plan(json!({
+            "id": "digest",
+            "steps": [{
+                "id": "fetch",
+                "prompt": "a",
+                "produces": {
+                    "name": "news",
+                    "selector": {"tool": "artifact_put", "artifact_name": "news"}
+                }
+            }]
+        }));
+        assert_eq!(rules(&text_selector), vec!["V36"]);
+
+        let missing = plan(json!({
+            "id": "digest",
+            "steps": [{
+                "id": "fetch",
+                "prompt": "a",
+                "produces": {"name": "news", "media": "binary"}
+            }]
+        }));
+        assert_eq!(rules(&missing), vec!["V36"]);
+
+        let wrong_name = plan(json!({
+            "id": "digest",
+            "steps": [{
+                "id": "fetch",
+                "prompt": "a",
+                "produces": {
+                    "name": "news",
+                    "media": "binary",
+                    "selector": {"tool": "artifact_put", "artifact_name": "other"}
+                }
+            }]
+        }));
+        assert_eq!(rules(&wrong_name), vec!["V36"]);
+        assert!(
+            validate_plan(&wrong_name)[0]
+                .path
+                .ends_with("selector.artifact_name")
+        );
+
+        let empty_tool = plan(json!({
+            "id": "digest",
+            "steps": [{
+                "id": "fetch",
+                "prompt": "a",
+                "produces": {
+                    "name": "news",
+                    "media": "binary",
+                    "selector": {"tool": "  ", "artifact_name": "news"}
+                }
+            }]
+        }));
+        assert_eq!(rules(&empty_tool), vec!["V36"]);
+
+        let extra = serde_json::from_value::<JobPlan>(json!({
+            "id": "digest",
+            "steps": [{
+                "id": "fetch",
+                "prompt": "a",
+                "produces": {
+                    "name": "news",
+                    "media": "binary",
+                    "selector": {
+                        "tool": "artifact_put",
+                        "artifact_name": "news",
+                        "fallback": "other"
+                    }
+                }
+            }]
+        }));
+        assert!(extra.is_err(), "selector denies unknown fields");
     }
 
     #[test]

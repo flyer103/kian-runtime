@@ -84,9 +84,13 @@ Replacement is serialized per id; two registrations cannot create two live route
 One worker has at most one live bound worker session. Busyness is based on the live worker session,
 not merely on the connection:
 
-- `completed` and `cancelled` release the worker.
+- `completed` and `cancelled` release the worker. For a child that has accepted an input, its last
+  `session/ended{cancelled}` is `Released`; a preceding `thread/completed{interrupted}` does not
+  keep the binding live after that terminal end
+  ([ADR-091](decisions/ADR-091-enforced-step-timeout-and-child-cancellation.md)).
 - `interrupted` and `failed` hold the worker while the thread remains resumable.
-- A never-started reservation holds the worker only until its reservation lease expires.
+- A reservation with no accepted input remains `NeverStarted` and holds the worker until its
+  existing queue timeout; cancellation does not manufacture liveness or release the binding early.
 - An offline worker with a live bound worker session is still busy.
 
 Placement and selection are advisory. A dispatcher that cannot observe a live binding may
@@ -348,6 +352,8 @@ integer rewrite, and silent translation would make a partially upgraded deployme
 | Queue timeout | Timer | Move `pending` to `abandoned`; duplicate command ids receive the same timeout. | That command |
 | Drain dies or model call stalls | Lease expiry, provider timeout, or panic cleanup | Unwind bookkeeping, let the bounded takeover chain take over, and settle one honest end; never continue hiding a lost holder. | That thread; no command moves |
 | Bound thread ends `interrupted` or `failed` | Idle resumable projection with no live inbox or queue row | Hold the worker until explicit release or `workers.release_after_ms` reclaim. | That thread; no command moves |
+| Job child consumes `control/interrupt{terminal:true,cause:"job_child_cancel"}` and ends `cancelled` after accepted input | Last terminal end is `session/ended{cancelled}` | Project `Released`; a preceding interrupted completion does not keep the binding live. | That thread |
+| Dispatch reservation never started | No accepted input; `NeverStarted` | Keep the reservation and occupied worker until queue timeout; a cancel intent does not force an early release. | That reservation |
 | Release sees running work or any unconsumed input row (eligible or future-ineligible) | Gate failure | Refuse `session_busy`, append nothing, and let the caller wait or interrupt before retrying. | That thread |
 | Release sees an already terminal thread | Terminal projection | Return idempotent `already_released` and append nothing. | That thread |
 | Release targets an unknown or unbound id | Binding lookup | Return `worker_not_bound` and append nothing. | That id |

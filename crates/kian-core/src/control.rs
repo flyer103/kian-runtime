@@ -39,6 +39,7 @@ const CONTROL_TYPE: &str = "control";
 const INTERRUPT_ACTION: &str = "interrupt";
 /// The confirmation action discriminator.
 const CONFIRM_ACTION: &str = "confirm";
+const EFFECT_ASSUMPTION_ACTION: &str = "effect-assumption";
 /// The budget-raise action discriminator.
 const BUDGET_ACTION: &str = "budget";
 
@@ -58,9 +59,17 @@ pub struct InterruptIntent {
     /// The episode (fencing epoch of the last event) the intent targets;
     /// `null` when the stream was unreadable at admit time.
     pub target_epoch: Option<u64>,
+    /// Whether consuming this intent terminates the target session rather
+    /// than leaving it resumable. Absent on the wire means `false`.
+    pub terminal: bool,
+    /// The closed terminal cause. Present exactly when `terminal` is true.
+    pub cause: Option<String>,
 }
 
 impl InterruptIntent {
+    /// The only terminal interrupt cause in this phase.
+    pub const JOB_CHILD_CANCEL: &'static str = "job_child_cancel";
+
     /// Whether `payload` is the reserved control envelope (a single
     /// `{"kian": {"type": "control", "action": "interrupt",...}}` key).
     /// Like the steer wrapper and the spill envelope, the exact shape is
@@ -88,6 +97,17 @@ impl InterruptIntent {
         {
             return None;
         }
+        let terminal = match inner.get("terminal") {
+            None => false,
+            Some(value) => value.as_bool()?,
+        };
+        let has_cause = inner.contains_key("cause");
+        let cause = inner.get("cause").and_then(Value::as_str);
+        let cause = match (terminal, has_cause, cause) {
+            (false, false, None) => None,
+            (true, true, Some(Self::JOB_CHILD_CANCEL)) => Some(Self::JOB_CHILD_CANCEL.to_string()),
+            _ => return None,
+        };
         Some(Self {
             reason: inner
                 .get("reason")
@@ -102,7 +122,20 @@ impl InterruptIntent {
                 .and_then(Value::as_u64)
                 .unwrap_or(0),
             target_epoch: inner.get("target_epoch").and_then(Value::as_u64),
+            terminal,
+            cause,
         })
+    }
+
+    /// Validates the terminal/cause pairing before an adapter admits a row.
+    pub fn validate(&self) -> Result<(), String> {
+        match (self.terminal, self.cause.as_deref()) {
+            (false, None) => Ok(()),
+            (true, Some(Self::JOB_CHILD_CANCEL)) => Ok(()),
+            (true, Some(cause)) => Err(format!("unknown terminal interrupt cause `{cause}`")),
+            (true, None) => Err("terminal interrupt requires cause `job_child_cancel`".to_string()),
+            (false, Some(_)) => Err("interrupt cause requires terminal:true".to_string()),
+        }
     }
 
     /// The reserved envelope payload for this intent (the inbox row's
@@ -127,6 +160,15 @@ impl InterruptIntent {
             "target_epoch".into(),
             self.target_epoch.map_or(Value::Null, |e| json!(e)),
         );
+        if self.terminal {
+            map.insert("terminal".into(), json!(true));
+            map.insert(
+                "cause".into(),
+                self.cause
+                    .as_ref()
+                    .map_or(Value::Null, |cause| json!(cause)),
+            );
+        }
         json!({ ENVELOPE_KEY: inner })
     }
 
@@ -152,6 +194,15 @@ impl InterruptIntent {
             "target_epoch".into(),
             self.target_epoch.map_or(Value::Null, |e| json!(e)),
         );
+        if self.terminal {
+            map.insert("terminal".into(), json!(true));
+            map.insert(
+                "cause".into(),
+                self.cause
+                    .as_ref()
+                    .map_or(Value::Null, |cause| json!(cause)),
+            );
+        }
         if stale {
             map.insert("stale".into(), json!(true));
         }
@@ -165,6 +216,22 @@ impl InterruptIntent {
         match target_epoch {
             Some(e) => format!("interrupt:{}:{}", session.0, e),
             None => format!("interrupt:{}:null", session.0),
+        }
+    }
+
+    /// The job-child cutoff inbox key (ADR-091 §4.4).
+    #[must_use]
+    pub fn job_child_cancel_idempotency_key(
+        run: &str,
+        step: &str,
+        attempt: u32,
+        target_epoch: Option<u64>,
+    ) -> String {
+        match target_epoch {
+            Some(epoch) => {
+                format!("kian:job:child-cancel:{run}:{step}:{attempt}:{epoch}")
+            }
+            None => format!("kian:job:child-cancel:{run}:{step}:{attempt}:null"),
         }
     }
 }
@@ -235,6 +302,199 @@ impl ConfirmDecision {
             "reject" => Some(Self::Reject),
             _ => None,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffectAssumption {
+    NoEffect,
+}
+
+impl EffectAssumption {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoEffect => "no_effect",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "no_effect" => Some(Self::NoEffect),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectAssumptionIntent {
+    pub run: SessionId,
+    pub step: String,
+    pub prior_attempt: u32,
+    pub assumed: EffectAssumption,
+    pub reason: String,
+    pub requested_by: Option<String>,
+    pub requested_at_ms: u64,
+}
+
+impl EffectAssumptionIntent {
+    #[must_use]
+    pub fn is_action(payload: &Value) -> bool {
+        payload
+            .as_object()
+            .filter(|obj| obj.len() == 1)
+            .and_then(|obj| obj.get(ENVELOPE_KEY))
+            .and_then(Value::as_object)
+            .is_some_and(|inner| {
+                inner.get("type").and_then(Value::as_str) == Some(CONTROL_TYPE)
+                    && inner.get("action").and_then(Value::as_str) == Some(EFFECT_ASSUMPTION_ACTION)
+            })
+    }
+
+    pub fn parse(payload: &Value) -> Result<Option<Self>, String> {
+        if !Self::is_action(payload) {
+            return Ok(None);
+        }
+        let inner = payload
+            .get(ENVELOPE_KEY)
+            .and_then(Value::as_object)
+            .expect("is_action checked the envelope");
+        Self::parse_inner(inner, true).map(Some)
+    }
+
+    pub fn from_event_payload(payload: &Value) -> Result<Option<Self>, String> {
+        let Some(inner) = payload.as_object() else {
+            return Ok(None);
+        };
+        if inner.get("action").and_then(Value::as_str) != Some(EFFECT_ASSUMPTION_ACTION) {
+            return Ok(None);
+        }
+        Self::parse_inner(inner, false).map(Some)
+    }
+
+    fn parse_inner(inner: &serde_json::Map<String, Value>, envelope: bool) -> Result<Self, String> {
+        let allowed = [
+            "type",
+            "action",
+            "run",
+            "step",
+            "prior_attempt",
+            "assumed",
+            "reason",
+            "requested_by",
+            "requested_at_ms",
+        ];
+        if inner.keys().any(|key| !allowed.contains(&key.as_str())) {
+            return Err("effect-assumption payload carries an unknown key".to_string());
+        }
+        let required = [
+            "action",
+            "run",
+            "step",
+            "prior_attempt",
+            "assumed",
+            "reason",
+            "requested_at_ms",
+        ];
+        if required.iter().any(|key| !inner.contains_key(*key)) {
+            return Err("effect-assumption payload is missing a required key".to_string());
+        }
+        if envelope
+            && (inner.get("type").and_then(Value::as_str) != Some(CONTROL_TYPE)
+                || inner.get("action").and_then(Value::as_str) != Some(EFFECT_ASSUMPTION_ACTION))
+        {
+            return Err("effect-assumption envelope has invalid discriminators".to_string());
+        }
+        if !envelope && inner.get("type").is_some() {
+            return Err("effect-assumption event payload carries the row envelope".to_string());
+        }
+        let run = inner
+            .get("run")
+            .and_then(Value::as_str)
+            .and_then(|raw| uuid::Uuid::parse_str(raw).ok())
+            .map(SessionId)
+            .ok_or_else(|| "effect-assumption run is not a canonical session id".to_string())?;
+        let step = inner
+            .get("step")
+            .and_then(Value::as_str)
+            .filter(|step| !step.trim().is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| "effect-assumption step is empty".to_string())?;
+        let prior_attempt = inner
+            .get("prior_attempt")
+            .and_then(Value::as_u64)
+            .and_then(|attempt| u32::try_from(attempt).ok())
+            .filter(|attempt| *attempt > 0)
+            .ok_or_else(|| {
+                "effect-assumption prior_attempt is not a positive attempt".to_string()
+            })?;
+        let assumed = inner
+            .get("assumed")
+            .and_then(Value::as_str)
+            .and_then(EffectAssumption::parse)
+            .ok_or_else(|| "effect-assumption assumed value is not `no_effect`".to_string())?;
+        let reason = inner
+            .get("reason")
+            .and_then(Value::as_str)
+            .filter(|reason| !reason.trim().is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| "effect-assumption reason is empty".to_string())?;
+        let requested_by = match inner.get("requested_by") {
+            None => None,
+            Some(Value::String(value)) if !value.trim().is_empty() => Some(value.clone()),
+            Some(_) => {
+                return Err(
+                    "effect-assumption requested_by must be a non-empty string when present"
+                        .to_string(),
+                );
+            }
+        };
+        let requested_at_ms = inner
+            .get("requested_at_ms")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "effect-assumption requested_at_ms is not a u64".to_string())?;
+        Ok(Self {
+            run,
+            step,
+            prior_attempt,
+            assumed,
+            reason,
+            requested_by,
+            requested_at_ms,
+        })
+    }
+
+    #[must_use]
+    pub fn envelope(&self) -> Value {
+        let mut inner = self.payload_inner();
+        inner.insert("type".into(), json!(CONTROL_TYPE));
+        json!({ ENVELOPE_KEY: Value::Object(inner) })
+    }
+
+    #[must_use]
+    pub fn event_payload(&self) -> Value {
+        Value::Object(self.payload_inner())
+    }
+
+    fn payload_inner(&self) -> serde_json::Map<String, Value> {
+        let mut inner = serde_json::Map::new();
+        inner.insert("action".into(), json!(EFFECT_ASSUMPTION_ACTION));
+        inner.insert("run".into(), json!(self.run.0.to_string()));
+        inner.insert("step".into(), json!(self.step));
+        inner.insert("prior_attempt".into(), json!(self.prior_attempt));
+        inner.insert("assumed".into(), json!(self.assumed.as_str()));
+        inner.insert("reason".into(), json!(self.reason));
+        if let Some(requested_by) = &self.requested_by {
+            inner.insert("requested_by".into(), json!(requested_by));
+        }
+        inner.insert("requested_at_ms".into(), json!(self.requested_at_ms));
+        inner
+    }
+
+    #[must_use]
+    pub fn idempotency_key(run: &SessionId, step: &str, prior_attempt: u32) -> String {
+        format!("effect-assumption:{}:{step}:{prior_attempt}", run.0)
     }
 }
 
@@ -527,7 +787,10 @@ mod tests {
     use serde_json::json;
     use uuid::Uuid;
 
-    use super::{BudgetIntent, ConfirmDecision, ConfirmIntent, InterruptIntent};
+    use super::{
+        BudgetIntent, ConfirmDecision, ConfirmIntent, EffectAssumption, EffectAssumptionIntent,
+        InterruptIntent,
+    };
     use crate::model::SessionId;
 
     fn intent() -> InterruptIntent {
@@ -536,6 +799,8 @@ mod tests {
             requested_by: Some("replica-a".into()),
             requested_at_ms: 1_762_000_000_000,
             target_epoch: Some(3),
+            terminal: false,
+            cause: None,
         }
     }
 
@@ -571,6 +836,8 @@ mod tests {
             requested_by: None,
             requested_at_ms: 7,
             target_epoch: None,
+            terminal: false,
+            cause: None,
         };
         assert_eq!(InterruptIntent::parse(&i.envelope()), Some(i));
     }
@@ -587,6 +854,8 @@ mod tests {
                 requested_by: None,
                 requested_at_ms: 0,
                 target_epoch: None,
+                terminal: false,
+                cause: None,
             })
         );
     }
@@ -651,6 +920,126 @@ mod tests {
             InterruptIntent::idempotency_key(&sid, None),
             format!("interrupt:{}:null", sid.0)
         );
+        assert_eq!(
+            InterruptIntent::job_child_cancel_idempotency_key(
+                "digest@manual:T1",
+                "fetch",
+                2,
+                Some(9),
+            ),
+            "kian:job:child-cancel:digest@manual:T1:fetch:2:9"
+        );
+        assert_ne!(
+            InterruptIntent::job_child_cancel_idempotency_key(
+                "digest@manual:T1",
+                "fetch",
+                2,
+                Some(9),
+            ),
+            InterruptIntent::idempotency_key(&sid, Some(9))
+        );
+    }
+
+    #[test]
+    fn terminal_job_child_cancel_round_trips_and_keeps_legacy_bytes() {
+        let legacy = intent();
+        assert!(legacy.envelope()["kian"].get("terminal").is_none());
+        assert!(legacy.envelope()["kian"].get("cause").is_none());
+        assert!(legacy.event_payload(false).get("terminal").is_none());
+        assert!(legacy.event_payload(false).get("cause").is_none());
+
+        let terminal = InterruptIntent {
+            reason: Some("step timed out".into()),
+            requested_by: Some("job:digest@manual:T1:fetch:1".into()),
+            requested_at_ms: 17,
+            target_epoch: Some(4),
+            terminal: true,
+            cause: Some(InterruptIntent::JOB_CHILD_CANCEL.to_string()),
+        };
+        assert_eq!(terminal.validate(), Ok(()));
+        assert_eq!(
+            terminal.envelope()["kian"],
+            json!({
+                "type": "control",
+                "action": "interrupt",
+                "reason": "step timed out",
+                "requested_by": "job:digest@manual:T1:fetch:1",
+                "requested_at_ms": 17,
+                "target_epoch": 4,
+                "terminal": true,
+                "cause": "job_child_cancel"
+            })
+        );
+        assert_eq!(
+            InterruptIntent::parse(&terminal.envelope()),
+            Some(terminal.clone())
+        );
+        assert_eq!(
+            InterruptIntent::parse(&json!({
+                "kian": {
+                    "type": "control",
+                    "action": "interrupt",
+                    "terminal": true,
+                    "cause": "unknown"
+                }
+            })),
+            None
+        );
+        assert_eq!(
+            InterruptIntent::parse(&json!({
+                "kian": {
+                    "type": "control",
+                    "action": "interrupt",
+                    "terminal": false,
+                    "cause": null
+                }
+            })),
+            None
+        );
+        assert_eq!(
+            InterruptIntent::parse(&json!({
+                "kian": {
+                    "type": "control",
+                    "action": "interrupt",
+                    "cause": "job_child_cancel"
+                }
+            })),
+            None
+        );
+        assert_eq!(
+            InterruptIntent::parse(&json!({
+                "kian": {
+                    "type": "control",
+                    "action": "interrupt",
+                    "terminal": false,
+                    "cause": "job_child_cancel"
+                }
+            })),
+            None
+        );
+        assert_eq!(
+            InterruptIntent::parse(&json!({
+                "kian": {
+                    "type": "control",
+                    "action": "interrupt",
+                    "terminal": true
+                }
+            })),
+            None
+        );
+
+        let bad = InterruptIntent {
+            terminal: true,
+            cause: None,
+            ..terminal.clone()
+        };
+        assert!(bad.validate().is_err());
+        let bad = InterruptIntent {
+            terminal: false,
+            cause: Some(InterruptIntent::JOB_CHILD_CANCEL.to_string()),
+            ..terminal
+        };
+        assert!(bad.validate().is_err());
     }
 
     /// The confirmation envelope round-trips; the reserved-shape guard
@@ -698,6 +1087,8 @@ mod tests {
             requested_by: None,
             requested_at_ms: 1,
             target_epoch: None,
+            terminal: false,
+            cause: None,
         }
         .envelope();
         assert!(ConfirmIntent::is_reserved_shape(&interrupt));
@@ -726,6 +1117,228 @@ mod tests {
         assert_eq!(
             ConfirmIntent::idempotency_key(&sid, "call-1"),
             format!("confirm:{}:call-1", sid.0)
+        );
+    }
+
+    #[test]
+    fn effect_assumption_round_trips_with_the_exact_additive_payload() {
+        let run = SessionId(Uuid::from_u128(7));
+        let intent = EffectAssumptionIntent {
+            run,
+            step: "publish".into(),
+            prior_attempt: 2,
+            assumed: EffectAssumption::NoEffect,
+            reason: "checked the remote branch".into(),
+            requested_by: Some("alice".into()),
+            requested_at_ms: 1_762_000_000_123,
+        };
+        assert_eq!(
+            intent.envelope(),
+            json!({
+                "kian": {
+                    "type": "control",
+                    "action": "effect-assumption",
+                    "run": run.0.to_string(),
+                    "step": "publish",
+                    "prior_attempt": 2,
+                    "assumed": "no_effect",
+                    "reason": "checked the remote branch",
+                    "requested_by": "alice",
+                    "requested_at_ms": 1_762_000_000_123_u64
+                }
+            })
+        );
+        assert_eq!(
+            intent.event_payload(),
+            json!({
+                "action": "effect-assumption",
+                "run": run.0.to_string(),
+                "step": "publish",
+                "prior_attempt": 2,
+                "assumed": "no_effect",
+                "reason": "checked the remote branch",
+                "requested_by": "alice",
+                "requested_at_ms": 1_762_000_000_123_u64
+            })
+        );
+        assert_eq!(
+            EffectAssumptionIntent::parse(&intent.envelope()),
+            Ok(Some(intent.clone()))
+        );
+        assert_eq!(
+            EffectAssumptionIntent::from_event_payload(&intent.event_payload()),
+            Ok(Some(intent.clone()))
+        );
+        assert_eq!(
+            EffectAssumptionIntent::idempotency_key(&run, "publish", 2),
+            format!("effect-assumption:{}:publish:2", run.0)
+        );
+
+        let without_requester = EffectAssumptionIntent {
+            requested_by: None,
+            ..intent
+        };
+        assert!(
+            without_requester
+                .event_payload()
+                .get("requested_by")
+                .is_none()
+        );
+        assert_eq!(
+            EffectAssumptionIntent::parse(&without_requester.envelope()),
+            Ok(Some(without_requester))
+        );
+    }
+
+    #[test]
+    fn malformed_effect_assumptions_are_refused_not_plain_content() {
+        let run = Uuid::nil().to_string();
+        let valid = json!({
+            "kian": {
+                "type": "control",
+                "action": "effect-assumption",
+                "run": run,
+                "step": "publish",
+                "prior_attempt": 1,
+                "assumed": "no_effect",
+                "reason": "checked",
+                "requested_at_ms": 1
+            }
+        });
+        assert!(EffectAssumptionIntent::parse(&valid).unwrap().is_some());
+
+        for malformed in [
+            json!({"kian": {"type": "control", "action": "effect-assumption"}}),
+            json!({
+                "kian": {
+                    "type": "control",
+                    "action": "effect-assumption",
+                    "run": "not-a-session",
+                    "step": "publish",
+                    "prior_attempt": 1,
+                    "assumed": "no_effect",
+                    "reason": "checked",
+                    "requested_at_ms": 1
+                }
+            }),
+            json!({
+                "kian": {
+                    "type": "control",
+                    "action": "effect-assumption",
+                    "run": run,
+                    "step": "",
+                    "prior_attempt": 1,
+                    "assumed": "no_effect",
+                    "reason": "checked",
+                    "requested_at_ms": 1
+                }
+            }),
+            json!({
+                "kian": {
+                    "type": "control",
+                    "action": "effect-assumption",
+                    "run": run,
+                    "step": "publish",
+                    "prior_attempt": 0,
+                    "assumed": "no_effect",
+                    "reason": "checked",
+                    "requested_at_ms": 1
+                }
+            }),
+            json!({
+                "kian": {
+                    "type": "control",
+                    "action": "effect-assumption",
+                    "run": run,
+                    "step": "publish",
+                    "prior_attempt": 1,
+                    "assumed": "effect_landed",
+                    "reason": "checked",
+                    "requested_at_ms": 1
+                }
+            }),
+            json!({
+                "kian": {
+                    "type": "control",
+                    "action": "effect-assumption",
+                    "run": run,
+                    "step": "publish",
+                    "prior_attempt": 1,
+                    "assumed": "no_effect",
+                    "reason": " ",
+                    "requested_at_ms": 1
+                }
+            }),
+            json!({
+                "kian": {
+                    "type": "control",
+                    "action": "effect-assumption",
+                    "run": run,
+                    "step": "publish",
+                    "prior_attempt": 1,
+                    "assumed": "no_effect",
+                    "reason": "checked",
+                    "requested_by": null,
+                    "requested_at_ms": 1
+                }
+            }),
+            json!({
+                "kian": {
+                    "type": "control",
+                    "action": "effect-assumption",
+                    "run": run,
+                    "step": "publish",
+                    "prior_attempt": 1,
+                    "assumed": "no_effect",
+                    "reason": "checked",
+                    "requested_at_ms": 1,
+                    "extra": true
+                }
+            }),
+        ] {
+            assert!(
+                EffectAssumptionIntent::parse(&malformed).is_err(),
+                "{malformed}"
+            );
+            assert!(EffectAssumptionIntent::is_action(&malformed));
+        }
+
+        let confirm = json!({
+            "kian": {
+                "type": "control",
+                "action": "confirm",
+                "call_id": "c",
+                "decision": "approve"
+            }
+        });
+        assert_eq!(EffectAssumptionIntent::parse(&confirm), Ok(None));
+    }
+
+    #[test]
+    fn effect_assumption_event_parser_rejects_envelope_bytes_and_wrong_actions() {
+        let envelope = json!({
+            "kian": {
+                "type": "control",
+                "action": "effect-assumption",
+                "run": Uuid::nil().to_string(),
+                "step": "publish",
+                "prior_attempt": 1,
+                "assumed": "no_effect",
+                "reason": "checked",
+                "requested_at_ms": 1
+            }
+        });
+        assert_eq!(
+            EffectAssumptionIntent::from_event_payload(&envelope),
+            Ok(None)
+        );
+        assert_eq!(
+            EffectAssumptionIntent::from_event_payload(&json!({
+                "action": "confirm",
+                "call_id": "c",
+                "decision": "approve"
+            })),
+            Ok(None)
         );
     }
 

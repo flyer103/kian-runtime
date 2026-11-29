@@ -381,6 +381,8 @@ async fn send_resolves_only_after_the_api_accepts() {
     // Issue comment: POST /repos/{o}/{r}/issues/{n}/comments.
     let receipt = channel
         .send(ChannelDelivery {
+            delivery_key: None,
+            attachment: None,
             channel: "github".into(),
             target: json!({
                 "owner": "flyer103",
@@ -406,6 +408,8 @@ async fn send_resolves_only_after_the_api_accepts() {
     // PR review comment: POST /repos/{o}/{r}/pulls/{n}/reviews.
     channel
         .send(ChannelDelivery {
+            delivery_key: None,
+            attachment: None,
             channel: "github".into(),
             target: json!({
                 "owner": "flyer103",
@@ -426,6 +430,8 @@ async fn send_resolves_only_after_the_api_accepts() {
     // PR description: PATCH /repos/{o}/{r}/pulls/{n}.
     channel
         .send(ChannelDelivery {
+            delivery_key: None,
+            attachment: None,
             channel: "github".into(),
             target: json!({
                 "owner": "flyer103",
@@ -447,6 +453,8 @@ async fn send_resolves_only_after_the_api_accepts() {
     mock.reject_with(422, json!({"message": "Validation Failed"}));
     let err = channel
         .send(ChannelDelivery {
+            delivery_key: None,
+            attachment: None,
             channel: "github".into(),
             target: json!({
                 "owner": "flyer103",
@@ -471,6 +479,8 @@ async fn send_resolves_only_after_the_api_accepts() {
     mock.reject_with(200, json!({"message": "no id here"}));
     let err = channel
         .send(ChannelDelivery {
+            delivery_key: None,
+            attachment: None,
             channel: "github".into(),
             target: json!({
                 "owner": "flyer103",
@@ -486,6 +496,36 @@ async fn send_resolves_only_after_the_api_accepts() {
         err,
         kian_core::seams::ChannelError::DeliveryFailed(_)
     ));
+}
+
+#[tokio::test]
+async fn a_keyed_delivery_is_refused_before_any_github_request() {
+    let mock = GitHubMock::new();
+    let base = mock.clone().serve().await;
+    let channel = GitHubChannel::new("github", send_config(&base)).expect("valid config");
+    assert!(!channel.supports_delivery_idempotency());
+
+    let error = channel
+        .send(ChannelDelivery {
+            delivery_key: Some("job:deliver:run-1:notify".into()),
+            attachment: None,
+            channel: "github".into(),
+            target: json!({
+                "owner": "flyer103",
+                "repo": "kian-runtime",
+                "number": 9,
+                "kind": "issue_comment"
+            }),
+            content: sections(),
+        })
+        .await
+        .expect_err("keyed github delivery is unsupported");
+
+    assert!(
+        matches!(error, kian_core::seams::ChannelError::DeliveryFailed(ref reason)
+            if reason.contains("does not support delivery idempotency"))
+    );
+    assert!(mock.calls().is_empty());
 }
 
 /// regression (live-run gap): api.github.com answers
@@ -525,6 +565,8 @@ async fn every_request_carries_a_user_agent() {
     for kind in ["issue_comment", "pr_review", "pr_description"] {
         channel
             .send(ChannelDelivery {
+                delivery_key: None,
+                attachment: None,
                 channel: "github".into(),
                 target: json!({
                     "owner": "flyer103",
@@ -568,6 +610,8 @@ async fn receive_only_channel_and_degenerate_targets_error_before_any_wire() {
     // …but send is an honest error, and no wire traffic is spent.
     let err = receive_only
         .send(ChannelDelivery {
+            delivery_key: None,
+            attachment: None,
             channel: "github".into(),
             target: json!({
                 "owner": "flyer103",
@@ -600,6 +644,8 @@ async fn receive_only_channel_and_degenerate_targets_error_before_any_wire() {
     ] {
         let err = channel
             .send(ChannelDelivery {
+                delivery_key: None,
+                attachment: None,
                 channel: "github".into(),
                 target: bad.clone(),
                 content: sections(),
@@ -613,6 +659,8 @@ async fn receive_only_channel_and_degenerate_targets_error_before_any_wire() {
     }
     let err = channel
         .send(ChannelDelivery {
+            delivery_key: None,
+            attachment: None,
             channel: "github".into(),
             target: json!({
                 "owner": "flyer103",
@@ -805,6 +853,8 @@ async fn github_live_smoke_env_gated() {
                 serde_json::from_str(&target).expect("KIAN_GITHUB_SEND_TARGET is JSON");
             let receipt = channel
                 .send(ChannelDelivery {
+                    delivery_key: None,
+                    attachment: None,
                     channel: "github".into(),
                     target,
                     content: json!("kian github live smoke"),

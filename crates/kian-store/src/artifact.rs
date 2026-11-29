@@ -16,8 +16,13 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use kian_core::events::Event;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use sqlx::postgres::PgPool;
+use sqlx::sqlite::SqlitePool;
+
+use crate::event_store::{EventStore, StoreError};
 
 /// A reference to one stored blob. media_type is advisory (the caller spelled
 /// it at spill time); size is the full byte length.
@@ -52,6 +57,13 @@ pub struct GcReport {
 pub struct ArtifactStats {
     pub blobs: u64,
     pub bytes: u64,
+}
+
+/// Metadata for one content-addressed blob.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactMetadata {
+    pub id: String,
+    pub size: u64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -125,6 +137,20 @@ impl ArtifactStore {
             Ok(bytes) => Ok(Some(bytes)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(ArtifactError::Io(e)),
+        }
+    }
+
+    /// Stat one blob without reading its bytes. Ok(None) means absent.
+    pub fn stat(&self, id: &str) -> Result<Option<ArtifactMetadata>, ArtifactError> {
+        let path = self.path_for(id)?;
+        match fs::metadata(&path) {
+            Ok(metadata) if metadata.is_file() => Ok(Some(ArtifactMetadata {
+                id: id.to_string(),
+                size: metadata.len(),
+            })),
+            Ok(_) => Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(ArtifactError::Io(error)),
         }
     }
 
@@ -295,6 +321,355 @@ fn nanos_since_epoch() -> u128 {
         .unwrap_or(0)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredJobTriggerCursor {
+    pub declaration_digest: String,
+    pub cursor_ts: u64,
+    pub cursor_session: String,
+    pub cursor_seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredJobTriggerCursorWrite {
+    pub declaration_digest: String,
+    pub cursor_ts: u64,
+    pub cursor_session: String,
+    pub cursor_seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredJobTriggerChannelInput {
+    pub admitted_seq: u64,
+    pub session: kian_core::model::SessionId,
+    pub payload: serde_json::Value,
+    pub idempotency_key: String,
+}
+
+fn cursor_i64(value: u64, field: &'static str) -> Result<i64, StoreError> {
+    i64::try_from(value).map_err(|_| StoreError::IntOverflow { field })
+}
+
+fn corrupt_cursor() -> StoreError {
+    StoreError::CorruptRow {
+        session: kian_core::model::SessionId(uuid::Uuid::nil()),
+        seq: 0,
+    }
+}
+
+fn decode_trigger_cursor(
+    digest: String,
+    ts: i64,
+    session: String,
+    seq: i64,
+) -> Result<StoredJobTriggerCursor, StoreError> {
+    Ok(StoredJobTriggerCursor {
+        declaration_digest: digest,
+        cursor_ts: u64::try_from(ts).map_err(|_| corrupt_cursor())?,
+        cursor_session: session,
+        cursor_seq: u64::try_from(seq).map_err(|_| corrupt_cursor())?,
+    })
+}
+
+async fn sqlite_load_trigger_cursor(
+    pool: &SqlitePool,
+    trigger_id: &str,
+    position: &str,
+) -> Result<Option<StoredJobTriggerCursor>, StoreError> {
+    let row: Option<(String, i64, String, i64)> = sqlx::query_as(
+        "SELECT declaration_digest, cursor_ts, cursor_session, cursor_seq FROM job_trigger_cursors WHERE trigger_id = ?1 AND position = ?2",
+    )
+    .bind(trigger_id)
+    .bind(position)
+    .fetch_optional(pool)
+    .await?;
+    row.map(|(digest, ts, session, seq)| decode_trigger_cursor(digest, ts, session, seq))
+        .transpose()
+}
+
+async fn pg_load_trigger_cursor(
+    pool: &PgPool,
+    trigger_id: &str,
+    position: &str,
+) -> Result<Option<StoredJobTriggerCursor>, StoreError> {
+    let row: Option<(String, i64, String, i64)> = sqlx::query_as(
+        "SELECT declaration_digest, cursor_ts, cursor_session, cursor_seq FROM job_trigger_cursors WHERE trigger_id = $1::text AND position = $2::text",
+    )
+    .bind(trigger_id)
+    .bind(position)
+    .fetch_optional(pool)
+    .await?;
+    row.map(|(digest, ts, session, seq)| decode_trigger_cursor(digest, ts, session, seq))
+        .transpose()
+}
+
+impl EventStore {
+    pub async fn load_job_trigger_cursor(
+        &self,
+        trigger_id: &str,
+        position: &str,
+    ) -> Result<Option<StoredJobTriggerCursor>, StoreError> {
+        match self {
+            Self::Sqlite(pool) => sqlite_load_trigger_cursor(pool, trigger_id, position).await,
+            Self::Postgres(pool) => pg_load_trigger_cursor(pool, trigger_id, position).await,
+        }
+    }
+
+    pub async fn store_job_trigger_cursor(
+        &self,
+        trigger_id: &str,
+        position: &str,
+        cursor: &StoredJobTriggerCursorWrite,
+    ) -> Result<StoredJobTriggerCursor, StoreError> {
+        let ts = cursor_i64(cursor.cursor_ts, "job_trigger_cursors.cursor_ts")?;
+        let seq = cursor_i64(cursor.cursor_seq, "job_trigger_cursors.cursor_seq")?;
+        let now = cursor_i64(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_millis() as u64)
+                .unwrap_or(0),
+            "job_trigger_cursors.updated_at",
+        )?;
+        match self {
+            Self::Sqlite(pool) => {
+                sqlx::query(
+                    "INSERT INTO job_trigger_cursors (trigger_id, position, declaration_digest, cursor_ts, cursor_session, cursor_seq, updated_at)\nVALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)\nON CONFLICT (trigger_id, position) DO UPDATE SET\n    declaration_digest = excluded.declaration_digest,\n    cursor_ts = excluded.cursor_ts,\n    cursor_session = excluded.cursor_session,\n    cursor_seq = excluded.cursor_seq,\n    updated_at = excluded.updated_at\nWHERE job_trigger_cursors.declaration_digest <> excluded.declaration_digest",
+                )
+                .bind(trigger_id)
+                .bind(position)
+                .bind(&cursor.declaration_digest)
+                .bind(ts)
+                .bind(&cursor.cursor_session)
+                .bind(seq)
+                .bind(now)
+                .execute(pool)
+                .await?;
+                sqlite_load_trigger_cursor(pool, trigger_id, position)
+                    .await?
+                    .ok_or_else(corrupt_cursor)
+            }
+            Self::Postgres(pool) => {
+                sqlx::query(
+                    "INSERT INTO job_trigger_cursors (trigger_id, position, declaration_digest, cursor_ts, cursor_session, cursor_seq, updated_at)\nVALUES ($1::text, $2::text, $3::text, $4::bigint, $5::text, $6::bigint, $7::bigint)\nON CONFLICT (trigger_id, position) DO UPDATE SET\n    declaration_digest = excluded.declaration_digest,\n    cursor_ts = excluded.cursor_ts,\n    cursor_session = excluded.cursor_session,\n    cursor_seq = excluded.cursor_seq,\n    updated_at = excluded.updated_at\nWHERE job_trigger_cursors.declaration_digest <> excluded.declaration_digest",
+                )
+                .bind(trigger_id)
+                .bind(position)
+                .bind(&cursor.declaration_digest)
+                .bind(ts)
+                .bind(&cursor.cursor_session)
+                .bind(seq)
+                .bind(now)
+                .execute(pool)
+                .await?;
+                pg_load_trigger_cursor(pool, trigger_id, position)
+                    .await?
+                    .ok_or_else(corrupt_cursor)
+            }
+        }
+    }
+
+    pub async fn advance_job_trigger_cursor(
+        &self,
+        trigger_id: &str,
+        position: &str,
+        expected_digest: &str,
+        next: &StoredJobTriggerCursorWrite,
+    ) -> Result<(), StoreError> {
+        let ts = cursor_i64(next.cursor_ts, "job_trigger_cursors.cursor_ts")?;
+        let seq = cursor_i64(next.cursor_seq, "job_trigger_cursors.cursor_seq")?;
+        let now = cursor_i64(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_millis() as u64)
+                .unwrap_or(0),
+            "job_trigger_cursors.updated_at",
+        )?;
+        match self {
+            Self::Sqlite(pool) => {
+                sqlx::query(
+                    "UPDATE job_trigger_cursors\nSET cursor_ts = ?4, cursor_session = ?5, cursor_seq = ?6, updated_at = ?7\nWHERE trigger_id = ?1 AND position = ?2 AND declaration_digest = ?3\n  AND (cursor_ts < ?4 OR (cursor_ts = ?4 AND (cursor_session < ?5 OR (cursor_session = ?5 AND cursor_seq < ?6))))",
+                )
+                .bind(trigger_id)
+                .bind(position)
+                .bind(expected_digest)
+                .bind(ts)
+                .bind(&next.cursor_session)
+                .bind(seq)
+                .bind(now)
+                .execute(pool)
+                .await?;
+            }
+            Self::Postgres(pool) => {
+                sqlx::query(
+                    "UPDATE job_trigger_cursors\nSET cursor_ts = $4::bigint, cursor_session = $5::text, cursor_seq = $6::bigint, updated_at = $7::bigint\nWHERE trigger_id = $1::text AND position = $2::text AND declaration_digest = $3::text\n  AND (cursor_ts < $4::bigint OR (cursor_ts = $4::bigint AND (cursor_session < $5::text OR (cursor_session = $5::text AND cursor_seq < $6::bigint))))",
+                )
+                .bind(trigger_id)
+                .bind(position)
+                .bind(expected_digest)
+                .bind(ts)
+                .bind(&next.cursor_session)
+                .bind(seq)
+                .bind(now)
+                .execute(pool)
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn job_trigger_verdict_head(
+        &self,
+        source_job: &str,
+    ) -> Result<Option<(u64, String, u64)>, StoreError> {
+        let row = match self {
+            Self::Sqlite(pool) => {
+                let row: Option<(i64, String, i64)> = sqlx::query_as(
+                    "SELECT v.ts, v.session, v.seq FROM events v\nWHERE v.kind = 'evidence/verdict'\n  AND json_extract(v.envelope, '$.bytes.gate') = 'run'\n  AND EXISTS (SELECT 1 FROM events i WHERE i.session = v.session AND i.kind = 'input/admitted' AND json_extract(i.envelope, '$.bytes.job.job_id') = ?1)\nORDER BY v.ts DESC, v.session DESC, v.seq DESC LIMIT 1",
+                )
+                .bind(source_job)
+                .fetch_optional(pool)
+                .await?;
+                row
+            }
+            Self::Postgres(pool) => {
+                let row: Option<(i64, String, i64)> = sqlx::query_as(
+                    "SELECT v.ts, v.session, v.seq FROM events v\nWHERE v.kind = 'evidence/verdict'\n  AND v.envelope::jsonb #>> '{bytes,gate}' = 'run'\n  AND EXISTS (SELECT 1 FROM events i WHERE i.session = v.session AND i.kind = 'input/admitted' AND i.envelope::jsonb #>> '{bytes,job,job_id}' = $1::text)\nORDER BY v.ts DESC, v.session DESC, v.seq DESC LIMIT 1",
+                )
+                .bind(source_job)
+                .fetch_optional(pool)
+                .await?;
+                row
+            }
+        };
+        row.map(|(ts, session, seq)| {
+            Ok((
+                u64::try_from(ts).map_err(|_| StoreError::IntOverflow { field: "events.ts" })?,
+                session,
+                u64::try_from(seq).map_err(|_| StoreError::IntOverflow {
+                    field: "events.seq",
+                })?,
+            ))
+        })
+        .transpose()
+    }
+
+    pub async fn job_trigger_verdicts_after(
+        &self,
+        source_job: &str,
+        after_ts: u64,
+        after_session: &str,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<Event>, StoreError> {
+        let ts = cursor_i64(after_ts, "events.ts")?;
+        let seq = cursor_i64(after_seq, "events.seq")?;
+        let limit = cursor_i64(limit as u64, "job_trigger.limit")?;
+        let envelopes: Vec<String> = match self {
+            Self::Sqlite(pool) => {
+                sqlx::query_scalar(
+                    "SELECT v.envelope FROM events v\nWHERE v.kind = 'evidence/verdict'\n  AND json_extract(v.envelope, '$.bytes.gate') = 'run'\n  AND EXISTS (SELECT 1 FROM events i WHERE i.session = v.session AND i.kind = 'input/admitted' AND json_extract(i.envelope, '$.bytes.job.job_id') = ?1)\n  AND (v.ts > ?2 OR (v.ts = ?2 AND (v.session > ?3 OR (v.session = ?3 AND v.seq > ?4))))\nORDER BY v.ts ASC, v.session ASC, v.seq ASC LIMIT ?5",
+                )
+                .bind(source_job)
+                .bind(ts)
+                .bind(after_session)
+                .bind(seq)
+                .bind(limit)
+                .fetch_all(pool)
+                .await?
+            }
+            Self::Postgres(pool) => {
+                sqlx::query_scalar(
+                    "SELECT v.envelope FROM events v\nWHERE v.kind = 'evidence/verdict'\n  AND v.envelope::jsonb #>> '{bytes,gate}' = 'run'\n  AND EXISTS (SELECT 1 FROM events i WHERE i.session = v.session AND i.kind = 'input/admitted' AND i.envelope::jsonb #>> '{bytes,job,job_id}' = $1::text)\n  AND (v.ts > $2::bigint OR (v.ts = $2::bigint AND (v.session > $3::text OR (v.session = $3::text AND v.seq > $4::bigint))))\nORDER BY v.ts ASC, v.session ASC, v.seq ASC LIMIT $5::bigint",
+                )
+                .bind(source_job)
+                .bind(ts)
+                .bind(after_session)
+                .bind(seq)
+                .bind(limit)
+                .fetch_all(pool)
+                .await?
+            }
+        };
+        envelopes
+            .into_iter()
+            .map(|envelope| serde_json::from_str(&envelope).map_err(StoreError::from))
+            .collect()
+    }
+
+    pub async fn job_trigger_channel_head(&self, channel: &str) -> Result<u64, StoreError> {
+        let prefix = format!("chan:{channel}:%");
+        let max: i64 = match self {
+            Self::Sqlite(pool) => {
+                sqlx::query_scalar(
+                    "SELECT COALESCE(MAX(admitted_seq), 0) FROM inputs WHERE idempotency_key LIKE ?1",
+                )
+                .bind(prefix)
+                .fetch_one(pool)
+                .await?
+            }
+            Self::Postgres(pool) => {
+                sqlx::query_scalar(
+                    "SELECT COALESCE(MAX(admitted_seq), 0) FROM inputs WHERE idempotency_key LIKE $1::text",
+                )
+                .bind(prefix)
+                .fetch_one(pool)
+                .await?
+            }
+        };
+        u64::try_from(max).map_err(|_| StoreError::IntOverflow {
+            field: "inputs.admitted_seq",
+        })
+    }
+
+    pub async fn job_trigger_channel_inputs_after(
+        &self,
+        channel: &str,
+        after_admitted_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<StoredJobTriggerChannelInput>, StoreError> {
+        let prefix = format!("chan:{channel}:%");
+        let after = cursor_i64(after_admitted_seq, "inputs.admitted_seq")?;
+        let limit = cursor_i64(limit as u64, "job_trigger.limit")?;
+        let rows: Vec<(i64, String, String, String)> = match self {
+            Self::Sqlite(pool) => {
+                sqlx::query_as(
+                    "SELECT admitted_seq, session, payload, idempotency_key FROM inputs\nWHERE admitted_seq > ?1 AND idempotency_key LIKE ?2\nORDER BY admitted_seq ASC LIMIT ?3",
+                )
+                .bind(after)
+                .bind(prefix)
+                .bind(limit)
+                .fetch_all(pool)
+                .await?
+            }
+            Self::Postgres(pool) => {
+                sqlx::query_as(
+                    "SELECT admitted_seq, session, payload, idempotency_key FROM inputs\nWHERE admitted_seq > $1::bigint AND idempotency_key LIKE $2::text\nORDER BY admitted_seq ASC LIMIT $3::bigint",
+                )
+                .bind(after)
+                .bind(prefix)
+                .bind(limit)
+                .fetch_all(pool)
+                .await?
+            }
+        };
+        rows.into_iter()
+            .map(|(admitted_seq, session, payload, key)| {
+                Ok(StoredJobTriggerChannelInput {
+                    admitted_seq: u64::try_from(admitted_seq).map_err(|_| {
+                        StoreError::IntOverflow {
+                            field: "inputs.admitted_seq",
+                        }
+                    })?,
+                    session: kian_core::model::SessionId(
+                        uuid::Uuid::parse_str(&session).map_err(|_| corrupt_cursor())?,
+                    ),
+                    payload: serde_json::from_str(&payload)?,
+                    idempotency_key: key,
+                })
+            })
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,10 +691,18 @@ mod tests {
             store.get(&a.id).expect("get"),
             Some(b"hello artifact".to_vec())
         );
+        assert_eq!(
+            store.stat(&a.id).expect("stat"),
+            Some(ArtifactMetadata {
+                id: a.id.clone(),
+                size: 14,
+            })
+        );
         let b = store.put(b"hello artifact", "text/plain").expect("put2");
         assert_eq!(a.id, b.id);
         assert_eq!(store.stats().expect("stats").blobs, 1);
         assert_eq!(store.get(&"0".repeat(64)).expect("missing"), None);
+        assert_eq!(store.stat(&"0".repeat(64)).expect("missing stat"), None);
     }
 
     #[test]
@@ -385,5 +768,87 @@ mod tests {
         let report = store.gc(0, 1, 0).expect("gc cap");
         assert_eq!(report.removed, 1);
         assert_eq!(store.stats().expect("stats").blobs, 0);
+    }
+
+    #[tokio::test]
+    async fn job_trigger_cursor_is_durable_monotonic_and_declaration_scoped() {
+        let path =
+            std::env::temp_dir().join(format!("kian-trigger-cursor-{}.sqlite", Uuid::new_v4()));
+        let store = EventStore::open(&path).await.expect("open");
+        let initial = StoredJobTriggerCursorWrite {
+            declaration_digest: "v1".to_string(),
+            cursor_ts: 0,
+            cursor_session: String::new(),
+            cursor_seq: 0,
+        };
+        store
+            .store_job_trigger_cursor("follow", "session:source", &initial)
+            .await
+            .expect("store");
+        store
+            .advance_job_trigger_cursor(
+                "follow",
+                "session:source",
+                "v1",
+                &StoredJobTriggerCursorWrite {
+                    declaration_digest: "v1".to_string(),
+                    cursor_ts: 0,
+                    cursor_session: String::new(),
+                    cursor_seq: 5,
+                },
+            )
+            .await
+            .expect("advance");
+        store
+            .store_job_trigger_cursor("follow", "session:source", &initial)
+            .await
+            .expect("same declaration");
+        assert_eq!(
+            store
+                .load_job_trigger_cursor("follow", "session:source")
+                .await
+                .unwrap()
+                .unwrap()
+                .cursor_seq,
+            5
+        );
+        store.close().await;
+        let store = EventStore::open(&path).await.expect("reopen");
+        assert_eq!(
+            store
+                .load_job_trigger_cursor("follow", "session:source")
+                .await
+                .unwrap()
+                .unwrap()
+                .cursor_seq,
+            5,
+            "the cursor survives a store reopen"
+        );
+        store
+            .store_job_trigger_cursor(
+                "follow",
+                "session:source",
+                &StoredJobTriggerCursorWrite {
+                    declaration_digest: "v2".to_string(),
+                    cursor_ts: 0,
+                    cursor_session: String::new(),
+                    cursor_seq: 9,
+                },
+            )
+            .await
+            .expect("new declaration");
+        assert_eq!(
+            store
+                .load_job_trigger_cursor("follow", "session:source")
+                .await
+                .unwrap()
+                .unwrap()
+                .cursor_seq,
+            9
+        );
+        store.close().await;
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
     }
 }

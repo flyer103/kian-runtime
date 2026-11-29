@@ -25,6 +25,8 @@
 | Surface | Wire | Mount condition | Auth |
 |---|---|---|---|
 | Control plane | `POST /rpc` (JSON-RPC 2.0) | always | none (v0; see §2.4) |
+| Job status | `GET /jobs/{run}` (JSON, §5.5) | always | none (v0; see §2.4) |
+| Job status stream | `GET /jobs/{run}/events` (SSE, §5.5) | always | none (v0; see §2.4) |
 | Event stream | `GET /sessions/{id}/events` (SSE) | always | none |
 | Fan-in event stream | `GET /events` (SSE, §5.4) | `api.event_stream.enabled` (default true); otherwise the path 404s | none |
 | Operational plane | `POST /ops/rpc` (JSON-RPC 2.0) | always | none |
@@ -100,6 +102,7 @@ suffix.
 | -32006 | dream_range_too_large | `memory_dream` over a source range whose transcript exceeds `memory.dreamer.max_bytes_read` — refused, not truncated | ops |
 | -32007 | archived | The session's online range has been archived (READ-MODEL §7, P2b); use the archive package / `session import` | both RPC + SSE |
 | -32008 | worker_not_bound | `release_worker` for an unknown worker id, no live bound session, or a never-started reservation — nothing was closed | ops |
+| -32009 | unknown_job_run | No admitted row and no valid job run exists for the canonical `job@slot` run id | control + job status |
 
 Codes are append-only: existing codes never change meaning or get reused; a new failure class gets a
 new documented code. The confirmation plane introduces **no** new code: its non-normal answers are
@@ -211,10 +214,17 @@ AGENTS.md constraint 9). It never starts, steers or stops execution directly.
   naming the archive package, never an empty projection. The
   payload is always derived from one committed prefix (READ-MODEL R2: a concurrent append may
   make an answer stale, never mixed).
+- Designed `job_status` is a pure read of one exact job run (READ-MODEL §4.3). `run` must be a non-empty
+  canonical `job@slot` string; a missing, non-string or malformed value is `-32602`. A valid run
+  returns the same `{"version","view"}` envelope as `GET /jobs/{run}`; an absent admitted row and
+  absent valid job marker is `-32009 unknown_job_run`. The method writes no inbox row, event, wake
+  or execution fact. A session UUID and a stream without the raw frozen job marker are not job
+  runs. A malformed, duplicated or digest-mismatched marker is `-32000 internal` with an audit-safe
+  detail. Archived runs remain `-32007 archived`.
 
 ### 3.3 Errors
 
-`-32600`, `-32601`, `-32602`, `-32000`, `-32001`, `-32007` (§2.2).
+`-32600`, `-32601`, `-32602`, `-32000`, `-32001`, `-32007`, `-32009` (§2.2).
 
 ## 4. Operational plane — `POST /ops/rpc`
 
@@ -342,6 +352,8 @@ emits `done` immediately.
 - Planned metrics (additive): the `event_stream` object (`subscribers`, `sessions_watched`,
   `events_sent`) has landed (§6); the `read` object (`unchanged`, `delta_reads`, `resync`,
   `full_scans`) remains planned.
+- Designed job status: `GET /jobs/{run}`, `job_status`, and the one-snapshot
+  `GET /jobs/{run}/events` stream are normative in §5.5 once their ADR is implemented.
 
 ### 5.4 Fan-in event stream — `GET /events` (READ-MODEL P3, normative)
 
@@ -385,6 +397,58 @@ malformed path id in §5.1).
 - Backpressure is bounded: one poll cycle emits at most a fixed batch of frames (512) before
   yielding, and a consumer that stops reading suspends the poll loop outright — the server never
   buffers unbounded data on a slow consumer's behalf.
+
+### 5.5 Job status — `GET /jobs/{run}`, `job_status` and `GET /jobs/{run}/events` (READ-MODEL §4.3, landed)
+
+> Change class: **additive** (§9.2) — a new path, one JSON-RPC method, one SSE frame name and one
+> error code; no existing surface changes.
+
+> **Landed.** [ADR-088](decisions/ADR-088-job-status-serving-surface.md) is accepted and this wire
+> is the implemented contract.
+
+These surfaces serve the exact `RunView` and committed-prefix version defined by
+[READ-MODEL](READ-MODEL.md) §4.3 and [JOB-MODEL](JOB-MODEL.md) §15.
+
+**Status request.** `GET /jobs/{run}`. `{run}` is percent-decoded exactly once and must be the
+canonical `job@slot` run id. A decoded token that is empty, malformed, non-canonical or ambiguous
+is HTTP 400 with `{"error":{"code":-32602,"message":"invalid_params"}}`. A valid absent run is
+HTTP 404 with `{"error":{"code":-32009,"message":"unknown_job_run"}}`. An archived run is HTTP 410
+with `{"error":{"code":-32007,"message":"archived"}}`; an internal/malformed-marker refusal is HTTP
+500 with `-32000 internal`. Success is HTTP 200, `application/json`, with:
+
+```json
+{"version":<u64>,"view":<RunView>}
+```
+
+`RunView` has no web-specific fields. The response is derived from exactly events `1..version`, or
+from the durable first input row when `version` is `0`. A concurrent append may make it stale but
+does not mix prefixes. The view carries the job cost estimate defined by JOB-MODEL §15.1; there is
+no separate cost route or SDK frame, and `/metrics` job labels remain bounded to `action` and
+`outcome` without job, step or run ids.
+
+**JSON-RPC status method.** `job_status` is mounted on `POST /rpc` with the same implementation
+phase:
+
+| Method | Params | Result |
+|---|---|---|
+| `job_status` | `{"run":"<job@slot>"}` | `{"version":<u64>,"view":<RunView>}` |
+
+A missing, non-string or malformed `run` is `-32602`; an absent valid run is `-32009`; archived is
+`-32007`; a malformed, duplicated or digest-mismatched marker is `-32000`. The method is a pure
+read: it writes no inbox row, event, wake or execution fact.
+
+**Status stream.** `GET /jobs/{run}/events` returns `text/event-stream`. It performs one status read
+and emits exactly:
+
+| Frame | `data` | Meaning |
+|---|---|---|
+| `event: status` | `{"version":<u64>,"view":<RunView>}` | The one committed status snapshot |
+| `event: done` | `ended` | The stream closes after the snapshot |
+
+It emits no `event: kian`, does not poll, does not inspect process liveness or worker catalogs, and
+does not accept `Last-Event-ID`. A request refusal emits one `event: error` whose data is
+`{"code":<integer>,"message":<string>}` using the GET mappings above, then closes. A reconnect is a
+fresh read.
 
 ## 6. Metrics — `GET /metrics`
 
@@ -669,7 +733,7 @@ Window consequences:
 
 - Endpoint paths and methods in §1.
 - JSON-RPC method names, required param names, result field names, and the error-code registry.
-- SSE frame names (`kian`, `done`, `error`) and their `data` shape.
+- SSE frame names (`kian`, `status`, `done`, `error`) and their `data` shape.
 - `/metrics` top-level keys and their meaning (nested fields additive).
 - `/healthz` status (always `200`) and its `ok` field (every other key is additive).
 - Webhook required headers and the status matrix.
@@ -682,6 +746,8 @@ Window consequences:
 - **Additive** (allowed in v0): a new method or path, a new optional param, a new optional result
   field, a new documented error code, a new metrics nested field, a new webhook event type.
   Additive changes ship with this file and tests updated in the same change.
+  The job-status route, `job_status` method, `status` frame, `done` use and `-32009` belong to this
+  class ([ADR-088](decisions/ADR-088-job-status-serving-surface.md), accepted).
 - **Breaking** (requires a new design decision): removing/renaming a method, param, result field, error
   code, SSE frame, metrics key or KiandProto frame; changing a status code's meaning; changing the
   trust model; changing a KiandProto handshake or the rejection reason set. The wire is frozen
@@ -721,6 +787,7 @@ pin the current bytes. KiandProto carries its own `PROTOCOL_VERSION`. There is n
 | Request/response bytes per client method | `kian-sdk/tests/golden_wire.rs` + `tests/fixtures/` |
 | SSE frames and termination | `kian-sdk` SSE parser tests, `kian-cli/tests/e2e_serve.rs` |
 | Fan-in frames, caps, filters, tail-only start | `kian-cli/tests/fan_in_e2e.rs`, `kian-sdk` SSE parser tests (`KianFanIn`) |
+| Job-status route, RPC, SSE and error mapping | job-status HTTP/RPC/SSE contract fixtures; malformed, unknown, archived, malformed-marker and pending-row cases |
 | Webhook verification order and status matrix | `kian-cli/tests/webhook_receiver.rs` |
 | Liveness response (always 200, `ok` stable) | `kian-cli/tests/e2e_serve.rs` |
 | Ops error mapping | `kian-cli/tests/ops_commands.rs` |
@@ -747,8 +814,8 @@ pin the current bytes. KiandProto carries its own `PROTOCOL_VERSION`. There is n
   file and the fixtures as a build artifact; never let the derived artifact become the source of
   truth. The webhook and `/metrics` surfaces are the natural first candidates because they are
   single-resource HTTP surfaces.
-- Out of scope in v0: authentication/authorization, multi-tenancy, quotas, a REST mapping, an
+- Out of scope in v0: authentication/authorization, multi-tenancy, quotas, a general REST mapping, an
   OpenAI-compatible server surface, a `/health` endpoint, Prometheus text exposition, rate limiting
-  outside the webhook, and resumable SSE subscriptions.
+  outside the webhook, resumable job-status snapshots, job list/query endpoints and status watches.
 - The `kian` CLI is an operator surface (read-only commands open the store directly), not part of
   this API contract.

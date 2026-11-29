@@ -26,8 +26,9 @@
 //! assertions advance time explicitly, never by sleeping. The run loop
 //! polls the clock on a short wall interval (no busy wait).
 //!
-//! Outbound `send` is an honest [`ChannelError::Unavailable`]: the
-//! timer is inbound-only — escalation goes through a real channel.
+//! Unkeyed outbound `send` is an honest [`ChannelError::Unavailable`];
+//! a keyed send is refused as unsupported before dispatch. The timer is
+//! inbound-only — escalation goes through a real channel.
 
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -41,6 +42,7 @@ use kian_core::seams::{ChannelAdapter, ChannelError, ChannelEvent, SendReceipt};
 use serde_json::json;
 use tracing::warn;
 
+use crate::delivery::refuse_keyed_delivery;
 use crate::metrics::TurnClock;
 
 /// The channel name timer adapters report by convention (config may
@@ -227,12 +229,13 @@ impl ChannelAdapter for TimerChannel {
 
     fn send(
         &self,
-        _out: kian_core::seams::ChannelDelivery,
+        out: kian_core::seams::ChannelDelivery,
     ) -> BoxFuture<'static, Result<SendReceipt, ChannelError>> {
         // Inbound-only by design: escalation is a reply on a real
         // channel through the IM policy, never a "delivery" on time.
         let channel = self.channel.clone();
         Box::pin(async move {
+            refuse_keyed_delivery(&channel, &out)?;
             Err(ChannelError::Unavailable(format!(
                 "the timer channel `{channel}` is inbound-only — send on a real channel instead"
             )))
@@ -387,15 +390,41 @@ mod tests {
             TimerConfig::new(INTERVAL),
             Arc::new(ManualTurnClock::new(0)) as Arc<dyn TurnClock>,
         );
+        assert!(!timer.supports_delivery_idempotency());
         let err = timer
             .send(kian_core::seams::ChannelDelivery {
+                delivery_key: None,
                 channel: "timer".into(),
                 target: serde_json::json!(null),
                 content: serde_json::json!({}),
+                attachment: None,
             })
             .await
             .unwrap_err();
         assert!(err.to_string().contains("inbound-only"));
+    }
+
+    #[tokio::test]
+    async fn a_keyed_send_is_refused_as_unsupported() {
+        let timer = TimerChannel::new(
+            "timer",
+            TimerConfig::new(INTERVAL),
+            Arc::new(ManualTurnClock::new(0)) as Arc<dyn TurnClock>,
+        );
+        let err = timer
+            .send(kian_core::seams::ChannelDelivery {
+                delivery_key: Some("job:deliver:run-1:notify".into()),
+                channel: "timer".into(),
+                target: serde_json::json!(null),
+                content: serde_json::json!({}),
+                attachment: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, kian_core::seams::ChannelError::DeliveryFailed(ref reason)
+                if reason.contains("does not support delivery idempotency"))
+        );
     }
 
     /// Two subscribers each see every tick exactly once.

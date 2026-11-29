@@ -417,6 +417,8 @@ async fn every_request_carries_a_user_agent() {
     // …and one send (token already cached: send POST only).
     channel
         .send(ChannelDelivery {
+            delivery_key: None,
+            attachment: None,
             channel: "lark".into(),
             target: json!({"chat_id": "oc_chat1"}),
             content: json!({"text": "done"}),
@@ -449,6 +451,8 @@ async fn send_resolves_only_after_the_api_accepts() {
     // as the policy-shaped text content object.
     let receipt = channel
         .send(ChannelDelivery {
+            delivery_key: None,
+            attachment: None,
             channel: "lark".into(),
             target: json!({"chat_id": "oc_chat1"}),
             content: json!({"text": "done in 3 words"}),
@@ -470,6 +474,8 @@ async fn send_resolves_only_after_the_api_accepts() {
     // open_id target derives receive_id_type=open_id.
     let receipt = channel
         .send(ChannelDelivery {
+            delivery_key: None,
+            attachment: None,
             channel: "lark".into(),
             target: json!({"open_id": "ou_user"}),
             content: json!({"text": "direct"}),
@@ -484,6 +490,8 @@ async fn send_resolves_only_after_the_api_accepts() {
     mock.reject_sends_with(230034, "receive_id is invalid");
     let err = channel
         .send(ChannelDelivery {
+            delivery_key: None,
+            attachment: None,
             channel: "lark".into(),
             target: json!({"chat_id": "oc_wrong"}),
             content: json!({"text": "x"}),
@@ -505,6 +513,8 @@ async fn send_resolves_only_after_the_api_accepts() {
     ] {
         let err = channel
             .send(ChannelDelivery {
+                delivery_key: None,
+                attachment: None,
                 channel: "lark".into(),
                 target: bad.clone(),
                 content: json!({"text": "x"}),
@@ -518,6 +528,8 @@ async fn send_resolves_only_after_the_api_accepts() {
     }
     let err = channel
         .send(ChannelDelivery {
+            delivery_key: None,
+            attachment: None,
             channel: "lark".into(),
             target: json!({"chat_id": "oc_chat1"}),
             content: json!("not an object"),
@@ -530,6 +542,33 @@ async fn send_resolves_only_after_the_api_accepts() {
     ));
     // No wire traffic was spent on the degenerate shapes.
     assert_eq!(mock.sent.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_keyed_delivery_is_refused_before_any_lark_request() {
+    let mock = FeishuMock::new();
+    let base = mock.clone().serve().await;
+    let channel = LarkChannel::new("lark", lark_config(&base, &[("oc_chat1", "ci")]))
+        .expect("valid lark config");
+    assert!(!channel.supports_delivery_idempotency());
+
+    let error = channel
+        .send(ChannelDelivery {
+            delivery_key: Some("job:deliver:run-1:notify".into()),
+            attachment: None,
+            channel: "lark".into(),
+            target: json!({"chat_id": "oc_chat1"}),
+            content: json!({"text": "must not send"}),
+        })
+        .await
+        .expect_err("keyed lark delivery is unsupported");
+
+    assert!(
+        matches!(error, kian_core::seams::ChannelError::DeliveryFailed(ref reason)
+            if reason.contains("does not support delivery idempotency"))
+    );
+    assert!(mock.user_agents().is_empty());
+    assert!(mock.sent.lock().unwrap().is_empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -712,6 +751,8 @@ async fn lark_live_smoke_env_gated() {
     if let Some(chat) = chat_id.as_deref() {
         let receipt = channel
             .send(ChannelDelivery {
+                delivery_key: None,
+                attachment: None,
                 channel: "lark".into(),
                 target: json!({"chat_id": chat}),
                 content: json!({"text": "kian lark live smoke"}),

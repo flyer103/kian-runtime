@@ -6,7 +6,7 @@
 > sole truth and the only source of session state (`EVENT-MODEL.md`; AGENTS.md constraint 1).
 > Wire shapes are normative in `API-CONTRACT.md`; execution mechanics are in `DESIGN.md`.
 >
-> Status: **accepted and fully landed**
+> Status: **accepted and fully landed for P0–P3**
 > ([ADR-017](decisions/ADR-017-read-model-and-snapshots.md)). **P0** — version + unchanged/delta
 > reads, resumable per-session streams, the drain context cache. **P1** — verified snapshots of state
 > + model context with provenance, tail replay, the maintenance builder. **P2a** — materialized views:
@@ -15,6 +15,10 @@
 > `session import`, the `-32007 archived` read error. **P3** — the explicit-allowlist fan-in
 > event stream: `GET /events`, caps, kind filter, the `event_stream` metrics. §11 records the
 > phase statuses and acceptance evidence.
+>
+> The job-status snapshot is an additive serving slice
+> ([ADR-088](decisions/ADR-088-job-status-serving-surface.md)); it is landed as a one-snapshot read
+> over the committed prefix.
 
 ## 0. Scope and relationship to the other contracts
 
@@ -22,6 +26,7 @@ This contract owns:
 
 - what a read version means and how unchanged/delta reads behave (§3);
 - resumable per-session streams and multi-session fan-in streams (§4);
+- the versioned job-status snapshot and its pending-row rule (§4.3);
 - the snapshot lifecycle for state and model context (§5);
 - materialized-view/read-accelerator rules (§6);
 - retention and archival of terminal sessions (§7);
@@ -160,6 +165,36 @@ Landed shape (P3):
   route (the path 404s). Explicit ids only — `*` is refused by name (no wildcard in OSS).
 - **Metrics.** The `/metrics` `event_stream` object: `subscribers` / `sessions_watched` (live
   gauges, settled symmetrically by a connection-lifetime guard) and `events_sent` (counter).
+
+### 4.3 Job status snapshot (P2, landed)
+
+Job status is one serving form of the existing run projection, not a second status model. Every
+response is `{"version":V,"view":RunView}`. `V` is the run session's last committed `seq`, or `0`
+when the durable first input row carrying `kian:job:run:<run-id>` exists but the run has not yet
+produced an event. The `RunView` is derived from exactly the committed prefix `1..V`; a concurrent
+append may make the response stale but cannot mix two prefixes.
+
+The pending-row rule uses the same durable admission fact as the CLI: a valid first input row with
+the canonical `job` marker may produce version `0` and the pending projection. No admitted row and
+no valid job marker means the run does not exist. A session UUID and a stream without a raw frozen
+job marker are not job runs. A malformed, duplicated or digest-mismatched marker is an internal
+read failure, never a successful view; the underlying stream remains available for audit.
+
+These reads use the stream-only status fold and set `status_basis:"stream_only"`. They do not blend
+live drain facts, worker catalogs, binding observations or lease state, and they do not synthesize
+an all-busy `next_due_ms`. A claimed but unended stream may read as running; that is an
+approximation from committed facts, not evidence that a process is alive. Retry backoff derived
+from verdict timestamps remains available.
+
+The status stream is one committed snapshot: after one status read it emits exactly one `status`
+frame containing the versioned `RunView`, then one `done` frame with `ended`, and closes. It is not
+a per-session event tail, does not accept `Last-Event-ID`, and does not poll for later versions.
+A reconnect performs a fresh read of the then-current prefix. Wire names and error codes are owned
+by [API-CONTRACT](API-CONTRACT.md).
+
+The view includes the rebuildable per-attempt, per-step and per-run cost estimate defined by
+[JOB-MODEL](JOB-MODEL.md) §15.1. The status serving layer does not persist a job-cost table, mix
+live usage into a settled cutoff, or expose job/step/run identifiers as metrics labels.
 
 ## 5. Snapshots (P1)
 
@@ -406,6 +441,9 @@ Landed shape (P2b):
   Archive package missing/unverifiable → the session is not archived online and the read errors. Maintenance backlog → reads fall back to stream derivation (bounded by a configured cap, then error).
 - **No silent fallback that changes semantics.** Falling back from a view/snapshot to the stream
   is always allowed (it is the truth path); falling back from the stream to a cache is not.
+- **Job-status versioning.** A `RunView` response reports the exact committed prefix it used and the
+  runtime-free `stream_only` basis. The status SSE stream is a single snapshot, not a resumable
+  stream; a reconnect is a new version.
 
 ## 9. Maintenance-mutation contract (P1/P2)
 
@@ -444,6 +482,7 @@ Landed shape (P2b):
 | P2a | session directory, usage/stage views, kind index | landed | L1 rebuild equivalence; L2 operator surfaces on 1k sessions; corrupt/stale fallback |
 | P2b | opt-in export-only archive, import, retention | landed | L2 archive→verify→delete→inspect; export byte parity; corrupt package refused; crash windows |
 | P3 | explicit-allowlist fan-in stream, caps, filters, metrics | landed | L2 two-session fan-in; filters/caps/unknown-id; reconnect per-session unaffected; no wildcard |
+| P2 job status | versioned RunView over HTTP/JSON-RPC, pending row at version 0, one-snapshot status SSE | landed | L1 prefix/version equivalence; L2 HTTP, RPC and SSE parity; pending-row race; archived/unknown distinction |
 
 ## 12. Non-goals
 

@@ -126,10 +126,14 @@ fn the_job_runtime_only_names_catalogued_kinds() {
     // the alert path builds — never a new kind (JOB-MODEL §14). Read-only
     // entries: the child's final message is the artifact a step harvests
     // (JOB-MODEL §12.1); `DrainClaimed` tells a claimed-but-unsettled run
-    // from a released one in the §15.1 cancellation-pending projection.
+    // from a released one in the §15.1 cancellation-pending projection;
+    // `ControlConfirm` is the operator effect-assumption row the status
+    // projection reads (ADR-087, CONFIRMATION-MODEL) — the conductor never
+    // writes it.
     let expected: BTreeSet<String> = [
         "AssistantMessage",
         "ChannelDelivered",
+        "ControlConfirm",
         "ControlInterrupt",
         "DrainClaimed",
         "EvidenceVerdict",

@@ -100,7 +100,7 @@ the subsystem that owns the payload schema; the core kind set stays provider/cha
 | Kind | Ctx | State | Payload (payload = `bytes`) | Emitter | Notes |
 |---|---|---|---|---|---|
 | `session/created` | — | Created | `{}`; additive (BEGIN-only, [HARNESS-BRIDGE](HARNESS-BRIDGE.md) §4.7): `"bridge":{"name":<str>,"request_bytes":"exact"\|"unavailable"}` | orchestrator (spawn seam) | First event of a stream. `bridge` marks a spawned worker session whose loop is an external harness and states whether the assembled model request is observable (`exact`, persisted as `step/request`) or not (`unavailable`, projection-only). Absent on kian-owned loops and on the API's plain sessions, so those streams stay byte-identical. Audit metadata only. |
-| `input/admitted` | C | Input | `{"role":"<non-empty>","content":<any>,"synthetic"?:true}`; additive: `"dream":{"source_session":<uuid-str>,"start_seq":<u64>,"end_seq":<u64>,"scope":<str>}`, `"memory":{"scope":<str>,"notes":[<event-id>...],"bytes":<u64>,"items":<u64>,"truncated":<bool>,"source_seq":<u64>,"redactions":[{"kind","name","count"}]}` (the creation-time injection marker, §4.2), `"job":{"run_id":<str>,"job_id":<str>,"slot":<str>,"trigger":"cron"\|"manual"\|"alert","plan_source"?:"config"\|"inline"\|"router","plan_author"?:"operator"\|<Router session id>\|<external planner id>,"plan_digest":"sha256:<hex>","plan":<frozen job plan>}` (the frozen plan of a run, [JOB-MODEL](JOB-MODEL.md) §14 A1; absent on every non-run row) | orchestrator (drain consumption) | Durable inbox row consumed into context. `synthetic` marks steer-injected content (strippable, A6). `dream` (§4.2) is the ops-set dream marker — trusted routing/provenance, never read from content. `plan_source` and `plan_author` are audit provenance, never authority over `plan` or `plan_digest`; on an omitted/legacy row their effective values are `config`/`operator`, while status reports the absence instead of fabricating fields. |
+| `input/admitted` | C | Input | `{"role":"<non-empty>","content":<any>,"synthetic"?:true}`; additive: `"dream":{"source_session":<uuid-str>,"start_seq":<u64>,"end_seq":<u64>,"scope":<str>}`, `"memory":{"scope":<str>,"notes":[<event-id>...],"bytes":<u64>,"items":<u64>,"truncated":<bool>,"source_seq":<u64>,"redactions":[{"kind","name","count"}]}` (the creation-time injection marker, §4.2), `"job":{"run_id":<str>,"job_id":<str>,"slot":<str>,"trigger":"cron"\|"manual"\|"alert"\|"parent"\|"event","trigger_ref"?":{"id":<str>,"source":"parent"\|"channel"\|"session","occurrence":<occurrence>,"ancestry":[<run-id>...]},"plan_source"?:"config"\|"inline"\|"router","plan_author"?:"operator"\|<full Router session UUID for a router plan>,"plan_digest":"sha256:<hex>","plan":<frozen job plan>}` (the frozen plan of a run, [JOB-MODEL](JOB-MODEL.md) §14 A1; absent on every non-run row) | orchestrator (drain consumption) | Durable inbox row consumed into context. `synthetic` marks steer-injected content (strippable, A6). `dream` (§4.2) is the ops-set dream marker — trusted routing/provenance, never read from content. `plan_source` and `plan_author` are server-minted audit provenance, never authority over `plan` or `plan_digest`; on an omitted/legacy row their effective values are `config`/`operator`, while status reports the absence instead of fabricating fields. `trigger_ref` is required for `parent`/`event` and absent for legacy/cron/manual/alert markers; it carries committed-source identity and loop-prevention ancestry ([ADR-094](decisions/ADR-094-event-and-parent-triggers.md)). |
 | `drain/claimed` | — | Claimed | `{"holder":<str>,"epoch":<u64>}` | orchestrator | Claim audit. Epoch is the fencing token; claim admission is conditional (ADR-009). |
 | `turn/start` | — | DrainActivity | `{"iteration":<u64>}`; additive: `"purpose":"compact"` marks a maintenance turn ([ADR-058](decisions/ADR-058-production-compaction-and-maintenance-reserve.md)) | loop | Brackets one provider request cycle. Iteration derived from the stream. |
 | `turn/end` | — | DrainActivity | `{"iteration":<u64>,"outcome"?:"final_answer"\|"tool_calls"\|"soft_failure"\|"error","tool_calls"?:<u64>}`; additive: `"usage":<provider usage verbatim>`, `"error":{"class":<class>,"action":<policy disposition\|"none">}`, `"harness":{"resume":<str>}` (an external harness's continuation handle; [HARNESS-BRIDGE](HARNESS-BRIDGE.md) §4.6, [ADR-047](decisions/ADR-047-harness-conversation-resume.md)), `"purpose":"compact"` (maintenance turn; [ADR-058](decisions/ADR-058-production-compaction-and-maintenance-reserve.md)) | loop | Usage/error are audit-only; `harness.resume` is the durable pointer a later episode resumes from (never model context). |
@@ -118,8 +118,8 @@ the subsystem that owns the payload schema; the core kind set stays provider/cha
 | `evidence/verdict` | — | DrainActivity | `{"gate":<str>,"passed":<bool>,"checks":[{"name":<str>,"passed":<bool>,"detail"?<str>}],"attempt":<u64>}`; additive: `"job":{"step":<str>,"attempt":<u64>,"outcome":<str>}` on a step gate and `"job":{"outcome":"succeeded"\|"unverified"\|"failed"\|"cancelled","plan_digest":"sha256:<hex>","steps":[{"step":<str>,"outcome":<str>}],"failed_step"?<str>,"reason"?:"child_identity_conflict"\|"step_failed"\|"step_interrupted"\|"step_timed_out"\|"step_invalid_output"\|"dependency_failed"\|"deadline_exceeded"\|"invalid_job_input"\|"effect_unknown"\|"ended_without_outcome"\|"cancelled"}` on the run gate ([JOB-MODEL](JOB-MODEL.md) §14 A3) | loop (evidence gate) | Bounded, declarative stop gate (A6); no model call. For a job run, the run verdict is the sole outcome record; `session/ended` carries no job key. |
 | `channel/delivered` | — | DrainActivity | `{"channel":<str>,"target":<json>,"policy":<str>,"words"?:<u64>,"parts_sent"?:<u64>,"parts_total"?:<u64>,"truncated":<bool>}`; additive for a job delivery (A4): `"call_id":<str>`,`"attempt":<u64>`; existing additive: `"first_attempt_ms"`,`"detail"` (present and `true` only on a details-request full delivery), `"voice"` (present and `true` only on a spoken delivery, ADR-067) | superagent/channel | Honest delivery receipt; no receipt means no delivery. For a job delivery, `call_id` and `attempt` correlate the receipt with the producing attempt; an older receipt without `call_id` cannot prove job delivery. |
 | `input/spilled` | — | DrainActivity | `{"event_id":<str>,"channel":<str>,"topic":<str\|null>,"raw":<verbatim channel payload>}` | orchestrator (consumption) | Non-context sibling of the Inline `input/admitted`; recall reads the raw from here. |
-| `control/interrupt` | — | DrainActivity | `{"action":"interrupt","reason":<str\|null>,"requested_by":<str\|null>,"requested_at_ms":<u64>,"target_epoch":<u64\|null>,"stale"?:true}` | orchestrator (consumption) | Durable interrupt intent audit (ADR-014). Never a message, never context. |
-| `control/confirm` | — | DrainActivity | `{"action":"confirm","call_id":<str>,"decision":"approve"\|"reject","reason":<str\|null>,"requested_by":<str\|null>,"answered_at_ms":<u64>,"expired"?:true}` | orchestrator (consumption) | Durable confirmation intent audit (ADR-036): the human's answer to a pending `ask`, recorded before any effect. The loop applies it in call order and appends the answered `tool/result`. Never a message, never context. |
+| `control/interrupt` | — | DrainActivity | `{"action":"interrupt","reason":<str\|null>,"requested_by":<str\|null>,"requested_at_ms":<u64>,"target_epoch":<u64\|null>,"stale"?:true,"terminal"?:true,"cause"?:"job_child_cancel"}` | orchestrator (consumption) | Durable interrupt intent audit (ADR-014). Additive `terminal:true` with required `cause:"job_child_cancel"` is the parent-cutoff form (ADR-091): the child performs no further model or tool work and ends `cancelled`. Absent `terminal` means false; `cause` without `terminal:true` is malformed. Never a message, never context. |
+| `control/confirm` | — | DrainActivity | confirmation: `{"action":"confirm","call_id":<str>,"decision":"approve"\|"reject","reason":<str\|null>,"requested_by":<str\|null>,"answered_at_ms":<u64>,"expired"?:true}`; additive action value: `{"action":"effect-assumption","run":<run-session>,"step":<str>,"prior_attempt":<u64>,"assumed":"no_effect","reason":<str>,"requested_by"?:<str>,"requested_at_ms":<u64>}` | orchestrator (consumption) | Durable control-decision audit (ADR-036, ADR-087): confirmation is the human's answer to a pending `ask`, recorded before any effect; effect-assumption is a trusted operator's one-shot authorization to continue an unsettled needs_operator effect. Confirmation rows keep their exact existing shape. Never a message, never context. |
 | `budget/raised` | — | DrainActivity | `{"action":"budget","requested_at_ms":<u64>,"tokens":<u64>?,"wall_clock_ms":<u64>?,"reason":<str\|null>,"requested_by":<str\|null>}` | orchestrator (consumption) | Durable budget-raise audit (ADR-055): a reserved control row consumed at a drain boundary adds to the session-lifetime projection (`base + Σraised − Σspent`). Both amounts absent is refused before admission, so at least one is present. Never a message, never context. |
 | `memory/note` | — | DrainActivity | `{"subject":<non-empty str>,"text":<str>,"status":"candidate"\|"verified"\|"stale","derived_from":[{"session":<uuid-str>,"start_seq":<u64>,"end_seq":<u64>}],"verified_by"?:{"method":"transcript"\|"evidence_gate"\|"human","ref":<str>}}`; additive: `"redactions":[{"kind","name","count"}]` | memory dreamer drain | A note is a claim (MEMORY-MODEL): non-context, append-only, latest-per-subject; the fold lives in `kian-core::memory`. `text` passes the secret redactor before append (§4.2). |
 | `session/ended` | — | Ended | envelope-level `"reason":"completed"\|"cancelled"\|"interrupted"\|"failed"\|"awaiting_input"\|"awaiting_budget"\|"rotated"`; `bytes: {}`; additive: `"rotated_to":<uuid-str>` plus `"events"`/`"migrated"` on a boot rotation's `rotated` end (ADR-040); additive: `"released":{"worker":<str>,"thread":<uuid-str>,"by":<str>,"reason":<str>}` present only on a release's `cancelled` end (ADR-035); additive: `"crashed":{"takeovers":<u64>,"reason":<str>}` present only on the `failed` end a takeover chain writes after `MAX_UNENDED_CLAIMS` claims without an end (ADR-041) | orchestrator | **One atomic append** with the transition (`NoHalfTerminated`). `interrupted`/`failed`/`awaiting_input`/`awaiting_budget` return the session to `idle` (resumable); `completed`/`cancelled`/`rotated` are terminal. A release closes an idle-ended worker thread with a `drain/claimed` + this `cancelled` end in one atomic batch (the claim is the fence; the state machine is unchanged). A crash-looping takeover chain ends with one `failed` end carrying `crashed` instead of re-driving forever (ADR-041). |
@@ -152,6 +152,13 @@ did not configure `artifacts:` persists no such shape: the legacy payload is byt
 
 These keys ride the payload **outside `content`**, are audit-only, and are omitted when unset:
 
+- `input/admitted.job`: the frozen run marker; for `trigger:"parent"|"event"` the additive
+  `trigger_ref` carries `{id,source,occurrence,ancestry}`. The occurrence is exactly
+  `{"kind":"parent","source_run":<run-id>,"verdict_seq":<u64>}`,
+  `{"kind":"channel","channel":<str>,"event_id":<str>}`, or
+  `{"kind":"session","session":<uuid-str>,"seq":<u64>}`. Canonical JSON is part of occurrence
+  identity; ancestry is the exact source run and its already frozen ancestry, without channel
+  payload bytes or plan content ([JOB-MODEL](JOB-MODEL.md) §2.1, §6).
 - `turn/end`: `"usage"` (provider `usage` object verbatim; no normalization/pricing in core),
   `"error": {"class","action"}`.
 - `turn/start` + `turn/end`: `"purpose": "compact"` brackets a maintenance turn; absent on an
@@ -175,6 +182,16 @@ These keys ride the payload **outside `content`**, are audit-only, and are omitt
   before any provider request. `not_dispatched` means the call never left the process;
   `in_flight` means its effect is unknown. A reconstructed call carries **no** `permission` key
   (no decision was recorded, so none is fabricated).
+- `control/interrupt`: additive `terminal:true` and `cause:"job_child_cancel"` — an action value and
+  key pair on the existing kind, not a cancellation event; omitted `terminal` is false
+  ([ADR-091](decisions/ADR-091-enforced-step-timeout-and-child-cancellation.md)). The terminal form
+  is consumable when the child is running, recoverable or at a resumable end
+  (`interrupted`, `failed`, `awaiting_input`, `awaiting_budget`). It dominates ordinary resume work:
+  the child performs no further model or tool work and ends `cancelled`. An already terminal child
+  satisfies it without a second row; a dispatch reservation with no child has no execution target.
+- `control/confirm`: additive action value `effect-assumption` with the exact §3 payload
+  ([ADR-087](decisions/ADR-087-resuming-an-unknown-effect.md)); the confirmation-only action and
+  key set are unchanged.
 - `input/admitted`: `"dream": {"source_session","start_seq","end_seq","scope"}` — the trusted
   dream marker, set only by the ops plane's `memory_dream` admit (the public wire refuses the
   reserved envelope key sets with `-32602`, so client content cannot land one; kian-94, review
@@ -270,15 +287,21 @@ episode.
   session was archived and the fact survives only in the `channel_receipts` ledger
   ([ADR-081](decisions/ADR-081-channel-dedupe-across-session-incarnations.md),
   [ADR-082](decisions/ADR-082-retention-preserves-replay-evidence.md)); inbox admission is
-  otherwise idempotent per `(session, idempotency_key)`; `control/interrupt` is idempotent per
-  `interrupt:<session>:<target_epoch>`; `budget/raised` per
+  otherwise idempotent per `(session, idempotency_key)`; a generic `control/interrupt` is idempotent
+  per `interrupt:<session>:<target_epoch>`, while a job-child cut-off is idempotent per
+  `kian:job:child-cancel:<run>:<step>:<attempt>:<target_epoch>` so the forms cannot alias;
+  `control/confirm` action `effect-assumption` is idempotent per
+  `effect-assumption:<run-session>:<step>:<prior-attempt>`; `budget/raised` per
   `budget:<session>:<tokens>:<wall_clock_ms>:<requested_at_ms>` (a caller key wins, ADR-055).
+- Parent/event trigger observation is at least once, but run admission is at most once through the
+  canonical occurrence identity and `kian:job:run:<run-id>` key. A trigger cursor is positioning
+  state, not outcome authority; losing it may re-observe but cannot create a second run.
 - **Derived event id** (never stored): `evt_` + `uuid5(session.0, "kian:event:<seq>")`.
   Mirrored in `kian-sdk`; exposed by `session export --with-event-ids`; not an envelope field.
 
 ### 4.5 Reserved inbox-row envelopes (pre-event, NOT event kinds)
 
-The control plane writes only inbox rows; the drain consumes them into events. Seven reserved
+The control plane writes only inbox rows; the drain consumes them into events. Eight reserved
 row-payload shapes must not be confused with event payloads:
 
 | Row payload | Consumed into |
@@ -287,7 +310,8 @@ row-payload shapes must not be confused with event payloads:
 | `{"content":X,"spill":Y}` | the `input/admitted` + `input/spilled` pair in one fenced batch |
 | `{"content":X,"dream":M}` | ONE `input/admitted` `{role:"user",content:X,dream:M}` (M is the trusted dream marker, §4.2) |
 | `{"content":X,"memory":M}` | ONE `input/admitted` `{role:"system",content:X,synthetic:true,memory:M}` (M is the creation-time injection marker, §4.2) |
-| `{"kian":{"type":"control","action":"interrupt",...}}` | `control/interrupt` (never a message) |
+| `{"kian":{"type":"control","action":"interrupt",...}}` | `control/interrupt` (never a message); `terminal:true` plus the known job-child cause is the parent-cutoff form |
+| `{"kian":{"type":"control","action":"effect-assumption",...}}` | `control/confirm` with action `effect-assumption` (never a message; trusted operator resume only) |
 | `{"kian":{"type":"control","action":"confirm",...}}` | `control/confirm` (never a message; the loop applies the decision) |
 | `{"kian":{"type":"control","action":"budget",...}}` | `budget/raised` (never a message; adds to the session budget projection) |
 

@@ -45,6 +45,10 @@ providers:
   mock:
     base_url: "http://127.0.0.1:1"
     api_key_env: KIAN_JOB_STATUS_KEY
+pricing:
+  currency: USD
+  models:
+    "mock/mock-model": {{ cache_hit: 0.003, cache_miss: 0.15, output: 0.6 }}
 tools:
   root: "{dir}"
   exec_timeout_ms: 30000
@@ -235,6 +239,7 @@ async fn list_distinguishes_no_run_from_the_latest_manual_and_alert_run() {
     let listed: Value = serde_json::from_str(&listed).expect("list json");
     assert_eq!(listed["jobs"][0]["last_run"]["run_id"], "digest@manual:ONE");
     assert_eq!(listed["jobs"][0]["last_run"]["status"], "pending");
+    assert!(listed["jobs"][0]["last_run"].get("cost").is_none());
 
     let alert_slot = plan::alert_slot("digest@manual:ONE");
     append_admitted(&store, &alert_slot, "alert", 2_000).await;
@@ -362,6 +367,32 @@ async fn status_json_exposes_the_full_run_step_and_attempt_shape() {
         },
         json!({}),
     );
+    let child = SessionId(Uuid::from_u128(201));
+    append(
+        &store,
+        &[
+            event(child, 1, 25, EventKind::SessionCreated, json!({})),
+            event(
+                child,
+                2,
+                30,
+                EventKind::StepRequest,
+                json!({"provider": "mock", "model": "mock-model", "body": {}}),
+            ),
+            event(
+                child,
+                3,
+                35,
+                EventKind::TurnEnd,
+                json!({
+                    "iteration": 0,
+                    "outcome": "final_answer",
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 1}
+                }),
+            ),
+        ],
+    )
+    .await;
     append(&store, &[dispatch, step_verdict, verdict, end]).await;
 
     let view = run_json(JobCommand::Status {
@@ -389,7 +420,36 @@ async fn status_json_exposes_the_full_run_step_and_attempt_shape() {
     assert_eq!(attempt["outcome"], "succeeded");
     assert_eq!(attempt["gate"], "step:fetch");
     assert_eq!(attempt["checks"][0]["check"], "final_message_present");
+    assert_eq!(view["cost"]["basis"], "estimate");
+    assert_eq!(view["cost"]["state"], "settled");
+    assert_eq!(view["cost"]["as_of_ms"], 50);
+    assert_eq!(view["cost"]["tokens"]["input_tokens"], 10);
+    assert_eq!(view["cost"]["tokens"]["cache_miss_input_tokens"], 10);
+    assert_eq!(view["cost"]["tokens"]["output_tokens"], 1);
+    assert_eq!(view["cost"]["requests"]["total"], 1);
+    assert_eq!(view["cost"]["requests"]["with_usage"], 1);
+    assert_eq!(view["cost"]["requests"]["usage_unknown"], 0);
+    assert_eq!(view["cost"]["requests"]["unpriced"], 0);
+    assert_eq!(view["cost"]["requests"]["priced"], 1);
+    assert_eq!(view["cost"]["coverage"]["usage"], "complete");
+    assert_eq!(view["cost"]["coverage"]["pricing"], "complete");
+    assert_eq!(view["cost"]["priced_subtotal_micros"], 2);
+    assert_eq!(view["cost"]["estimated_cost_micros"], 2);
+    assert_eq!(view["cost"]["currency"], "USD");
+    assert_eq!(view["cost"]["price_book_available"], true);
+    assert_eq!(fetch["cost"]["state"], "settled");
+    assert_eq!(fetch["cost"]["as_of_ms"], 40);
+    assert_eq!(fetch["cost"]["requests"], view["cost"]["requests"]);
+    assert_eq!(fetch["cost"]["tokens"], view["cost"]["tokens"]);
+    assert_eq!(fetch["cost"]["estimated_cost_micros"], 2);
+    assert_eq!(attempt["cost"]["state"], "settled");
+    assert_eq!(attempt["cost"]["as_of_ms"], 40);
+    assert_eq!(attempt["cost"]["requests"], view["cost"]["requests"]);
+    assert_eq!(attempt["cost"]["tokens"], view["cost"]["tokens"]);
+    assert_eq!(attempt["cost"]["estimated_cost_micros"], 2);
     assert_eq!(view["steps"][1]["state"], "skipped");
+    assert_eq!(view["steps"][1]["cost"]["requests"]["total"], 0);
+    assert_eq!(view["steps"][1]["cost"]["estimated_cost_micros"], 0);
     store.close().await;
 }
 
@@ -457,4 +517,29 @@ async fn status_of_an_admitted_but_unread_run_is_pending() {
     assert_eq!(view["started_ms"], 123);
     assert!(view["outcome"].is_null());
     assert_eq!(view["steps"][0]["state"], "pending");
+}
+
+#[tokio::test]
+async fn status_fails_closed_on_invalid_pricing() {
+    let temp = Temp::new("invalid-pricing");
+    let config = write_config(temp.path());
+    let yaml = std::fs::read_to_string(&config).expect("read config");
+    std::fs::write(
+        &config,
+        yaml.replace("currency: USD", "currency: USD\n  peak_multiplier: -1"),
+    )
+    .expect("write invalid pricing");
+
+    let error = job_cli::execute(&JobCommand::Status {
+        target: "digest@manual:INVALID".into(),
+        config,
+        json: true,
+    })
+    .await
+    .expect_err("invalid pricing must be refused");
+    assert!(
+        error.message().contains("pricing.peak_multiplier"),
+        "{}",
+        error.message()
+    );
 }

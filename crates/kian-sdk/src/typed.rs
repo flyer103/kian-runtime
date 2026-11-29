@@ -11,7 +11,7 @@
 //! `tests/fixtures/` — the serialization-freeze discipline applied
 //! to the client.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::error::ClientError;
@@ -95,6 +95,21 @@ pub struct ProjectionVersioned {
     /// `Some(state)` iff `unchanged` is false.
     #[serde(default)]
     pub state: Option<Value>,
+}
+
+/// `job_status` params (ADR-088): one exact canonical `{job}@{slot}` run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobStatusParams {
+    pub run: String,
+}
+
+/// `job_status` result and the `event: status` data: a committed-prefix
+/// version plus the server's existing `RunView` object. The SDK keeps the
+/// view dynamic, so additive RunView fields do not break clients.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JobStatusResult {
+    pub version: u64,
+    pub view: Value,
 }
 
 /// `wake_now` outcome: a drain was spawned, or the wake folded onto an
@@ -291,6 +306,17 @@ impl KianClient {
         Self::parse(result)
     }
 
+    /// Control plane: one exact job run's stream-derived status (ADR-088).
+    /// The result is `{"version","view"}`; absent, archived and malformed
+    /// runs are structured [`ClientError::Rpc`] failures.
+    pub async fn job_status(&self, run: &str) -> Result<JobStatusResult, ClientError> {
+        let params = JobStatusParams {
+            run: run.to_string(),
+        };
+        let result = self.rpc("job_status", json!(params)).await?;
+        Self::parse(result)
+    }
+
     /// Ops plane: trigger a wake for the session (idempotent; folds
     /// onto pendingWake when a drain is in flight).
     pub async fn wake_now(&self, session: &str) -> Result<WakeOutcome, ClientError> {
@@ -385,7 +411,34 @@ impl KianClient {
 
 #[cfg(test)]
 mod tests {
-    use super::KianClient;
+    use super::{JobStatusParams, JobStatusResult, KianClient};
+    use serde_json::json;
+
+    #[test]
+    fn job_status_types_round_trip_the_contract_envelope() {
+        assert_eq!(
+            serde_json::to_value(JobStatusParams {
+                run: "digest@manual:ONE".into()
+            })
+            .unwrap(),
+            json!({"run": "digest@manual:ONE"})
+        );
+        let result: JobStatusResult = serde_json::from_value(json!({
+            "version": 7,
+            "view": {
+                "run_id": "digest@manual:ONE",
+                "status_basis": "stream_only",
+                "cost": {"basis": "estimate"}
+            }
+        }))
+        .unwrap();
+        assert_eq!(result.version, 7);
+        assert_eq!(result.view["run_id"], "digest@manual:ONE");
+        assert_eq!(
+            serde_json::to_value(result).unwrap()["view"]["status_basis"],
+            "stream_only"
+        );
+    }
 
     /// golden vectors: the SDK's dependency-free uuid-v5 mirror must
     /// equal the core rule's literals (generated independently of the

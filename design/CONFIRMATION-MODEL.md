@@ -3,7 +3,9 @@
 > **Status: phase 1 landed.** This file owns the confirmation-plane
 > semantics: what an `ask` is, how a pending tool call is derived, how the answer is admitted, and
 > when a session ends into a resumable wait. Rationale:
-> [ADR-036](decisions/ADR-036-durable-confirmation-plane.md). The catalog deltas — the new kind
+> [ADR-036](decisions/ADR-036-durable-confirmation-plane.md). The additive `effect-assumption`
+> use of the same control carrier is explained by
+> [ADR-087](decisions/ADR-087-resuming-an-unknown-effect.md). The catalog deltas — the new kind
 > `control/confirm` and the two widened closed value sets (`tool/call.permission.evaluated`,
 > `session/ended.reason`) — are applied in [EVENT-MODEL.md](EVENT-MODEL.md); the wire is applied in
 > [API-CONTRACT.md](API-CONTRACT.md) §3.1/§3.2 (the source of truth for shapes). §9/§10 restate the
@@ -20,6 +22,7 @@
 | Exact RPC params/results/errors, reserved row envelopes, SSE behavior | [API-CONTRACT.md](API-CONTRACT.md) (delta in §9 lands with code) |
 | Placement in the execution model (admit/wake/drain/promote, recovery, control plane) | [DESIGN.md](DESIGN.md) §2.3, §5 |
 | Why this shape and what was rejected | [ADR-036](decisions/ADR-036-durable-confirmation-plane.md) |
+| Why an operator effect assumption reuses the control-decision carrier | [ADR-087](decisions/ADR-087-resuming-an-unknown-effect.md) |
 | Scope, phases, acceptance record | [docs/SPEC.md](../docs/SPEC.md) §5 |
 | Permission provenance as it exists today (the `allow|deny` arms) | [ADR-015](decisions/ADR-015-tool-permission-provenance.md) |
 
@@ -106,6 +109,9 @@ pub fn pending_calls(events: &[Event]) -> Vec<PendingCall>;
 `tool/call` whose `permission.evaluated == "ask"` and whose `content.id` has no answering
 `tool/result` (`content.call_id` equal). Calls are returned in append order. It reads `Event`s, not
 `Message`s: `permission` is a non-context provenance key, so `derive_model_context` cannot see it.
+Confirmation folds process only `control/confirm` records with `action:"confirm"`; an
+`action:"effect-assumption"` record never answers, resolves or mutates a pending confirmation call,
+and pending-call state ignores it.
 The core invariant already treats an open call as a legal stream state
 (`durable_before_execute`: "resolution (a call with no result yet) is not a violation"), so an ask
 does not widen the stream's legality; it names the reason a stream may rest in that shape.
@@ -180,14 +186,25 @@ before its result lands. The drain then appends a `tool/result` only if none exi
 the first is `not_pending`; two answers racing for one call resolve at the store (one row, one
 append), never by in-process timing.
 
-**A5 — Audit keys, outside `content`.** The decision provenance rides the payload, never the message:
+**A5 — Action-discriminated carrier, outside `content`.** `control/confirm` is the non-context
+carrier for durable control decisions. Its `action` vocabulary is `confirm | effect-assumption`;
+both actions use the existing kind. The payload never enters the message:
 
-- `control/confirm`: `{"action":"confirm","call_id","decision":"approve"|"reject","reason":<str|null>,
+- `control/confirm`, `action:"confirm"`:
+  `{"action":"confirm","call_id","decision":"approve"|"reject","reason":<str|null>,
   "requested_by":<str|null>,"answered_at_ms":<u64>,"expired"?:true}`.
+- `control/confirm`, `action:"effect-assumption"`:
+  `{"action":"effect-assumption","run":"<run-session>","step":"<step-id>",
+  "prior_attempt":<u64>,"assumed":"no_effect","reason":"<str>",
+  "requested_by"?:<str>,"requested_at_ms":<u64>}` (the key is absent when no operator id is supplied; null is refused).
 - `tool/result` additive `"confirmation":{"call_id","decision","requested_by":<str|null>,
   "answered_at_ms":<u64>,"expired"?:true}`.
 
-Both are omitted for ordinary results (legacy bytes unchanged) and never enter a model request.
+Only `action:"confirm"` is an answer to a pending call. An effect assumption is an operator
+authorization record with its own eligibility and one-shot continuation semantics
+([ADR-087](decisions/ADR-087-resuming-an-unknown-effect.md)); it never resolves a `call_id`.
+The `tool/result` key is omitted for ordinary results (legacy bytes unchanged). All control payloads
+and this provenance key never enter a model request.
 
 **A6 — Expiry is a lazy, durable decision.** With `confirmation.ttl_ms > 0`, an answer for a call
 older than the TTL is transformed: the row is admitted as a `reject` with `"expired":true`
@@ -341,9 +358,15 @@ Compatibility note (recorded in the ADR): an out-of-date binary cannot read a st
 new value — the same forward-compatibility posture the additions-only kind discipline already
 accepts, and the reason this is a widening rather than a schema version bump.
 
-**E3 — New kind `control/confirm` (the 23rd kind).** Non-context, `DrainActivity`, emitted only by
-the drain's row consumption; payload §5 A5; never enters `derive_model_context` (golden); the
-catalog count and the drift test move together.
+**E3 — `control/confirm` control-decision carrier (the 23rd kind).** Non-context, `DrainActivity`,
+emitted only by the drain's row consumption; payload §5 A5; never enters `derive_model_context`
+(golden); the catalog count and the drift test move together. Its closed action vocabulary is
+`confirm | effect-assumption`, and both actions remain this one kind. The pending-call projection
+and confirmation folds process only `action:"confirm"`; an `action:"effect-assumption"` event never
+answers, resolves or mutates a pending confirmation call, and pending-call state ignores it. The
+effect-assumption resume semantics are owned by
+[ADR-087](decisions/ADR-087-resuming-an-unknown-effect.md); this document owns only the carrier's
+non-interference with the confirmation plane.
 
 **E4 — `tool/result` (additive key).** `"confirmation"` provenance (§5 A5), omitted when unset.
 

@@ -177,7 +177,9 @@ mod tests {
     use uuid::Uuid;
 
     use super::{confirmable, confirmations, effective_decision, is_expired, pending_calls};
-    use crate::control::{ConfirmDecision, ConfirmIntent};
+    use crate::control::{
+        ConfirmDecision, ConfirmIntent, EffectAssumption, EffectAssumptionIntent,
+    };
     use crate::events::{EndReason, Event, EventKind, SCHEMA_VERSION};
     use crate::model::{Epoch, SessionId};
 
@@ -334,6 +336,28 @@ mod tests {
         assert_eq!(ready.len(), 1);
         assert_eq!(ready[0].0.call_id, "a");
         assert_eq!(ready[0].1.decision, ConfirmDecision::Reject);
+    }
+
+    #[test]
+    fn effect_assumption_never_becomes_a_confirmation_answer() {
+        let ask = ask(1, 10, "a", "t", json!({}));
+        let assumption = EffectAssumptionIntent {
+            run: SessionId(Uuid::nil()),
+            step: "publish".into(),
+            prior_attempt: 1,
+            assumed: EffectAssumption::NoEffect,
+            reason: "operator checked".into(),
+            requested_by: None,
+            requested_at_ms: 20,
+        };
+        let events = vec![
+            ask,
+            ev(2, 20, EventKind::ControlConfirm, assumption.event_payload()),
+        ];
+        assert!(confirmations(&events).is_empty());
+        let pending = pending_calls(&events);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].call_id, "a");
     }
 
     #[test]

@@ -10,10 +10,13 @@
 //! (J1, J4, J12).
 
 pub mod alert;
+pub mod artifact;
 pub mod conduct;
+pub mod dependency;
 pub mod inbox;
 pub mod outcome;
 pub mod placement;
 pub mod plan;
 pub mod status;
 pub mod surface;
+pub mod trigger;

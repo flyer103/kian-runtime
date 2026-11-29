@@ -134,6 +134,18 @@ pub trait ControlPlane: Send + Sync {
     /// the pre-connection history is never replayed and never scanned.
     /// `0` (no events) maps to [`ControlError::UnknownSession`].
     fn session_version(&self, session: SessionId) -> BoxFuture<'_, Result<u64, ControlError>>;
+    /// READ-MODEL §4.3 (ADR-088): the stream-only run projection for one
+    /// exact `{job}@{slot}` id. The result is the complete
+    /// `{"version","view"}` envelope; no catalog, lease or live drain
+    /// state participates.
+    fn job_status(&self, run: String) -> BoxFuture<'_, Result<Value, JobStatusError>> {
+        let _ = run;
+        Box::pin(async {
+            Err(JobStatusError::Internal(
+                "job status source is unavailable".to_string(),
+            ))
+        })
+    }
 }
 
 /// The versioned projection result (READ-MODEL §3). `unchanged`
@@ -233,6 +245,20 @@ pub struct DeferredAdmission {
     pub deferred: bool,
 }
 
+/// One job-status read refusal (ADR-088 / API-CONTRACT §5.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobStatusError {
+    /// The decoded run token is not a canonical `job@slot`.
+    InvalidParams,
+    /// No admitted row and no valid job marker names the run.
+    Unknown { run: String },
+    /// The run's online session range was archived.
+    Archived { run: String },
+    /// A malformed stream/marker or store failure. Clients get the stable
+    /// `internal` spelling; the detail is not exposed on the wire.
+    Internal(String),
+}
+
 /// Control-plane failures.
 #[derive(Debug, thiserror::Error)]
 pub enum ControlError {
@@ -280,6 +306,8 @@ const CODE_INTERNAL: i64 = -32000;
 /// append-only registry had already given `-32005`/`-32006` to the
 /// round-8 memory surface — `archived` is the next free code.
 pub const CODE_ARCHIVED: i64 = -32007;
+/// JSON-RPC error code for an absent job run (ADR-088, API-CONTRACT §2.2).
+pub const CODE_UNKNOWN_JOB_RUN: i64 = -32009;
 /// Standard JSON-RPC codes.
 const CODE_METHOD_NOT_FOUND: i64 = -32601;
 const CODE_INVALID_PARAMS: i64 = -32602;
@@ -327,7 +355,10 @@ pub fn router_with_event_stream(
     };
     let mut router = Router::new()
         .route("/rpc", post(rpc))
-        .route("/sessions/{id}/events", get(session_events_sse));
+        .route("/sessions/{id}/events", get(session_events_sse))
+        .route("/jobs/", get(job_status_missing_run))
+        .route("/jobs/{run}", get(job_status_http))
+        .route("/jobs/{run}/events", get(job_status_sse));
     if state.event_stream.is_some() {
         router = router.route("/events", get(fan_in_events_sse));
     }
@@ -365,6 +396,34 @@ fn rpc_error(id: Value, code: i64, message: String) -> Response {
             "id": id,
             "error": {"code": code, "message": message}
         })),
+    )
+        .into_response()
+}
+
+fn job_status_wire_error(error: JobStatusError) -> (i64, String) {
+    match error {
+        JobStatusError::InvalidParams => (CODE_INVALID_PARAMS, "invalid_params".to_string()),
+        JobStatusError::Unknown { .. } => (CODE_UNKNOWN_JOB_RUN, "unknown_job_run".to_string()),
+        JobStatusError::Archived { .. } => (CODE_ARCHIVED, "archived".to_string()),
+        JobStatusError::Internal(_) => (CODE_INTERNAL, "internal".to_string()),
+    }
+}
+
+fn http_status_for_job_status(error: &JobStatusError) -> StatusCode {
+    match error {
+        JobStatusError::InvalidParams => StatusCode::BAD_REQUEST,
+        JobStatusError::Unknown { .. } => StatusCode::NOT_FOUND,
+        JobStatusError::Archived { .. } => StatusCode::GONE,
+        JobStatusError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+fn job_status_error_response(error: JobStatusError) -> Response {
+    let status = http_status_for_job_status(&error);
+    let (code, message) = job_status_wire_error(error);
+    (
+        status,
+        Json(json!({"error": {"code": code, "message": message}})),
     )
         .into_response()
 }
@@ -566,10 +625,19 @@ async fn dispatch(state: &AppState, method: &str, params: &Value) -> Result<Valu
                 }))
             }
         }
+        "job_status" => {
+            let run = job_status_run_param(params)
+                .map_err(|_| (CODE_INVALID_PARAMS, "invalid_params".to_string()))?;
+            state
+                .plane
+                .job_status(run)
+                .await
+                .map_err(job_status_wire_error)
+        }
         other => Err((
             CODE_METHOD_NOT_FOUND,
             format!(
-                "unknown method `{other}` (baseline set: create_session, submit, steer, interrupt, queue, confirm, raise_budget, projection; events is the SSE endpoint GET /sessions/{{id}}/events)"
+                "unknown method `{other}` (baseline set: create_session, submit, steer, interrupt, queue, confirm, raise_budget, pending, projection, job_status; events is the SSE endpoint GET /sessions/{{id}}/events)"
             ),
         )),
     }
@@ -656,6 +724,27 @@ fn input_params(params: &Value) -> Result<(SessionId, Value, Option<String>), (i
 
 fn session_params(params: &Value) -> Result<SessionId, (i64, String)> {
     session_of(params)
+}
+
+fn canonical_job_run(run: &str) -> bool {
+    let Some((job, slot)) = run.split_once('@') else {
+        return false;
+    };
+    !job.is_empty() && !slot.is_empty()
+}
+
+fn job_status_run_param(params: &Value) -> Result<String, (i64, String)> {
+    let run = params
+        .get("run")
+        .and_then(Value::as_str)
+        .ok_or_else(|| (CODE_INVALID_PARAMS, "missing/non-string `run`".to_string()))?;
+    if !canonical_job_run(run) {
+        return Err((
+            CODE_INVALID_PARAMS,
+            "`run` must be a canonical `{job}@{slot}` string".to_string(),
+        ));
+    }
+    Ok(run.to_string())
 }
 
 /// The optional defer param (ADR-060): absent means immediate; the only
@@ -753,6 +842,46 @@ fn sse_error_stream(message: String) -> Response {
     Sse::new(stream)
         .keep_alive(KeepAlive::default())
         .into_response()
+}
+
+async fn job_status_http(State(state): State<AppState>, Path(run): Path<String>) -> Response {
+    if !canonical_job_run(&run) {
+        return job_status_error_response(JobStatusError::InvalidParams);
+    }
+    match state.plane.job_status(run).await {
+        Ok(envelope) => (StatusCode::OK, Json(envelope)).into_response(),
+        Err(error) => job_status_error_response(error),
+    }
+}
+
+async fn job_status_missing_run() -> Response {
+    job_status_error_response(JobStatusError::InvalidParams)
+}
+
+fn job_status_sse_error(error: JobStatusError) -> Response {
+    let (code, message) = job_status_wire_error(error);
+    let data = serde_json::to_string(&json!({"code": code, "message": message}))
+        .unwrap_or_else(|_| r#"{"code":-32000,"message":"internal"}"#.to_string());
+    let stream = futures::stream::iter(vec![Ok::<_, Infallible>(
+        SseEvent::default().event("error").data(data),
+    )]);
+    Sse::new(stream).into_response()
+}
+
+async fn job_status_sse(State(state): State<AppState>, Path(run): Path<String>) -> Response {
+    if !canonical_job_run(&run) {
+        return job_status_sse_error(JobStatusError::InvalidParams);
+    }
+    let envelope = match state.plane.job_status(run).await {
+        Ok(envelope) => envelope,
+        Err(error) => return job_status_sse_error(error),
+    };
+    let data = serde_json::to_string(&envelope).unwrap_or_else(|_| "{}".to_string());
+    let stream = futures::stream::iter(vec![
+        Ok::<_, Infallible>(SseEvent::default().event("status").data(data)),
+        Ok::<_, Infallible>(SseEvent::default().event("done").data("ended")),
+    ]);
+    Sse::new(stream).into_response()
 }
 
 async fn session_events_sse(
@@ -1613,7 +1742,7 @@ mod tests {
 
     use super::{
         AppState, BudgetWireOutcome, ConfirmWireOutcome, ControlError, ControlPlane,
-        DeferredAdmission, EventTailRead, ProjectionRead, control_err, dispatch,
+        DeferredAdmission, EventTailRead, JobStatusError, ProjectionRead, control_err, dispatch,
     };
 
     /// A control plane that records the deferred calls; the methods these
@@ -1622,6 +1751,7 @@ mod tests {
     struct RecordingPlane {
         deferred: Mutex<Vec<(crate::defer::DeferPolicy, Option<String>)>>,
         submits: AtomicUsize,
+        job_status: Mutex<Option<Result<Value, JobStatusError>>>,
     }
 
     impl ControlPlane for RecordingPlane {
@@ -1760,6 +1890,19 @@ mod tests {
         fn session_version(&self, _session: SessionId) -> BoxFuture<'_, Result<u64, ControlError>> {
             Box::pin(async { Ok(0) })
         }
+        fn job_status(&self, _run: String) -> BoxFuture<'_, Result<Value, JobStatusError>> {
+            let result = self
+                .job_status
+                .lock()
+                .expect("job status result")
+                .clone()
+                .unwrap_or_else(|| {
+                    Err(JobStatusError::Internal(
+                        "test job status source unavailable".into(),
+                    ))
+                });
+            Box::pin(async move { result })
+        }
     }
 
     fn recording_state() -> (AppState, Arc<RecordingPlane>) {
@@ -1773,6 +1916,17 @@ mod tests {
             },
             plane,
         )
+    }
+
+    fn job_status_state(result: Result<Value, JobStatusError>) -> AppState {
+        let plane = Arc::new(RecordingPlane::default());
+        *plane.job_status.lock().expect("job status result") = Some(result);
+        let plane_dyn: Arc<dyn ControlPlane> = plane;
+        AppState {
+            plane: plane_dyn,
+            sse_poll_ms: 1_000,
+            event_stream: None,
+        }
     }
 
     #[tokio::test]
@@ -1854,5 +2008,154 @@ mod tests {
         let (code, message) = control_err(ControlError::SessionTerminal { session });
         assert_eq!(code, -32003);
         assert!(message.contains("terminal"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn job_status_http_and_rpc_share_the_coded_envelope() {
+        use axum::body::to_bytes;
+        use axum::extract::{Path, State};
+        use axum::http::StatusCode;
+
+        let envelope = json!({
+            "version": 7,
+            "view": {"run_id": "digest@manual:ONE", "status_basis": "stream_only"}
+        });
+        assert!(super::canonical_job_run(
+            "alert:ops@alert:digest@manual:ONE"
+        ));
+        let state = job_status_state(Ok(envelope.clone()));
+        let response =
+            super::job_status_http(State(state.clone()), Path("digest@manual:ONE".into())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            envelope.clone()
+        );
+
+        let response = super::rpc(
+            State(state),
+            axum::Json(json!({
+                "jsonrpc": "2.0",
+                "id": "status",
+                "method": "job_status",
+                "params": {"run": "digest@manual:ONE"}
+            })),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["result"], envelope);
+
+        for (error, code, http) in [
+            (
+                JobStatusError::InvalidParams,
+                CODE_INVALID_PARAMS,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                JobStatusError::Unknown {
+                    run: "digest@missing".into(),
+                },
+                super::CODE_UNKNOWN_JOB_RUN,
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                JobStatusError::Archived {
+                    run: "digest@archived".into(),
+                },
+                super::CODE_ARCHIVED,
+                StatusCode::GONE,
+            ),
+            (
+                JobStatusError::Internal("bad marker".into()),
+                super::CODE_INTERNAL,
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+        ] {
+            let state = job_status_state(Err(error));
+            let response =
+                super::job_status_http(State(state), Path("digest@manual:ONE".into())).await;
+            assert_eq!(response.status(), http);
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap()["error"]["code"],
+                code
+            );
+        }
+
+        let response = super::job_status_http(
+            State(job_status_state(Ok(envelope))),
+            Path("not-a-run".into()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["error"]["code"],
+            CODE_INVALID_PARAMS
+        );
+
+        for params in [
+            Value::Null,
+            json!({}),
+            json!({"run": 7}),
+            json!({"run": ""}),
+            json!({"run": "job@"}),
+        ] {
+            let response = super::rpc(
+                State(job_status_state(Ok(json!({})))),
+                axum::Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": "status",
+                    "method": "job_status",
+                    "params": params
+                })),
+            )
+            .await;
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap()["error"]["code"],
+                CODE_INVALID_PARAMS
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn job_status_sse_is_one_snapshot_then_done_or_one_coded_error() {
+        use axum::body::to_bytes;
+        use axum::extract::{Path, State};
+
+        let envelope = json!({
+            "version": 0,
+            "view": {"run_id": "digest@manual:PENDING", "status": "pending"}
+        });
+        let response = super::job_status_sse(
+            State(job_status_state(Ok(envelope))),
+            Path("digest@manual:PENDING".into()),
+        )
+        .await;
+        assert_eq!(response.headers()["content-type"], "text/event-stream");
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert_eq!(body.matches("event: status").count(), 1);
+        assert_eq!(body.matches("event: done").count(), 1);
+        assert!(!body.contains("event: kian"));
+        assert!(body.find("event: status").unwrap() < body.find("event: done").unwrap());
+
+        let response = super::job_status_sse(
+            State(job_status_state(Err(JobStatusError::Archived {
+                run: "digest@manual:ARCHIVE".into(),
+            }))),
+            Path("digest@manual:ARCHIVE".into()),
+        )
+        .await;
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert_eq!(body.matches("event: error").count(), 1);
+        assert!(!body.contains("event: status"));
+        assert!(!body.contains("event: done"));
+        assert!(body.contains(r#""code":-32007"#));
     }
 }

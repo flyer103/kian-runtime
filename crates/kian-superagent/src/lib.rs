@@ -105,6 +105,7 @@ pub mod answers;
 pub mod audit;
 pub mod binding;
 pub mod bootstrap;
+pub mod delivery;
 pub mod directory;
 pub mod dsh;
 pub mod github;
@@ -233,7 +234,9 @@ pub use rules::{
     SubscriptionRule, SubscriptionRuleSet, event_has_explicit_signal,
 };
 pub use stage::{NoOutbox, OutboxView, TicketStage, project_stage};
-pub use subscriptions::{FanoutAdmission, RoutingOutcome, SubscriptionService};
+pub use subscriptions::{
+    ChannelEventObserver, FanoutAdmission, RoutingOutcome, SubscriptionService,
+};
 pub use templates::{
     ASYNC_TOOLS, CHANNEL_TOOLS, CONFIRM_ANSWER_PROMPT_LINE, ProfileError,
     ROSTER_INSTRUCTION_PROMPT_LINE, ROUTER_SLOT, SPAWN_WORKER_TOOL, SuperAgentProfile,

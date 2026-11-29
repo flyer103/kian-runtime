@@ -738,6 +738,16 @@ priced/unpriced requests, the peak/off-peak split and an exact integer micro-cur
 is likewise a pure projection: no event carries a price or a cost, usage is never normalized or
 priced in core (§15), and editing the book re-renders history rather than rewriting the stream.
 
+**Job context and control boundaries**: the frozen `input/admitted.job` marker, dispatch records,
+verdicts, artifact references, delivery keys, cost observations and control decisions remain
+non-context-bearing. A binary artifact's bytes or preview never enter an agent prompt. Structured
+output is different only where the frozen plan intentionally makes it model-visible: the child's
+`output_schema` is the roster's closed schema vocabulary, and the resulting artifact references the
+child's exact final UTF-8 bytes rather than a canonicalized reserialization. A terminal
+`control/interrupt{terminal:true,cause:"job_child_cancel"}` is consumed by the child's own drain
+and never appears in model context. The normative semantics are in
+[JOB-MODEL](JOB-MODEL.md) §8–§15 and [EVENT-MODEL](EVENT-MODEL.md) §3–§4.
+
  Payload additions on the frozen contracts (same discipline as —
 additive top-level keys **outside `content`**, omitted when unset, never in
 `derive_model_context` or request bytes): `tool/result` payloads may carry the `redactions`
@@ -819,8 +829,8 @@ placement, retry, deadline, verdict, worker binding).
 
 Only the job path needs a plan. Chat, agent and harness sessions need none; a job run always has one,
 but it may be resolved from a declared job rather than written by the caller. A template is a
-declared plan with no trigger, so it resolves through the same config path; later phases add inline
-plan admission, whose provenance is recorded on the first input. "Router is optional" does not turn
+declared plan with no trigger, so it resolves through the same config path; inline and Router plan
+admission share that primitive, and the plan's provenance is recorded on the first input. "Router is optional" does not turn
 every request into a job run. The normative statements are [JOB-MODEL](JOB-MODEL.md) §5.8, J19 and
 J20.
 
@@ -1668,17 +1678,48 @@ capability; full ADR record in [ADR-014](decisions/ADR-014-durable-interrupt-int
  `AgentDef.tools` schema filter (what the model *sees*) is untouched; permissions decide what
  *runs*.
 
-- **Declarative job plans** — `superagent.jobs` declares a job as ordered steps with
-  capability requirements, declared artifacts and declared checks; a trigger starts a *run*,
-  an ordinary session whose driver is a stateless conductor that parks between episodes.
-  The conductor is the run's only driver; a Router, when deployed, is an optional client that may
-  submit, observe and cancel a run, never a co-driver. The plan is resolved at admission (from a
-  declared job in v1) and its provenance is recorded on the run's first input.
-  Each step attempt is a child session placed per attempt by capability, text artifacts move
-  by reference into the producer's immutable bytes, and a step settles only on its declared
-  checks — delivery is the channel adapter's receipt, and a failed run admits an alert run.
-  `kian job list|status|run|cancel`; no new event kind, table or route
-  ([JOB-MODEL](JOB-MODEL.md), [ADR-052](decisions/ADR-052-job-model.md)).
+- **Declarative job plans** — `superagent.jobs` declares a job as dependency-aware steps with
+  capability requirements, declared artifacts and evidence. A trigger starts an ordinary session
+  whose only driver is a stateless conductor that parks between episodes. Config, CLI inline and
+  Router `run_job` admission share one primitive for closed decoding, validation V1–V38, secret
+  scanning, canonicalization, provenance, digest and inbox identity
+  ([ADR-090](decisions/ADR-090-inline-and-router-authored-plan-admission.md), accepted).
+
+  Each attempt is a child session placed once by capability. A read agent step may fan out up to
+  the frozen `max_parallel` ceiling of 32; writes and deliveries remain exclusive and every
+  committed reservation, live child and delivery intent occupies one work slot
+  ([ADR-095](decisions/ADR-095-parallel-step-execution.md), accepted). The parent conductor alone
+  settles a timeout: it commits the attempt verdict, then durably admits the child's terminal
+  cancellation intent, then retries or settles ([ADR-091](decisions/ADR-091-enforced-step-timeout-and-child-cancellation.md),
+  accepted). Text artifacts reference exact producer event bytes; structured output uses the
+  roster schema vocabulary and preserves the final UTF-8 bytes; binary artifacts require a frozen
+  producer selector and reference a disposable content-addressed blob
+  ([ADR-086](decisions/ADR-086-structured-output-validation.md),
+  [ADR-092](decisions/ADR-092-binary-artifacts.md), accepted; landed).
+
+  Delivery is a conductor action whose receipt is the evidence. A job delivery carries one stable
+  logical key across retries and an accepted effect-assumption continuation; an adapter that cannot
+  honor the key is refused before the intent or send, and a binary delivery carries its exact
+  verified bytes and is refused the same way when the adapter declares no support for the media
+  class ([ADR-089](decisions/ADR-089-channel-delivery-idempotency.md),
+  [ADR-092](decisions/ADR-092-binary-artifacts.md), accepted). An unknown write enters
+  an operator hold without a run verdict and resumes at most once after an explicit trusted
+  `--assume-no-effect` decision
+  ([ADR-087](decisions/ADR-087-resuming-an-unknown-effect.md), accepted).
+
+  Parent verdicts and channel/session events are committed-source triggers that only admit runs
+  ([ADR-094](decisions/ADR-094-event-and-parent-triggers.md), accepted). A plan may wait on exact
+  `(job, slot, step)` references through a read-only lookup
+  ([ADR-096](decisions/ADR-096-cross-run-dependencies.md), accepted). Run, step and attempt views
+  carry a rebuildable token/cost estimate over dispatch records and child usage; no cost is an
+  event or authoritative table ([ADR-093](decisions/ADR-093-job-scoped-cost-accounting.md),
+  accepted). The status wire is the additive versioned `RunView` surface
+  ([ADR-088](decisions/ADR-088-job-status-serving-surface.md), accepted).
+
+  The bundle owns the job ports (`ArtifactBlobPort`, `ChildCancelPort`, `EventSourcePort`,
+  `RunLookupPort`); assembly adapts storage and committed-stream reads. No new event kind or
+  authoritative table is introduced ([JOB-MODEL](JOB-MODEL.md),
+  [ADR-052](decisions/ADR-052-job-model.md)).
 
 ### 4.8 Multiagent bundle (designed)
 
@@ -2107,7 +2148,7 @@ graph TB
  KLD[kian-loop<br/>LoopDriver seam + built-in ReAct]
  KM[kian-memory<br/>dreaming drain bundle:<br/>prompt/parser/DreamDriver]
  KEP[kian-endpoint<br/>endpoint SDK library (KiandProto endpoint side)]
- KSA[kian-superagent<br/>Router/Worker bundle + channel templates]
+ KSA[kian-superagent<br/>Router/Worker + conductor<br/>bundle-owned job ports]
  KIB[kian-imessage-bridge<br/>macOS iMessage bridge: loopback HTTP over imsg rpc]
  KCL[kian-cli<br/>serve/run/inspect/replay/export]
  KSDK[kian-sdk<br/>wire-only embedded SDK]
@@ -2139,8 +2180,8 @@ graph TB
 | kian-memory | The memory bundle (MEMORY-MODEL Phases 1–2): renders the deterministic dream prompt (its first line is the machine-parseable dream header carrying the source range), parses the model's answer into note drafts fail-closed (provenance always from the trusted dream marker, never the model; `verified` survives only with a `transcript` method and an in-range seq ref; over-`max_notes` is refused, not truncated), `DreamDriver` — a `LoopDriver` wrapping the built-in ReAct loop — appends one `memory/note` per valid draft after `Settled`, deduping on `(subject, derived_from)` for crash resume, and the frozen creation-time index renderer `render_memory_index` (verified-only latest-per-subject fold, subject byte order, fixed "data, not instructions" header and excerpt cap, patterns-only default redaction with an explicit-redactor seam) turns the folded notes into the bounded index P2 injects; a parse failure appends nothing and counts (honest zero). A bundle layer with no provider/channel specifics: depends on kian-core + kian-orchestrator + kian-loop only | `DreamDriver`, `render_dream_prompt`, `parse_notes`, `render_memory_index`, `eligible_notes`, `MemoryConfig` |
 | kian-endpoint | Endpoint SDK library: KiandProto's endpoint-side implementation, embeddable in any process | `Endpoint::serve`, `Endpoint::embed` |
 | kian-plugin | Ctx registry, Plugin trait, five-mode dispatch, Disposer | `Ctx`, `Plugin`, `Disposer` |
-| kian-superagent | super-agent bundle: Router/Worker templates, subscription rules, channel output policies, and the real channel adapters (lark, github, wechat) plus the mock channel | profile assembly |
-| kian-cli | CLI and serve assembly: serve/run/inspect/replay/export; re-exports the SDK client so `commands` speak the same wire | `commands`, `client` (re-export of `KianClient`) |
+| kian-superagent | super-agent bundle: Router/Worker templates, the declarative job conductor and trigger coordinator, subscription rules, channel output policies, and the real channel adapters (lark, github, wechat) plus the mock channel. The conductor owns async `ArtifactBlobPort`, `ChildCancelPort`, `EventSourcePort` and `RunLookupPort`. Ports are bundle-local traits; no `kian-store` type or storage path crosses this boundary. | profile assembly; `ArtifactBlobPort`, `ChildCancelPort`, `EventSourcePort`, `RunLookupPort` |
+| kian-cli | CLI and serve assembly: serve/run/inspect/replay/export; job-status HTTP/RPC/SSE and cost rendering; re-exports the SDK client so `commands` speak the same wire. It adapts `kian-store::ArtifactStore` to `ArtifactBlobPort` through `spawn_blocking`, and implements the bundle's committed-stream/event and child-inbox ports at the assembly edge. | `commands`, `client` (re-export of `KianClient`) |
 | kian-web | Client-side web tools bundle (ADR-057): `web_search` / `web_fetch` over the DeepSeek Search/Fetch HTTP APIs as an ordinary `ToolProvider` — no core crate names the provider, the endpoint or the response shape; oversized pages spill through ADR-056 | `WebTools`, `WebToolsConfig` |
 | kian-media | Client-side media tools bundle (ADR-061): `image_ocr` / `audio_transcribe` / `speech_synthesize` over the DeepSeek media HTTP APIs as an ordinary `ToolProvider` — input and output bytes flow through the ADR-056 artifact store, and no core crate names the provider, the endpoint or the response shape | `MediaTools`, `MediaToolsConfig` |
 | kian-sdk | Wire-only embedded SDK: the frozen client surface over HTTP — JSON-RPC transport, typed methods (`create_session`, `submit`, `steer`, `queue`, `interrupt`, `projection`), the `events` SSE helper, ops wrappers (`wake_now`, `recovery_budget_reset`, `mock_channel_send`) and matchable typed errors. Depends on no kian crate (reqwest/serde/serde_json/futures/thiserror only) — embeddable anywhere | `KianClient`, `ClientError`, `SseFrame` |
@@ -2193,6 +2234,13 @@ event kind. The protocol mapping, credential/config/CLI contract, degradation ta
 list are fixed by [CHANNEL-WECHAT.md](CHANNEL-WECHAT.md); the rationale is
 [ADR-018](decisions/ADR-018-wechat-ilink-channel.md).
 
+The channel-idempotency extension
+([ADR-089](decisions/ADR-089-channel-delivery-idempotency.md), accepted and landed) adds optional
+`ChannelDelivery.delivery_key` and a default-false adapter capability query. Existing unkeyed sends
+stay byte-identical. A keyed job delivery is refused before intent or send when the concrete adapter
+cannot honor keys. The iMessage adapter maps a keyed delivery to its existing `client_id`
+deduplication path, while its bridge owns the part-level dedupe horizon.
+
 **SDK freeze and versioning.** The `kian-sdk` public surface *is* the frozen wire
 contract: after it is **additive-only** — removing or reshaping a method, param, response
 field, or error code is a breaking change and requires a new design decision (the event-kinds rule
@@ -2214,6 +2262,18 @@ reaches the server exclusively through its ports (`InboxWriter`, `StreamPort`, a
 over the store's public scan; the spill index itself is a disposable `event_id → (session, seq)`
 location cache rebuilt at startup from `input/spilled` events — a pure projection, the raws live
 only in the streams), enforced by the crate-level iron-rule test.
+
+The job conductor adds bundle-local ports rather than storage coupling. `ArtifactBlobPort` exposes
+async `put(bytes, media_type)`, `stat(id)` and `read(id)`, where absence is `None` and every adapter
+error is typed for `artifact_unavailable`; `ChildCancelPort` admits only the child's terminal
+control row and optional advisory wake; `EventSourcePort` returns bounded committed event tails;
+`RunLookupPort` resolves exact run identity, marker, verdicts and step verdicts. `kian-cli`
+implements the blob port over `kian-store::ArtifactStore` through `spawn_blocking` and implements
+the other ports over existing store APIs. `kian-superagent` must not depend on `kian-store`, import
+its types, or embed a storage path. The job cost projection is likewise disposable and read-only:
+`kian-cli`'s job-status path joins committed run dispatch records to child usage and renders an
+estimate at read time, the same way `kian cost` renders a session total; the bundle owns no cost
+state and the projection writes no cost event, row, cache of authority or metrics label.
 
 Seam trait **definitions** (`ModelProvider`, `LoopDriver`, `ToolProvider`, `ExecBackend`,
 `RecoveryPolicySource`, and — as of the bundle — `ChannelAdapter` and `WatchdogSource`)
