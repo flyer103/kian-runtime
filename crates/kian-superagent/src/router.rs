@@ -67,6 +67,10 @@ use uuid::Uuid;
 
 use crate::directory::{MemberState, MemberView, WorkerDirectoryPort};
 use crate::inbox::{AdmitReceipt, InboxWriteError, InboxWriter};
+use crate::job::plan::{
+    JobPlan, canonical_json, run_id as job_run_id, run_input_key, run_session, validate_plan,
+};
+use crate::job::trigger::TriggerReference;
 use crate::metrics::{RouterTurnRecorder, SpeakMetrics};
 use crate::multiagent::{
     BoardGating, MultiagentLimits, SpawnIdentity, cap_refusal, depth_of, holding_children,
@@ -122,6 +126,797 @@ pub use crate::templates::ROSTER_INSTRUCTION_PROMPT_LINE;
 /// the other template artifacts; re-exported here for the historical
 /// `router::` path discipline.
 pub use crate::templates::CONFIRM_ANSWER_PROMPT_LINE;
+
+/// The `run_job` bundle tool name.
+pub const RUN_JOB_TOOL: &str = "run_job";
+
+/// The descriptive text of the Router's `run_job` tool.
+pub const RUN_JOB_DESCRIPTION: &str = "Admit one manual job run from an exact {id, limits, steps} plan. The plan is frozen at \
+     admission; this tool never schedules, alerts, drives or places the run.";
+
+const ADMISSION_PLAN_SOURCE_CONFIG: &str = crate::job::status::PLAN_SOURCE_CONFIG;
+const ADMISSION_PLAN_SOURCE_INLINE: &str = crate::job::status::PLAN_SOURCE_INLINE;
+const ADMISSION_PLAN_SOURCE_ROUTER: &str = crate::job::status::PLAN_SOURCE_ROUTER;
+const ADMISSION_PLAN_AUTHOR_OPERATOR: &str = crate::job::status::PLAN_AUTHOR_OPERATOR;
+
+/// Server-minted plan provenance for one admission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobPlanSource {
+    /// A plan resolved from `superagent.jobs`.
+    Config,
+    /// An operator-supplied inline plan.
+    Inline,
+    /// A plan authored by the resident Router session.
+    Router(SessionId),
+}
+
+impl JobPlanSource {
+    /// The frozen `plan_source` string.
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Config => ADMISSION_PLAN_SOURCE_CONFIG,
+            Self::Inline => ADMISSION_PLAN_SOURCE_INLINE,
+            Self::Router(_) => ADMISSION_PLAN_SOURCE_ROUTER,
+        }
+    }
+
+    /// The frozen `plan_author` string.
+    #[must_use]
+    pub fn author(&self) -> String {
+        match self {
+            Self::Config | Self::Inline => ADMISSION_PLAN_AUTHOR_OPERATOR.to_string(),
+            Self::Router(session) => session.0.to_string(),
+        }
+    }
+
+    fn exact_alternate_shape(&self) -> bool {
+        !matches!(self, Self::Config)
+    }
+}
+
+/// One plan candidate presented to the shared admission primitive.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JobPlanAdmissionRequest {
+    /// The decoded YAML/JSON/Router plan value.
+    pub candidate: Value,
+    /// The job id the caller requested.
+    pub requested_job: String,
+    /// The run slot token.
+    pub slot: String,
+    /// `manual`, `cron`, or another declared trigger kind.
+    pub trigger: String,
+    /// Server-minted source and author provenance.
+    pub source: JobPlanSource,
+    /// Optional verified self-dev facts.
+    pub selfdev: Option<Value>,
+    /// The operator-facing path prefixed to every refusal.
+    pub path: String,
+}
+
+/// One context-level plan refusal supplied by the config owner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobPlanContextIssue {
+    /// Relative plan path.
+    pub path: String,
+    /// Operator-facing reason.
+    pub message: String,
+}
+
+/// The config owner's check for rules that need deployment context.
+pub type JobPlanContextCheck = dyn Fn(&JobPlan) -> Vec<JobPlanContextIssue> + Send + Sync;
+
+/// A path-qualified admission refusal.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{path}: {message}")]
+pub struct JobPlanAdmissionError {
+    /// The offending path.
+    pub path: String,
+    /// The reason.
+    pub message: String,
+}
+
+impl JobPlanAdmissionError {
+    fn refused(path: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            message: message.into(),
+        }
+    }
+
+    fn store(path: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::refused(
+            path,
+            format!("admission storage read/write failed: {}", message.into()),
+        )
+    }
+}
+
+/// A fully resolved plan and the exact A1 marker it will freeze.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreparedJobPlanAdmission {
+    /// The resolved plan with every serde default applied.
+    pub plan: JobPlan,
+    /// The canonical plan's content digest.
+    pub plan_digest: String,
+    /// The exact additive `job` marker.
+    pub marker: Value,
+    /// The derived run id.
+    pub run_id: String,
+    /// The derived run session.
+    pub session: SessionId,
+    /// The derived inbox idempotency key.
+    pub key: String,
+    /// The exact informational content line.
+    pub content: String,
+}
+
+/// One durable inbox write observed by the shared primitive.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JobPlanInboxReceipt {
+    /// Whether an existing same-key row answered the write.
+    pub deduplicated: bool,
+    /// The row payload that is durable under the key.
+    pub payload: Value,
+}
+
+/// The narrow storage surface the shared admission primitive needs.
+pub trait JobPlanAdmissionStore: Send + Sync {
+    /// Rebuild one run session's committed stream.
+    fn read_stream(&self, session: SessionId) -> BoxFuture<'static, Result<Vec<Event>, String>>;
+    /// Read every durable inbox row for one run session.
+    fn read_inputs(&self, session: SessionId) -> BoxFuture<'static, Result<Vec<Value>, String>>;
+    /// Admit one row under its run identity key.
+    fn admit(
+        &self,
+        session: SessionId,
+        payload: Value,
+        idempotency_key: String,
+    ) -> BoxFuture<'static, Result<JobPlanInboxReceipt, String>>;
+    /// Advisory wake after a fresh durable admission.
+    fn wake(&self, _session: SessionId) {}
+}
+
+/// The result returned to a run-plan caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobPlanAdmissionReceipt {
+    /// The derived run id.
+    pub run_id: String,
+    /// The derived run session.
+    pub session: SessionId,
+    /// The canonical plan digest.
+    pub plan_digest: String,
+    /// Whether the row already existed.
+    pub deduplicated: bool,
+}
+
+/// Resolve, validate, scan, canonicalize and derive one plan admission.
+///
+/// This is the pure half of the one admission primitive. It performs no
+/// write and therefore can refuse before any durable side effect.
+pub fn prepare_job_plan_admission(
+    request: &JobPlanAdmissionRequest,
+    context_check: &JobPlanContextCheck,
+) -> Result<PreparedJobPlanAdmission, JobPlanAdmissionError> {
+    prepare_job_plan_admission_inner(request, context_check, None)
+}
+
+/// Prepare one event/parent-triggered admission through the same primitive.
+pub fn prepare_job_plan_admission_with_trigger_ref(
+    request: &JobPlanAdmissionRequest,
+    context_check: &JobPlanContextCheck,
+    trigger_ref: &TriggerReference,
+) -> Result<PreparedJobPlanAdmission, JobPlanAdmissionError> {
+    prepare_job_plan_admission_inner(request, context_check, Some(trigger_ref))
+}
+
+fn prepare_job_plan_admission_inner(
+    request: &JobPlanAdmissionRequest,
+    context_check: &JobPlanContextCheck,
+    trigger_ref: Option<&TriggerReference>,
+) -> Result<PreparedJobPlanAdmission, JobPlanAdmissionError> {
+    if request.slot.trim().is_empty() {
+        return Err(JobPlanAdmissionError::refused(
+            format!("{}.slot", request.path),
+            "the run slot is non-empty",
+        ));
+    }
+    if request.source.exact_alternate_shape() && request.trigger != "manual" {
+        return Err(JobPlanAdmissionError::refused(
+            format!("{}.trigger", request.path),
+            "inline and Router plans are manual-only",
+        ));
+    }
+    if request.source.exact_alternate_shape() {
+        validate_alternate_plan_shape(&request.candidate, &request.path)?;
+    }
+    if !matches!(
+        request.trigger.as_str(),
+        "cron" | "manual" | "alert" | "parent" | "event"
+    ) {
+        return Err(JobPlanAdmissionError::refused(
+            format!("{}.trigger", request.path),
+            "trigger must be cron, manual, alert, parent or event",
+        ));
+    }
+    match (request.trigger.as_str(), trigger_ref) {
+        ("parent", None) | ("event", None) => {
+            return Err(JobPlanAdmissionError::refused(
+                format!("{}.trigger_ref", request.path),
+                "parent/event admission carries trigger_ref",
+            ));
+        }
+        ("cron" | "manual" | "alert", Some(_)) => {
+            return Err(JobPlanAdmissionError::refused(
+                format!("{}.trigger_ref", request.path),
+                "trigger_ref is only present for parent/event admission",
+            ));
+        }
+        (_, Some(reference))
+            if (request.trigger == "parent"
+                && reference.source != crate::job::trigger::TriggerSource::Parent)
+                || (request.trigger == "event"
+                    && reference.source == crate::job::trigger::TriggerSource::Parent) =>
+        {
+            return Err(JobPlanAdmissionError::refused(
+                format!("{}.trigger_ref.source", request.path),
+                "trigger_ref source disagrees with trigger",
+            ));
+        }
+        _ => {}
+    }
+    if let Some(reference) = trigger_ref
+        && reference.id.trim().is_empty()
+    {
+        return Err(JobPlanAdmissionError::refused(
+            format!("{}.trigger_ref.id", request.path),
+            "trigger_ref.id is non-empty",
+        ));
+    }
+    if let Some(reference) = trigger_ref
+        && request.slot != reference.slot()
+    {
+        return Err(JobPlanAdmissionError::refused(
+            format!("{}.slot", request.path),
+            "the run slot does not match trigger_ref occurrence identity",
+        ));
+    }
+    if let Some(reference) = trigger_ref
+        && !reference.source_matches_occurrence()
+    {
+        return Err(JobPlanAdmissionError::refused(
+            format!("{}.trigger_ref.occurrence", request.path),
+            "trigger_ref.source and occurrence.kind disagree",
+        ));
+    }
+
+    let plan: JobPlan = serde_json::from_value(request.candidate.clone()).map_err(|error| {
+        JobPlanAdmissionError::refused(&request.path, format!("invalid plan value: {error}"))
+    })?;
+    if plan.id != request.requested_job {
+        return Err(JobPlanAdmissionError::refused(
+            format!("{}.id", request.path),
+            format!(
+                "plan.id {:?} must equal requested job {:?} byte-for-byte (V35)",
+                plan.id, request.requested_job
+            ),
+        ));
+    }
+    if !kian_core::worker::valid_capability_name(&plan.id) {
+        return Err(JobPlanAdmissionError::refused(
+            format!("{}.id", request.path),
+            "id must match [a-z0-9][a-z0-9._-]{0,63} (V1)",
+        ));
+    }
+    if plan.id.starts_with("alert.") {
+        return Err(JobPlanAdmissionError::refused(
+            format!("{}.id", request.path),
+            "job ids may not use the reserved `alert.` prefix (V31)",
+        ));
+    }
+
+    if let Some(violation) = validate_plan(&plan).into_iter().next() {
+        return Err(JobPlanAdmissionError::refused(
+            format!("{}.{}", request.path, violation.path),
+            format!("{} ({})", violation.message, violation.rule),
+        ));
+    }
+    if let Some(issue) = context_check(&plan).into_iter().next() {
+        return Err(JobPlanAdmissionError::refused(
+            format!("{}.{}", request.path, issue.path),
+            issue.message,
+        ));
+    }
+    if let Some(path) = secret_shaped_path(&plan) {
+        return Err(JobPlanAdmissionError::refused(
+            format!("{}.{}", request.path, path),
+            "carries a secret-shaped literal (V18); plans are persisted and model-visible",
+        ));
+    }
+
+    // `canonical_json` is the digest input by contract. The marker keeps the
+    // struct's historical serialization order so config plans admitted here
+    // are byte-identical to rows admitted before this primitive existed.
+    let _canonical_plan = canonical_json(&plan.frozen_json());
+    let plan_digest = plan.digest();
+    let source = request.source.as_str();
+    let author = request.source.author();
+    let marker = marker_payload(
+        &plan,
+        &request.slot,
+        &request.trigger,
+        source,
+        &author,
+        request.selfdev.clone(),
+        trigger_ref,
+    );
+    let run_id = job_run_id(&request.requested_job, &request.slot);
+    let session = run_session(&request.requested_job, &request.slot);
+    let key = run_input_key(&run_id);
+    let content = format!(
+        "Run job \"{}\" for slot {} ({}).",
+        request.requested_job, request.slot, request.trigger
+    );
+    Ok(PreparedJobPlanAdmission {
+        plan,
+        plan_digest,
+        marker,
+        run_id,
+        session,
+        key,
+        content,
+    })
+}
+
+/// Prepare and admit one plan through the shared primitive.
+///
+/// Plan validation and every refusal happen before the first write. Identity
+/// is checked against both committed events and durable inbox rows.
+pub async fn admit_job_plan(
+    store: &dyn JobPlanAdmissionStore,
+    request: JobPlanAdmissionRequest,
+    context_check: &JobPlanContextCheck,
+) -> Result<JobPlanAdmissionReceipt, JobPlanAdmissionError> {
+    admit_job_plan_inner(store, request, context_check, None).await
+}
+
+/// Prepare and admit one event/parent-triggered run.
+pub async fn admit_job_plan_with_trigger_ref(
+    store: &dyn JobPlanAdmissionStore,
+    request: JobPlanAdmissionRequest,
+    context_check: &JobPlanContextCheck,
+    trigger_ref: &TriggerReference,
+) -> Result<JobPlanAdmissionReceipt, JobPlanAdmissionError> {
+    admit_job_plan_inner(store, request, context_check, Some(trigger_ref)).await
+}
+
+async fn admit_job_plan_inner(
+    store: &dyn JobPlanAdmissionStore,
+    request: JobPlanAdmissionRequest,
+    context_check: &JobPlanContextCheck,
+    trigger_ref: Option<&TriggerReference>,
+) -> Result<JobPlanAdmissionReceipt, JobPlanAdmissionError> {
+    let prepared = prepare_job_plan_admission_inner(&request, context_check, trigger_ref)?;
+    let events = store
+        .read_stream(prepared.session)
+        .await
+        .map_err(|error| JobPlanAdmissionError::store(&request.path, error))?;
+    let stream_marker = marker_on_stream(&events, &request.path)?;
+    let inputs = store
+        .read_inputs(prepared.session)
+        .await
+        .map_err(|error| JobPlanAdmissionError::store(&request.path, error))?;
+    let inbox_marker = marker_in_inbox(&inputs, &request.path, stream_marker.is_some())?;
+
+    for marker in stream_marker.iter().chain(inbox_marker.iter()) {
+        if !same_frozen_identity(marker, &prepared.marker, &request.path)? {
+            return Err(identity_conflict(
+                &prepared.run_id,
+                prepared.session,
+                trigger_ref.is_some(),
+            ));
+        }
+    }
+    if stream_marker.is_some() || inbox_marker.is_some() {
+        return Ok(JobPlanAdmissionReceipt {
+            run_id: prepared.run_id,
+            session: prepared.session,
+            plan_digest: prepared.plan_digest,
+            deduplicated: true,
+        });
+    }
+
+    let payload = json!({"content": prepared.content, "job": prepared.marker});
+    let admitted = store
+        .admit(prepared.session, payload, prepared.key.clone())
+        .await
+        .map_err(|error| JobPlanAdmissionError::store(&request.path, error))?;
+    if admitted.deduplicated {
+        let existing = admitted
+            .payload
+            .get(crate::job::status::JOB_KEY)
+            .ok_or_else(|| {
+                identity_conflict(&prepared.run_id, prepared.session, trigger_ref.is_some())
+            })?;
+        if !same_frozen_identity(existing, &prepared.marker, &request.path)? {
+            return Err(identity_conflict(
+                &prepared.run_id,
+                prepared.session,
+                trigger_ref.is_some(),
+            ));
+        }
+    } else {
+        store.wake(prepared.session);
+    }
+    Ok(JobPlanAdmissionReceipt {
+        run_id: prepared.run_id,
+        session: prepared.session,
+        plan_digest: prepared.plan_digest,
+        deduplicated: admitted.deduplicated,
+    })
+}
+
+/// Derive the deterministic run slot of one committed Router tool call.
+#[must_use]
+pub fn router_run_slot(router: SessionId, call_id: &str) -> String {
+    let derived = Uuid::new_v5(&router.0, format!("kian:router-run:{call_id}").as_bytes());
+    format!("router:{derived}")
+}
+
+fn validate_alternate_plan_shape(
+    candidate: &Value,
+    path: &str,
+) -> Result<(), JobPlanAdmissionError> {
+    let Some(object) = candidate.as_object() else {
+        return Err(JobPlanAdmissionError::refused(
+            path,
+            "an inline or Router plan is a JSON/YAML object with exactly {id, limits, steps} (V35)",
+        ));
+    };
+    for key in [
+        "triggers",
+        "alerts",
+        "plan_source",
+        "plan_author",
+        "plan_digest",
+        "job",
+    ] {
+        if object.contains_key(key) {
+            return Err(JobPlanAdmissionError::refused(
+                format!("{path}.{key}"),
+                format!("`{key}` is refused for inline/Router admission (V35)"),
+            ));
+        }
+    }
+    let allowed: BTreeSet<&str> = ["id", "limits", "steps"].into_iter().collect();
+    if let Some(key) = object.keys().find(|key| !allowed.contains(key.as_str())) {
+        return Err(JobPlanAdmissionError::refused(
+            format!("{path}.{key}"),
+            "unknown field; inline/Router plans have exactly {id, limits, steps} (V35)",
+        ));
+    }
+    Ok(())
+}
+
+fn secret_shaped_path(plan: &JobPlan) -> Option<String> {
+    let redactor = kian_core::secrets::SecretRedactor::patterns_only();
+    for (index, step) in plan.steps.iter().enumerate() {
+        if let Some(prompt) = step.prompt.as_deref()
+            && redactor.redact(prompt) != prompt
+        {
+            return Some(format!("steps[{index}].prompt"));
+        }
+        if let Some(schema) = step.output_schema.as_ref() {
+            let text = serde_json::to_string(schema).unwrap_or_default();
+            if redactor.redact(&text) != text {
+                return Some(format!("steps[{index}].output_schema"));
+            }
+        }
+    }
+    None
+}
+
+fn marker_payload(
+    plan: &JobPlan,
+    slot: &str,
+    trigger: &str,
+    source: &str,
+    author: &str,
+    selfdev: Option<Value>,
+    trigger_ref: Option<&TriggerReference>,
+) -> Value {
+    let mut marker = serde_json::Map::new();
+    marker.insert("run_id".into(), Value::String(job_run_id(&plan.id, slot)));
+    marker.insert("job_id".into(), Value::String(plan.id.clone()));
+    marker.insert("slot".into(), Value::String(slot.to_string()));
+    marker.insert("trigger".into(), Value::String(trigger.to_string()));
+    marker.insert("plan_source".into(), Value::String(source.to_string()));
+    marker.insert("plan_author".into(), Value::String(author.to_string()));
+    marker.insert("plan_digest".into(), Value::String(plan.digest()));
+    marker.insert("plan".into(), plan.frozen_json());
+    if let Some(trigger_ref) = trigger_ref {
+        marker.insert("trigger_ref".into(), trigger_ref.to_value());
+    }
+    if let Some(selfdev) = selfdev {
+        marker.insert("selfdev".into(), selfdev);
+    }
+    Value::Object(marker)
+}
+
+fn marker_on_stream(events: &[Event], path: &str) -> Result<Option<Value>, JobPlanAdmissionError> {
+    let mut first_input = None;
+    let mut first_marker: Option<(u64, Value)> = None;
+    for event in events
+        .iter()
+        .filter(|event| event.kind == EventKind::InputAdmitted)
+    {
+        first_input.get_or_insert(event.seq);
+        if let Some(marker) = event.bytes.get(crate::job::status::JOB_KEY) {
+            if first_marker.is_some() {
+                return Err(JobPlanAdmissionError::refused(
+                    path,
+                    "the run stream carries a second job-marked input",
+                ));
+            }
+            first_marker = Some((event.seq, marker.clone()));
+        }
+    }
+    if let Some((origin, (marker_seq, marker))) = first_input.zip(first_marker) {
+        if marker_seq != origin {
+            return Err(JobPlanAdmissionError::refused(
+                path,
+                "the job marker is not on the run's first admitted input",
+            ));
+        }
+        return Ok(Some(marker));
+    }
+    Ok(None)
+}
+
+fn marker_in_inbox(
+    inputs: &[Value],
+    path: &str,
+    stream_has_marker: bool,
+) -> Result<Option<Value>, JobPlanAdmissionError> {
+    let markers: Vec<&Value> = inputs
+        .iter()
+        .filter_map(|payload| payload.get(crate::job::status::JOB_KEY))
+        .collect();
+    if markers.len() > 1 {
+        return Err(JobPlanAdmissionError::refused(
+            path,
+            "the run inbox carries a second job-marked input",
+        ));
+    }
+    if let Some(marker) = markers.first() {
+        return Ok(Some((*marker).clone()));
+    }
+    if !stream_has_marker && !inputs.is_empty() {
+        return Err(JobPlanAdmissionError::refused(
+            path,
+            "the run inbox contains input without the expected job marker",
+        ));
+    }
+    Ok(None)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct FrozenJobIdentity {
+    run_id: String,
+    job_id: String,
+    slot: String,
+    trigger: String,
+    source: String,
+    author: String,
+    plan_digest: String,
+    plan: JobPlan,
+    trigger_ref: Option<TriggerReference>,
+    selfdev: Option<Value>,
+}
+
+fn same_frozen_identity(
+    existing: &Value,
+    expected: &Value,
+    path: &str,
+) -> Result<bool, JobPlanAdmissionError> {
+    let existing = parse_frozen_identity(existing, path)?;
+    let expected = parse_frozen_identity(expected, path)?;
+    Ok(existing == expected)
+}
+
+fn parse_frozen_identity(
+    marker: &Value,
+    path: &str,
+) -> Result<FrozenJobIdentity, JobPlanAdmissionError> {
+    let object = marker.as_object().ok_or_else(|| {
+        JobPlanAdmissionError::refused(path, "the existing job marker is not an object")
+    })?;
+    let allowed: BTreeSet<&str> = [
+        "run_id",
+        "job_id",
+        "slot",
+        "trigger",
+        "plan_source",
+        "plan_author",
+        "plan_digest",
+        "plan",
+        "trigger_ref",
+        "selfdev",
+    ]
+    .into_iter()
+    .collect();
+    if let Some(key) = object.keys().find(|key| !allowed.contains(key.as_str())) {
+        return Err(JobPlanAdmissionError::refused(
+            path,
+            format!("the existing job marker has unknown field `{key}`"),
+        ));
+    }
+    let text = |key: &str| {
+        object
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| {
+                JobPlanAdmissionError::refused(
+                    path,
+                    format!("the existing job marker has no string `{key}`"),
+                )
+            })
+    };
+    let job_id = text("job_id")?;
+    let slot = text("slot")?;
+    let run_id = text("run_id")?;
+    if run_id != job_run_id(&job_id, &slot) {
+        return Err(JobPlanAdmissionError::refused(
+            path,
+            "the existing job marker's run_id disagrees with its job_id and slot",
+        ));
+    }
+    let source = object
+        .get("plan_source")
+        .and_then(Value::as_str)
+        .unwrap_or(ADMISSION_PLAN_SOURCE_CONFIG)
+        .to_string();
+    let author = object
+        .get("plan_author")
+        .and_then(Value::as_str)
+        .unwrap_or(ADMISSION_PLAN_AUTHOR_OPERATOR)
+        .to_string();
+    if let Some((field, value)) = crate::job::status::plan_provenance_refusal(&source, &author) {
+        let message = match field {
+            "plan_source" => format!("plan_source `{value}` is not config, inline or router"),
+            _ if source == ADMISSION_PLAN_SOURCE_ROUTER => {
+                "a router plan_author is the full Router session UUID".to_string()
+            }
+            _ => format!("plan_source `{source}` is paired with plan_author `operator`"),
+        };
+        return Err(JobPlanAdmissionError::refused(path, message));
+    }
+    let plan_value = object
+        .get("plan")
+        .ok_or_else(|| JobPlanAdmissionError::refused(path, "the existing marker has no plan"))?;
+    let plan: JobPlan = serde_json::from_value(plan_value.clone()).map_err(|error| {
+        JobPlanAdmissionError::refused(
+            path,
+            format!("the existing job marker's plan is malformed: {error}"),
+        )
+    })?;
+    if plan.id != job_id {
+        return Err(JobPlanAdmissionError::refused(
+            path,
+            "the existing job marker's plan.id disagrees with job_id",
+        ));
+    }
+    let plan_digest = text("plan_digest")?;
+    if plan_digest != plan.digest() {
+        return Err(JobPlanAdmissionError::refused(
+            path,
+            "the existing job marker's plan_digest does not match its plan",
+        ));
+    }
+    let trigger = text("trigger")?;
+    let trigger_ref: Option<TriggerReference> = match object.get("trigger_ref") {
+        Some(value) => Some(serde_json::from_value(value.clone()).map_err(|error| {
+            JobPlanAdmissionError::refused(
+                path,
+                format!("the existing job marker's trigger_ref is malformed: {error}"),
+            )
+        })?),
+        None => None,
+    };
+    match (trigger.as_str(), trigger_ref.as_ref()) {
+        ("parent" | "event", None) | ("cron" | "manual" | "alert", Some(_)) => {
+            return Err(JobPlanAdmissionError::refused(
+                path,
+                "the existing job marker's trigger and trigger_ref disagree",
+            ));
+        }
+        _ => {}
+    }
+    if let Some(reference) = trigger_ref.as_ref() {
+        if reference.id.trim().is_empty() {
+            return Err(JobPlanAdmissionError::refused(
+                path,
+                "the existing job marker's trigger_ref.id is empty",
+            ));
+        }
+        if reference.slot() != slot {
+            return Err(JobPlanAdmissionError::refused(
+                path,
+                "the existing job marker's slot disagrees with trigger_ref",
+            ));
+        }
+        if !reference.source_matches_occurrence() {
+            return Err(JobPlanAdmissionError::refused(
+                path,
+                "the existing job marker's trigger source and occurrence disagree",
+            ));
+        }
+    }
+    Ok(FrozenJobIdentity {
+        run_id,
+        job_id,
+        slot,
+        trigger,
+        source,
+        author,
+        plan_digest,
+        plan,
+        trigger_ref,
+        selfdev: object.get("selfdev").cloned(),
+    })
+}
+
+fn identity_conflict(run: &str, session: SessionId, event_trigger: bool) -> JobPlanAdmissionError {
+    let code = if event_trigger {
+        "event_trigger_identity_conflict"
+    } else {
+        "run_identity_conflict"
+    };
+    JobPlanAdmissionError::refused(
+        run,
+        format!(
+            "{code}: {run} already names a different frozen plan, provenance, \
+             trigger or self-dev payload (session {})",
+            session.0
+        ),
+    )
+}
+
+/// A Router `run_job` request after the committed-call slot derivation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RouterJobPlanRequest {
+    /// The requested job id.
+    pub job: String,
+    /// The model-authored nested plan.
+    pub plan: Value,
+    /// The Router-derived slot.
+    pub slot: String,
+    /// The live Router session.
+    pub router_session: SessionId,
+}
+
+/// A successful Router `run_job` admission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouterJobPlanReceipt {
+    /// The derived run id.
+    pub run_id: String,
+    /// The derived run session.
+    pub session: SessionId,
+    /// The frozen plan digest.
+    pub plan_digest: String,
+    /// Whether the same call already admitted the run.
+    pub deduplicated: bool,
+}
+
+/// The assembly-owned implementation of Router plan admission.
+pub trait RouterJobPlanAdmitter: Send + Sync {
+    /// Validate and admit exactly one manual run.
+    fn admit(
+        &self,
+        request: RouterJobPlanRequest,
+    ) -> BoxFuture<'static, Result<RouterJobPlanReceipt, String>>;
+}
 
 /// Parking tick default: how often a parked Router re-checks its inbox
 /// signal (and lets supervision observe an interrupt).
@@ -893,6 +1688,9 @@ pub struct RouterTools {
     /// `reply_voice` is simply absent; the set itself never reaches a
     /// prompt.
     voice_channels: BTreeSet<String>,
+    /// The assembly-owned shared plan admission primitive. `None` keeps the
+    /// pre-ADR-090 tool surface byte-identical for old persisted sessions.
+    job_admission: Option<Arc<dyn RouterJobPlanAdmitter>>,
     hold: Arc<RouterHold>,
 }
 
@@ -951,6 +1749,7 @@ impl RouterTools {
             roster: None,
             worker_pinned_version,
             voice_channels: BTreeSet::new(),
+            job_admission: None,
             hold,
         }
     }
@@ -1021,6 +1820,13 @@ impl RouterTools {
     #[must_use]
     pub fn with_voice_channels(mut self, channels: BTreeSet<String>) -> Self {
         self.voice_channels = channels;
+        self
+    }
+
+    /// Mounts the one shared plan-admission primitive behind `run_job`.
+    #[must_use]
+    pub fn with_job_admission(mut self, admitter: Arc<dyn RouterJobPlanAdmitter>) -> Self {
+        self.job_admission = Some(admitter);
         self
     }
 
@@ -2459,9 +3265,11 @@ impl RouterTools {
             self.im.enforce(text)
         };
         let delivery = ChannelDelivery {
+            delivery_key: None,
             channel: channel.to_string(),
             target: target.clone(),
             content: json!({"text": enforced.text}),
+            attachment: None,
         };
         let delivered = self
             .send_with_outbox(args, channel, &target, &adapter, delivery)
@@ -2525,9 +3333,11 @@ impl RouterTools {
         // promotes it to a full delivery.
         let enforced = self.im.enforce(text);
         let delivery = ChannelDelivery {
+            delivery_key: None,
             channel: channel.to_string(),
             target: target.clone(),
             content: json!({"voice": {"text": enforced.text}}),
+            attachment: None,
         };
         let delivered = self
             .send_with_outbox(args, channel, &target, &adapter, delivery)
@@ -2550,6 +3360,89 @@ impl RouterTools {
                 "words": enforced.words,
                 "truncated": enforced.truncated,
                 "voice": true,
+            }),
+            is_error: false,
+            redactions: Vec::new(),
+        })
+    }
+
+    async fn run_job(&self, call: ToolCall) -> Result<ToolResult, ToolError> {
+        let admitter = self
+            .job_admission
+            .as_ref()
+            .ok_or_else(|| ToolError::InvalidCall("unknown router tool `run_job`".into()))?;
+        let port = self.port()?;
+        let router = self.router.load();
+        if port.session() != router {
+            return Err(ToolError::Execution(
+                "run_job refused: the tool is mounted only on the assembled Router session".into(),
+            ));
+        }
+        let args = call.arguments.as_object().ok_or_else(|| {
+            ToolError::InvalidCall("run_job arguments must be an object {job, plan}".into())
+        })?;
+        let allowed: BTreeSet<&str> = ["job", "plan"].into_iter().collect();
+        if let Some(key) = args.keys().find(|key| !allowed.contains(key.as_str())) {
+            return Err(ToolError::InvalidCall(format!(
+                "run_job.arguments.{key}: unknown field; the closed shape is {{job, plan}}"
+            )));
+        }
+        let job = args
+            .get("job")
+            .and_then(Value::as_str)
+            .filter(|job| !job.is_empty())
+            .ok_or_else(|| {
+                ToolError::InvalidCall("run_job.job: a non-empty job id string is required".into())
+            })?
+            .to_string();
+        let plan = args
+            .get("plan")
+            .filter(|plan| plan.is_object())
+            .cloned()
+            .ok_or_else(|| {
+                ToolError::InvalidCall(
+                    "run_job.plan: an exact {id, limits, steps} object is required".into(),
+                )
+            })?;
+
+        let events = port.read_stream().await.map_err(|error| {
+            ToolError::Execution(format!(
+                "run_job refused: committed-stream read failed: {error}"
+            ))
+        })?;
+        let committed = events.iter().any(|event| {
+            event.kind == EventKind::ToolCall
+                && event.bytes.get("content").is_some_and(|content| {
+                    content.get("id").and_then(Value::as_str) == Some(call.id.as_str())
+                        && content.get("name").and_then(Value::as_str) == Some(RUN_JOB_TOOL)
+                })
+        });
+        if !committed {
+            return Err(ToolError::Execution(
+                "run_job refused: the requesting tool/call is not committed in the Router stream; \
+                 nothing was admitted"
+                    .into(),
+            ));
+        }
+
+        let slot = router_run_slot(router, &call.id);
+        let receipt = admitter
+            .admit(RouterJobPlanRequest {
+                job,
+                plan,
+                slot,
+                router_session: router,
+            })
+            .await
+            .map_err(|error| ToolError::Execution(format!("run_job refused: {error}")))?;
+        Ok(ToolResult {
+            call_id: call.id,
+            output: json!({
+                "run_id": receipt.run_id,
+                "session": receipt.session.0.to_string(),
+                "plan_digest": receipt.plan_digest,
+                "state": "admitted",
+                "deduplicated": receipt.deduplicated,
             }),
             is_error: false,
             redactions: Vec::new(),
@@ -2586,9 +3479,11 @@ impl RouterTools {
             .map_err(|e| ToolError::InvalidCall(e.to_string()))?;
 
         let delivery = ChannelDelivery {
+            delivery_key: None,
             channel: channel.to_string(),
             target: target.clone(),
             content: payload,
+            attachment: None,
         };
         let delivered = self
             .send_with_outbox(args, channel, &target, &adapter, delivery)
@@ -2728,6 +3623,34 @@ changes, verification)."
                 }),
             },
         ];
+        if self.job_admission.is_some() {
+            schemas.push(ToolSchema {
+                name: RUN_JOB_TOOL.to_string(),
+                description: RUN_JOB_DESCRIPTION.to_string(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "job": {
+                            "type": "string",
+                            "description": "The requested job id; plan.id must equal it byte-for-byte"
+                        },
+                        "plan": {
+                            "type": "object",
+                            "description": "Exactly {id, limits, steps}; no trigger, alert, schedule or provenance keys",
+                            "properties": {
+                                "id": {"type": "string"},
+                                "limits": {"type": "object"},
+                                "steps": {"type": "array", "minItems": 1, "items": {"type": "object"}}
+                            },
+                            "required": ["id", "steps"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "required": ["job", "plan"],
+                    "additionalProperties": false
+                }),
+            });
+        }
         // (ADR-067): the voice reply rides the surface only when a
         // voice-capable channel is assembled — without one the tool set
         // stays byte-identical (a tool schema is prompt prefix).
@@ -2798,6 +3721,7 @@ changes, verification)."
                 s if s == DELIVER_STRUCTURED_TOOL => this.deliver_structured(call).await,
                 s if s == LIST_WORKERS_TOOL => this.list_workers(call).await,
                 s if s == LIST_AGENTS_TOOL => this.list_agents(call).await,
+                s if s == RUN_JOB_TOOL => this.run_job(call).await,
                 other => Err(ToolError::InvalidCall(format!(
                     "unknown router tool `{other}`"
                 ))),
@@ -2838,6 +3762,7 @@ impl Clone for RouterTools {
             roster: self.roster.clone(),
             worker_pinned_version: self.worker_pinned_version,
             voice_channels: self.voice_channels.clone(),
+            job_admission: self.job_admission.clone(),
             hold: Arc::clone(&self.hold),
         }
     }
@@ -3545,6 +4470,7 @@ mod tests {
     use std::collections::BTreeSet;
     use std::sync::Arc;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use futures::future::BoxFuture;
     use kian_core::events::{Event, EventKind};
@@ -3553,11 +4479,14 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        ChannelRegistry, DELIVER_STRUCTURED_TOOL, JUDGE_PROMPT_TEMPLATE, JudgePrompt,
+        ChannelRegistry, DELIVER_STRUCTURED_TOOL, JUDGE_PROMPT_TEMPLATE, JobPlanAdmissionRequest,
+        JobPlanAdmissionStore, JobPlanInboxReceipt, JobPlanSource, JudgePrompt,
         LIST_WORKERS_DESCRIPTION, LIST_WORKERS_TOOL, MandatePolicy, REPLY_TOOL, REPLY_VOICE_TOOL,
-        ROUTER_BOOTSTRAP_KEY, RouterHold, RouterInbox, RouterProfile, RouterTools,
-        SILENT_REPRO_TEMPLATE, SpeculationPolicy, WORKER_MEMBERSHIP_PROMPT_BLOCK, build_mandate,
-        enforce_speculation_cap, outstanding_threads,
+        ROUTER_BOOTSTRAP_KEY, RUN_JOB_TOOL, RouterHold, RouterInbox, RouterJobPlanAdmitter,
+        RouterJobPlanReceipt, RouterJobPlanRequest, RouterProfile, RouterTools,
+        SILENT_REPRO_TEMPLATE, SpeculationPolicy, WORKER_MEMBERSHIP_PROMPT_BLOCK, admit_job_plan,
+        build_mandate, enforce_speculation_cap, outstanding_threads, prepare_job_plan_admission,
+        router_run_slot,
     };
     use crate::inbox::{AdmitReceipt, InboxWriteError, InboxWriter};
     use crate::mock::MockChannel;
@@ -6438,6 +7367,373 @@ mod tests {
                 .contains("unknown router tool `list_workers`"),
             "{}",
             err
+        );
+    }
+
+    #[derive(Default)]
+    struct MemoryAdmissionStore {
+        rows: Mutex<Vec<(String, serde_json::Value)>>,
+        events: Mutex<Vec<Event>>,
+        wakes: AtomicUsize,
+    }
+
+    impl JobPlanAdmissionStore for MemoryAdmissionStore {
+        fn read_stream(
+            &self,
+            _session: SessionId,
+        ) -> BoxFuture<'static, Result<Vec<Event>, String>> {
+            let events = self.events.lock().unwrap().clone();
+            Box::pin(async move { Ok(events) })
+        }
+
+        fn read_inputs(
+            &self,
+            _session: SessionId,
+        ) -> BoxFuture<'static, Result<Vec<serde_json::Value>, String>> {
+            let rows = self
+                .rows
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, payload)| payload.clone())
+                .collect();
+            Box::pin(async move { Ok(rows) })
+        }
+
+        fn admit(
+            &self,
+            _session: SessionId,
+            payload: serde_json::Value,
+            idempotency_key: String,
+        ) -> BoxFuture<'static, Result<JobPlanInboxReceipt, String>> {
+            let mut rows = self.rows.lock().unwrap();
+            if let Some((_, existing)) = rows
+                .iter()
+                .find(|(key, _)| key == &idempotency_key)
+                .cloned()
+            {
+                return Box::pin(async move {
+                    Ok(JobPlanInboxReceipt {
+                        deduplicated: true,
+                        payload: existing,
+                    })
+                });
+            }
+            rows.push((idempotency_key, payload.clone()));
+            Box::pin(async move {
+                Ok(JobPlanInboxReceipt {
+                    deduplicated: false,
+                    payload,
+                })
+            })
+        }
+
+        fn wake(&self, _session: SessionId) {
+            self.wakes.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn minimal_plan(id: &str) -> serde_json::Value {
+        json!({
+            "id": id,
+            "steps": [{"id": "fetch", "prompt": "gather"}]
+        })
+    }
+
+    fn admission_request(
+        source: JobPlanSource,
+        slot: &str,
+        candidate: serde_json::Value,
+    ) -> JobPlanAdmissionRequest {
+        JobPlanAdmissionRequest {
+            candidate,
+            requested_job: "digest".into(),
+            slot: slot.into(),
+            trigger: "manual".into(),
+            source,
+            selfdev: None,
+            path: "plan".into(),
+        }
+    }
+
+    #[test]
+    fn config_inline_and_router_plans_freeze_identical_plan_bytes_and_digest() {
+        let no_context = |_: &crate::job::plan::JobPlan| Vec::new();
+        let slot = "manual:MATRIX";
+        let config = prepare_job_plan_admission(
+            &admission_request(JobPlanSource::Config, slot, minimal_plan("digest")),
+            &no_context,
+        )
+        .unwrap();
+        let inline = prepare_job_plan_admission(
+            &admission_request(JobPlanSource::Inline, slot, minimal_plan("digest")),
+            &no_context,
+        )
+        .unwrap();
+        let router = prepare_job_plan_admission(
+            &admission_request(JobPlanSource::Router(sid(77)), slot, minimal_plan("digest")),
+            &no_context,
+        )
+        .unwrap();
+
+        let expected = crate::job::plan::canonical_json(&config.plan.frozen_json());
+        assert_eq!(
+            crate::job::plan::canonical_json(&inline.plan.frozen_json()),
+            expected
+        );
+        assert_eq!(
+            crate::job::plan::canonical_json(&router.plan.frozen_json()),
+            expected
+        );
+        assert_eq!(inline.marker["plan"], config.marker["plan"]);
+        assert_eq!(router.marker["plan"], config.marker["plan"]);
+        assert_eq!(inline.plan_digest, config.plan_digest);
+        assert_eq!(router.plan_digest, config.plan_digest);
+        assert_eq!(config.marker["plan_source"], "config");
+        assert_eq!(inline.marker["plan_source"], "inline");
+        assert_eq!(router.marker["plan_source"], "router");
+        assert_eq!(router.marker["plan_author"], sid(77).0.to_string());
+    }
+
+    #[test]
+    fn alternate_plan_v35_refuses_forbidden_and_unknown_keys() {
+        let no_context = |_: &crate::job::plan::JobPlan| Vec::new();
+        for (key, value) in [
+            ("triggers", json!([])),
+            ("alerts", json!([])),
+            ("plan_source", json!("router")),
+            ("plan_author", json!("forged")),
+            ("plan_digest", json!("sha256:forged")),
+            ("job", json!("digest")),
+            ("schedule", json!({})),
+        ] {
+            let mut candidate = minimal_plan("digest");
+            candidate[key] = value;
+            let error = prepare_job_plan_admission(
+                &admission_request(JobPlanSource::Inline, "manual:V35", candidate),
+                &no_context,
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains(&format!("plan.{key}")),
+                "{error}"
+            );
+            assert!(error.to_string().contains("V35"), "{error}");
+        }
+    }
+
+    #[test]
+    fn alternate_plan_refuses_id_mismatch_and_secret_literals() {
+        let no_context = |_: &crate::job::plan::JobPlan| Vec::new();
+        let mismatch = prepare_job_plan_admission(
+            &admission_request(JobPlanSource::Inline, "manual:ID", minimal_plan("other")),
+            &no_context,
+        )
+        .unwrap_err();
+        assert!(mismatch.to_string().contains("plan.id"), "{mismatch}");
+        assert!(mismatch.to_string().contains("byte-for-byte"), "{mismatch}");
+
+        let secret = prepare_job_plan_admission(
+            &admission_request(
+                JobPlanSource::Inline,
+                "manual:SECRET",
+                json!({
+                    "id": "digest",
+                    "steps": [{
+                        "id": "fetch",
+                        "prompt": "curl -H X-Auth: ghp_abcdefghijklmnopqrstu"
+                    }]
+                }),
+            ),
+            &no_context,
+        )
+        .unwrap_err();
+        assert!(secret.to_string().contains("steps[0].prompt"), "{secret}");
+        assert!(secret.to_string().contains("V18"), "{secret}");
+    }
+
+    #[tokio::test]
+    async fn admission_dedupes_the_same_identity_and_refuses_a_second_plan() {
+        let store = MemoryAdmissionStore::default();
+        let no_context = |_: &crate::job::plan::JobPlan| Vec::new();
+        let request =
+            admission_request(JobPlanSource::Inline, "manual:SAME", minimal_plan("digest"));
+        let first = admit_job_plan(&store, request.clone(), &no_context)
+            .await
+            .unwrap();
+        assert!(!first.deduplicated);
+        assert_eq!(store.wakes.load(Ordering::SeqCst), 1);
+
+        let replay = admit_job_plan(&store, request, &no_context).await.unwrap();
+        assert!(replay.deduplicated);
+        assert_eq!(store.wakes.load(Ordering::SeqCst), 1);
+
+        let conflict = admit_job_plan(
+            &store,
+            admission_request(
+                JobPlanSource::Inline,
+                "manual:SAME",
+                json!({
+                    "id": "digest",
+                    "steps": [{"id": "fetch", "prompt": "different"}]
+                }),
+            ),
+            &no_context,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            conflict.to_string().contains("run_identity_conflict"),
+            "{conflict}"
+        );
+        assert_eq!(store.rows.lock().unwrap().len(), 1);
+        assert_eq!(store.wakes.load(Ordering::SeqCst), 1);
+    }
+
+    struct PreparingAdmitter {
+        last: Mutex<Option<RouterJobPlanRequest>>,
+    }
+
+    impl RouterJobPlanAdmitter for PreparingAdmitter {
+        fn admit(
+            &self,
+            request: RouterJobPlanRequest,
+        ) -> BoxFuture<'static, Result<RouterJobPlanReceipt, String>> {
+            *self.last.lock().unwrap() = Some(request.clone());
+            Box::pin(async move {
+                let no_context = |_: &crate::job::plan::JobPlan| Vec::new();
+                let prepared = prepare_job_plan_admission(
+                    &JobPlanAdmissionRequest {
+                        candidate: request.plan,
+                        requested_job: request.job,
+                        slot: request.slot,
+                        trigger: "manual".into(),
+                        source: JobPlanSource::Router(request.router_session),
+                        selfdev: None,
+                        path: "run_job.plan".into(),
+                    },
+                    &no_context,
+                )
+                .map_err(|error| error.to_string())?;
+                Ok(RouterJobPlanReceipt {
+                    run_id: prepared.run_id,
+                    session: prepared.session,
+                    plan_digest: prepared.plan_digest,
+                    deduplicated: false,
+                })
+            })
+        }
+    }
+
+    fn job_tools(
+        admitter: Arc<PreparingAdmitter>,
+    ) -> (Arc<RouterTools>, Arc<ScriptedPort>, SessionId) {
+        let router = sid(10);
+        let inbox = PayloadInbox::shared();
+        let spawner = Arc::new(WorkerSpawner::new(
+            crate::binding::ResidentBinding::new(router),
+            &worker_template("mock", "mock-worker", 7),
+            inbox,
+        ));
+        let mut channels = ChannelRegistry::new();
+        channels.register(
+            "mock-im",
+            Arc::new(MockChannel::new("mock-im")) as Arc<dyn ChannelAdapter>,
+        );
+        let hold = RouterHold::shared();
+        let profile = RouterProfile::new(router, router_template("mock", "mock-router"));
+        let tools = RouterTools::new(
+            spawner,
+            channels,
+            &profile,
+            hold.clone(),
+            crate::binding::ResidentBinding::new(router),
+        )
+        .with_job_admission(admitter);
+        let (port, dyn_port) = ScriptedPort::shared(router);
+        hold.install(dyn_port);
+        (Arc::new(tools), port, router)
+    }
+
+    #[tokio::test]
+    async fn run_job_is_router_only_and_derives_the_slot_from_the_committed_call() {
+        let admitter = Arc::new(PreparingAdmitter {
+            last: Mutex::new(None),
+        });
+        let (tools, port, router) = job_tools(Arc::clone(&admitter));
+        assert!(
+            tools
+                .schemas()
+                .iter()
+                .any(|schema| schema.name == RUN_JOB_TOOL)
+        );
+        port.set_events(vec![event(
+            router,
+            1,
+            EventKind::ToolCall,
+            json!({
+                "role": "assistant",
+                "content": {
+                    "id": "call-1",
+                    "name": RUN_JOB_TOOL,
+                    "arguments": {"job": "digest", "plan": minimal_plan("digest")}
+                }
+            }),
+        )]);
+
+        let result = tools
+            .invoke(call(
+                RUN_JOB_TOOL,
+                json!({"job": "digest", "plan": minimal_plan("digest")}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(result.output["state"], "admitted");
+        let request = admitter.last.lock().unwrap().clone().unwrap();
+        assert_eq!(request.slot, router_run_slot(router, "call-1"));
+        assert_eq!(request.router_session, router);
+    }
+
+    #[tokio::test]
+    async fn run_job_refusals_are_tool_errors() {
+        let admitter = Arc::new(PreparingAdmitter {
+            last: Mutex::new(None),
+        });
+        let (tools, port, router) = job_tools(Arc::clone(&admitter));
+        port.set_events(vec![event(
+            router,
+            1,
+            EventKind::ToolCall,
+            json!({
+                "role": "assistant",
+                "content": {"id": "call-1", "name": RUN_JOB_TOOL, "arguments": {}}
+            }),
+        )]);
+        let mismatch = tools
+            .invoke(call(
+                RUN_JOB_TOOL,
+                json!({"job": "digest", "plan": minimal_plan("other")}),
+            ))
+            .await
+            .unwrap_err();
+        assert!(
+            mismatch.to_string().contains("run_job refused"),
+            "{mismatch}"
+        );
+        assert!(mismatch.to_string().contains("plan.id"), "{mismatch}");
+
+        let mut trigger = minimal_plan("digest");
+        trigger["triggers"] = json!([{"kind": "cron"}]);
+        let declared = tools
+            .invoke(call(
+                RUN_JOB_TOOL,
+                json!({"job": "digest", "plan": trigger}),
+            ))
+            .await
+            .unwrap_err();
+        assert!(
+            declared.to_string().contains("run_job.plan.triggers"),
+            "{declared}"
         );
     }
 }

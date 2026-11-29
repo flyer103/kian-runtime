@@ -21,7 +21,8 @@
 |---|---|
 | What an iMessage inbound event is, how it is mapped, allowlisted, deduped, delivered | this file |
 | Why a Mac-side bridge instead of an in-process adapter, and why not BlueBubbles/pypush | [ADR-042](decisions/ADR-042-imessage-channel.md) |
-| The `ChannelAdapter` seam (`ChannelEvent`, `ChannelDelivery`, `SendReceipt`, `ChannelError`) | [DESIGN](DESIGN.md) §6.2; `kian-core::seams` |
+| The `ChannelAdapter` seam (`ChannelEvent`, `ChannelDelivery`, `SendReceipt`, `ChannelError`) and its default-false delivery-idempotency capability | [DESIGN](DESIGN.md) §6.2; `kian-core::seams` |
+| Logical delivery-key negotiation and iMessage `client_id` mapping | this file §5; [ADR-089](decisions/ADR-089-channel-delivery-idempotency.md) |
 | Bundle placement, output policies, outbox, untrusted marking | [DESIGN](DESIGN.md) §4.2 |
 | Event envelope, kinds, payloads | [EVENT-MODEL](EVENT-MODEL.md) (unchanged by this channel) |
 | JSON-RPC / SSE / metrics / webhook wire | [API-CONTRACT](API-CONTRACT.md) (unchanged by this channel) |
@@ -53,6 +54,13 @@ The bridge is **not** kian: it is a small standalone daemon (shipped as
 `kian-imessage-bridge`) that owns the macOS integration. Kian sees only its HTTP ABI (§3).
 A future bridge implementation (a macOS VM, a hosted Mac, a different reader) can replace it
 without touching this channel's contract, provided the ABI is honoured.
+
+`ChannelDelivery` may carry an optional `delivery_key`. A keyed delivery replaces the adapter's
+local content-derived delivery identity and is mapped to the bridge's `client_id`; an unkeyed
+delivery preserves the existing derivation and wire bytes. The iMessage adapter advertises
+`supports_delivery_idempotency() == true` for the bridge's bounded `client_id` cache horizon. A
+keyed delivery to an adapter that does not advertise the capability is refused before send
+([ADR-089](decisions/ADR-089-channel-delivery-idempotency.md)).
 
 ## 1. Terms
 
@@ -452,23 +460,27 @@ A voice delivery replaces `text` with `voice` (ADR-067):
 - The bridge stages the decoded bytes in a fresh `0600` file in the system temp directory (the
   extension follows `media_type`) and removes it on every path: success, failure and fallback. A
   `client_id` cache hit answers before any file is staged.
-- `client_id` semantics are unchanged, including the cache. The adapter derives a **voice** id
-  from the spoken text rather than from the audio bytes, because speech synthesis is not
-  byte-stable across calls; a re-drive therefore converges on the same id even though its bytes
-  differ (ADR-067).
+- For an unkeyed voice send, `client_id` semantics are unchanged, including the cache. The adapter
+  derives a **voice** id from the spoken text rather than from the audio bytes, because speech
+  synthesis is not byte-stable across calls; a re-drive therefore converges on the same id even
+  though its bytes differ (ADR-067). A keyed voice send uses the seam `delivery_key` instead.
 
 - `to` and `chat_guid` are both optional but at least one is required; when both are present
   `chat_guid` wins (thread/service continuity) and `to` is the allowlist key the adapter validated.
-- `client_id` is the **delivery idempotency key**. The adapter derives it deterministically from
-  `(channel, target, content bytes, part index)`; the bridge keeps a bounded (128-entry, 10 min)
-  observed-result cache and, when the same `client_id` arrives again, returns the recorded result
-  with `deduplicated: true` instead of sending twice. Cached outcomes: `ok` and
-  `may_have_completed`/`still_in_flight`; a `not_started`/retry-safe failure is **not** cached, so
-  the outbox retry is a real retry. This turns the outbox's at-least-once retry into effectively
-  once for the common timeout case. A duplicate `client_id` that arrives **while the first attempt is
-  still in flight** joins that attempt and returns its one result (it never enqueues a second send).
-  Two *intentionally* identical replies to the same handle within the window are collapsed —
-  recorded as a known bound (§13.6), never silently.
+- `client_id` is the bridge's **delivery idempotency key**. For an unkeyed send the adapter derives
+  it deterministically from `(channel, target, content bytes, part index)`. For a keyed send it uses
+  `ChannelDelivery.delivery_key` directly for a one-part delivery and the deterministic part key
+  defined by [ADR-089](decisions/ADR-089-channel-delivery-idempotency.md) for a multi-part delivery.
+  The bridge keeps a bounded (128-entry, 10 min) observed-result cache and, when the same
+  `client_id` arrives again, returns the recorded result with `deduplicated: true` instead of
+  sending twice. Cached outcomes: `ok` and `may_have_completed`/`still_in_flight`; a
+  `not_started`/retry-safe failure is **not** cached, so the outbox retry is a real retry. This
+  turns the outbox's at-least-once retry into effectively once for the common timeout case. A
+  duplicate `client_id` that arrives **while the first attempt is still in flight** joins that
+  attempt and returns its one result (it never enqueues a second send). Two *intentionally*
+  identical unkeyed replies to the same handle within the window are collapsed; keyed deliveries
+  remain distinct logical messages unless they reuse a key. Both are recorded as known bounds
+  (§13.6), never silently.
 - `verified: false` means the transport accepted the message but no outgoing row could be observed
   (DB unreadable, or verification ambiguous): the bridge returns `message_id = "kian/<client_id>"`
   and the adapter mints the receipt from it — never an invented Apple GUID.
@@ -590,7 +602,14 @@ change (§15).
 | `channel` | must be this channel's name |
 | `target` | `{"handle": "<recipient>"}` — a JSON object or its JSON-encoded string (tool-argument dialects differ; both accepted). The recipient is the inbound event's `raw.sender_handle`; any other shape is an honest `DeliveryFailed` naming the expected shape |
 | `content` | a JSON string, or an object with a `text` string; anything else is `DeliveryFailed` (policy shaping happens upstream, DESIGN §4.2) |
+| `delivery_key` | optional opaque logical-message identity; when present it replaces the local content-derived delivery identity and becomes the bridge `client_id` (or its deterministic multi-part derivation); when absent, the existing derivation and bytes are unchanged |
 
+- **Delivery-idempotency capability.** The iMessage adapter advertises
+  `supports_delivery_idempotency() == true`; its guarantee is bounded by the bridge's current
+  128-entry, 10-minute in-process `client_id` cache horizon. A keyed delivery to an adapter whose
+  capability query is false is refused before any `/v1/send` call. This preflight is fail-closed:
+  the caller must not treat a key as effective unless the concrete adapter advertises support
+  ([ADR-089](decisions/ADR-089-channel-delivery-idempotency.md)).
 - **Recipient allowlist.** `normalize(target.handle)` must be a key of `topics` (§8): a delivery
   naming any other handle is an honest `DeliveryFailed` naming the allowlist — never a silent send,
   never wire traffic. The reply target is model-controlled, so this is a security boundary.
@@ -606,19 +625,22 @@ change (§15).
   `imessage:<rowid>`, else the honest fallback `kian/<client_id>` when `verified: false`. Never an
   invented server id.
 - **Voice** is exactly one part, never split: a split audio stream is not a message. The
-  adapter derives its `client_id` from `(channel, handle, spoken text, voice)` rather than from the
-  audio bytes, posts `voice: {base64, media_type, audio: true}` with an empty `text`, and maps the
-  bridge's answer like any other send; `channel/delivered` gains `"voice": true`. The bytes are
-  produced by the channel-edge voice decorator (ADR-067) — the adapter never synthesizes.
+  adapter uses `delivery_key` when present; otherwise it derives its `client_id` from
+  `(channel, handle, spoken text, voice)` rather than from the audio bytes. It posts
+  `voice: {base64, media_type, audio: true}` with an empty `text`, and maps the bridge's answer like
+  any other send; `channel/delivered` gains `"voice": true`. The bytes are produced by the
+  channel-edge voice decorator (ADR-067) — the adapter never synthesizes.
 - **Whether a turn speaks is the Router's choice, and text is the default.** The `reply_voice`
   description states the rule: speak only when the user asked for a spoken reply — in that message
   or as a standing instruction in the conversation — and use `reply` otherwise. The channel never
   mirrors the inbound modality: a voice note is answered in text unless the user asks for voice.
 - **Long text** splits into ordered deliveries at ~2000 characters (never mid-codepoint, never
   dropping characters); each part is its own send, its own `client_id`, and therefore its own
-  `channel/delivered` receipt. A failure after part *k* is a `DeliveryFailed` naming how many parts
-  landed; the outbox retry re-drives the whole shaped delivery (at-least-once, deduped per part by
-  `client_id`).
+  `channel/delivered` receipt. For a keyed text delivery, each part key is derived from the logical
+  key, its 1-based part index and the total part count
+  ([ADR-089](decisions/ADR-089-channel-delivery-idempotency.md)). A failure after part *k* is a
+  `DeliveryFailed` naming how many parts landed; the outbox retry re-drives the whole shaped
+  delivery (at-least-once, deduped per part by `client_id`).
 - **Delivery dispositions** (§2.5 rule 3) map as: `not_started` → `DeliveryFailed` (retry-safe,
   says so); `may_have_completed` / `still_in_flight` → `DeliveryFailed` whose text says the outcome
   is unknown and must not be retried blindly. The outbox still retries every error by design
@@ -827,10 +849,10 @@ for an id a page already published, the adapter's `attachments: bytes` mode hand
 ADR-062 `media` envelope (`{"kind","media_type","base64"[,"language"]}` items), and the
 assembly-side media edge stores each item as an artifact, transcribes it and appends the transcript
 to the admitted text. In the default `metadata` mode nothing is fetched and the metadata array alone
-tells the model what arrived (§4). Nothing else on this channel changes: no event kind, no store
-schema, no core seam. Inbound media vision is no longer a non-goal: `superagent.shaping.vision:
-true` (ADR-065) admits the edge's image references beside the unchanged wrapper, so a vision target
-reads the pixels while a blind target keeps reading the transcript.
+tells the model what arrived (§4). The inbound media path adds no event kind, no store schema and no
+core seam. Inbound media vision is no longer a non-goal: `superagent.shaping.vision: true`
+(ADR-065) admits the edge's image references beside the unchanged wrapper, so a vision target reads
+the pixels while a blind target keeps reading the transcript.
 
 ## 12. Acceptance
 
@@ -935,10 +957,17 @@ question — they stay in §13.
    was accepted natively (`verified: true`) and a **6-message burst** was not limited (L3,
    2026-11-20). The true ceiling and any sustained-rate limits remain unmetered; the adapter's
    2000-character split keeps every production part below the observed acceptance point.
-6. **Duplicate window** — the positive path is verified (same `client_id` posted twice → one Apple
-   `guid`, second response `deduplicated: true`, L3 2026-11-20). Two byte-identical replies to the
-   same handle inside the 10-minute window are collapsed by design; the residual duplicate case
-   (bridge restart between an uncertain attempt and its retry) remains at-least-once.
+6. **Delivery-idempotency horizon** — the unkeyed positive path is verified (same content-derived
+   `client_id` posted twice → one Apple `guid`, second response `deduplicated: true`, L3
+   2026-11-20). Two byte-identical unkeyed replies to the same handle inside the 10-minute window
+   are collapsed by design. The seam-level keyed path and the conductor's job-delivery keying path
+   in [ADR-089](decisions/ADR-089-channel-delivery-idempotency.md) are landed: the conductor supplies
+   one logical key, refuses a non-capable adapter before any intent or send, and the adapter maps a
+   one-part key to `client_id` and derives deterministic per-part keys for a split. Runtime
+   verification of repeat-before-completion, repeat-after-success, multi-part sends and
+   bridge-restart behavior within the advertised horizon remains outstanding. A bridge restart
+   between an uncertain attempt and its retry remains at-least-once until the cache horizon is shown
+   to be durable.
 7. **`imsg` version drift** — the pinned floor `0.14.0` (§2.5; L3 used `0.21.1`) is a third-party
    surface and may change; a breaking RPC change degrades this channel only (bridge refuses,
    adapter parks) and is recorded here with a date.
@@ -998,9 +1027,16 @@ Estimated write set ≈ adapter 700 lines, bridge 800 lines, config/CLI 250 line
 docs ~900 lines.
 
 **1b (follow-ups, each its own change).** SMS; reactions/tapbacks; group chats;
-typing/read receipts (private API, SIP off); multi-account; a seam-level delivery idempotency key
-(a `ChannelDelivery` change — core seam, needs its own ADR) replacing the `client_id` derivation;
-bridge-side metric/health surfacing on `/metrics`.
+typing/read receipts (private API, SIP off); multi-account; bridge-side metric/health surfacing on
+`/metrics`.
+
+**1c (delivery idempotency, ADR-089).** The additive optional
+`ChannelDelivery.delivery_key`, the default-false `supports_delivery_idempotency` capability and
+its fail-closed keyed-send preflight; the conductor's derived `job:deliver:<run-session>:<step>`
+key and committed-byte reuse on retry; the iMessage mapping of a one-part key to `client_id` and
+its deterministic per-part keys for a split, landed adapter-side. No event kind or store schema is
+added. Making the bridge's advertised cache horizon survive restart is an implementation acceptance
+item, not a claim of this slice.
 
 **2a (attachment bytes, ADR-064).** The bridge's `GET /v1/attachment` route with its generation
 guard and `watch.max_attachment_bytes`; the adapter's `attachments: bytes` mode that fetches

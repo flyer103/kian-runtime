@@ -15,6 +15,9 @@ use futures::future::BoxFuture;
 use kian_core::events::{Event, EventKind};
 use kian_core::seams::{ToolCall, ToolError, ToolProvider, ToolResult, ToolSchema};
 use kian_store::ArtifactStore;
+use kian_superagent::job::artifact::{
+    ArtifactBlobError, ArtifactBlobPort, ArtifactBlobRef, ArtifactBlobStat,
+};
 use serde_json::{Value, json};
 
 use crate::config::ServeConfig;
@@ -23,6 +26,79 @@ use crate::config::ServeConfig;
 pub const DEFAULT_ARTIFACT_WINDOW: usize = 8 * 1024;
 /// Hard cap on one window, bytes (the model can page, not slurp).
 pub const MAX_ARTIFACT_WINDOW: usize = 64 * 1024;
+
+/// The bundle blob seam over the runtime's existing content-addressed store.
+pub struct StoreArtifactBlobPort {
+    store: Arc<ArtifactStore>,
+}
+
+impl StoreArtifactBlobPort {
+    #[must_use]
+    pub fn new(store: Arc<ArtifactStore>) -> Self {
+        Self { store }
+    }
+}
+
+impl ArtifactBlobPort for StoreArtifactBlobPort {
+    fn put(
+        &self,
+        bytes: Vec<u8>,
+        media_type: String,
+    ) -> futures::future::BoxFuture<'static, Result<ArtifactBlobRef, ArtifactBlobError>> {
+        let store = Arc::clone(&self.store);
+        Box::pin(async move {
+            if media_type.trim().is_empty() {
+                return Err(ArtifactBlobError::Invalid(
+                    "artifact media_type must not be empty".into(),
+                ));
+            }
+            tokio::task::spawn_blocking(move || store.put(&bytes, media_type))
+                .await
+                .map_err(|error| ArtifactBlobError::Io(format!("artifact put task: {error}")))?
+                .map_err(|error| ArtifactBlobError::Io(error.to_string()))
+                .map(|artifact| ArtifactBlobRef {
+                    artifact: kian_superagent::job::artifact::ArtifactBlobMetadata {
+                        id: artifact.id,
+                        size: artifact.size,
+                        media_type: artifact.media_type,
+                    },
+                })
+        })
+    }
+
+    fn stat(
+        &self,
+        id: String,
+    ) -> futures::future::BoxFuture<'static, Result<Option<ArtifactBlobStat>, ArtifactBlobError>>
+    {
+        let store = Arc::clone(&self.store);
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || store.stat(&id))
+                .await
+                .map_err(|error| ArtifactBlobError::Io(format!("artifact stat task: {error}")))?
+                .map_err(|error| ArtifactBlobError::Io(error.to_string()))
+                .map(|metadata| {
+                    metadata.map(|metadata| ArtifactBlobStat {
+                        id: metadata.id,
+                        size: metadata.size,
+                    })
+                })
+        })
+    }
+
+    fn read(
+        &self,
+        id: String,
+    ) -> futures::future::BoxFuture<'static, Result<Option<Vec<u8>>, ArtifactBlobError>> {
+        let store = Arc::clone(&self.store);
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || store.get(&id))
+                .await
+                .map_err(|error| ArtifactBlobError::Io(format!("artifact read task: {error}")))?
+                .map_err(|error| ArtifactBlobError::Io(error.to_string()))
+        })
+    }
+}
 
 /// The `artifact_read` tool: a bounded, offset-addressable read of one
 /// spilled tool result.
@@ -720,6 +796,49 @@ mod tests {
         assert_eq!(
             infer_media_type(std::path::Path::new("clip")),
             "application/octet-stream"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bundle_blob_port_round_trips_through_spawn_blocking_store_calls() {
+        let dir = temp_dir();
+        let port = StoreArtifactBlobPort::new(Arc::new(
+            ArtifactStore::open(&dir).expect("open artifact store"),
+        ));
+        let bytes = vec![0, 255, 1, 2, 3, 4];
+        let blob = port
+            .put(bytes.clone(), "application/octet-stream".into())
+            .await
+            .expect("put through port");
+        assert_eq!(
+            blob.artifact.media_type,
+            "application/octet-stream".to_string()
+        );
+        assert_eq!(blob.artifact.size, bytes.len() as u64);
+        assert_eq!(
+            port.stat(blob.artifact.id.clone())
+                .await
+                .expect("stat")
+                .expect("present")
+                .size,
+            bytes.len() as u64
+        );
+        assert_eq!(
+            port.read(blob.artifact.id).await.expect("read"),
+            Some(bytes)
+        );
+        assert!(
+            port.read("0".repeat(64)).await.expect("missing").is_none(),
+            "absence is None"
+        );
+        assert!(
+            port.read("../escape".into()).await.is_err(),
+            "invalid ids are typed errors"
+        );
+        assert!(
+            port.put(b"x".to_vec(), " ".into()).await.is_err(),
+            "empty media types never produce a blob ref"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

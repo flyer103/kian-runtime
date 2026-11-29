@@ -205,11 +205,23 @@ const PRODUCER_FILES: &[ProducerFile] = &[
         admits: 2,
     },
     ProducerFile {
-        // The alert sink: a failed run admits one alert run's first row through
-        // `AlertPort` (JOB-MODEL §13.3). An alert is an internal producer of the
-        // completion class, so it bypasses `admit/pre` by the §3.4.3 matrix.
-        file: "kian-cli/src/job_runtime.rs",
+        // The EventStore adapter of the shared job-plan admission primitive
+        // writes the run's first durable input row (JOB-MODEL §5.2 rule 10,
+        // ADR-090). A job run is an internal producer (PLUGIN-SPEC §3.4.3),
+        // the same class as the job-run inbox writer in `superagent.rs`, so
+        // it bypasses `admit/pre` by the same matrix.
+        file: "kian-cli/src/job_config.rs",
         admits: 1,
+    },
+    ProducerFile {
+        // Two internal producers: the alert sink admits one alert run's first
+        // row through `AlertPort` (JOB-MODEL §13.3), and the child-cancel port
+        // admits the parent's terminal control row into the child inbox
+        // (JOB-MODEL §8.7, ADR-091) without the child consulting `admit/pre`.
+        // Both are internal producers, so they bypass `admit/pre` by the
+        // §3.4.3 matrix.
+        file: "kian-cli/src/job_runtime.rs",
+        admits: 2,
     },
     ProducerFile {
         // Scripted replay re-admits a recorded episode's input rows into a
@@ -244,8 +256,21 @@ const PRODUCER_FILES: &[ProducerFile] = &[
         admits: 1,
     },
     ProducerFile {
+        // The job trigger coordinator's call into its bundle-owned
+        // `TriggerRunPort`; the port implementation performs the shared
+        // admission, and this call carries the canonical occurrence identity
+        // (JOB-MODEL §2.1, ADR-094). It is not a second producer.
+        file: "kian-superagent/src/job/trigger.rs",
+        admits: 1,
+    },
+    ProducerFile {
+        // Four pre-existing Router writers, plus the shared job-plan admission
+        // primitive's store write (JOB-MODEL §5.2 rule 10, ADR-090) and the
+        // Router `run_job` tool's call into that primitive. Job runs are
+        // internal producers (PLUGIN-SPEC §3.4.3), so neither consults
+        // `admit/pre`.
         file: "kian-superagent/src/router.rs",
-        admits: 4,
+        admits: 6,
     },
     ProducerFile {
         file: "kian-superagent/src/subscriptions.rs",

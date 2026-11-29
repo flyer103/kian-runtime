@@ -66,6 +66,8 @@ async fn inspect_reports_pending_control_inputs_from_the_inbox() {
         requested_by: Some("ops".into()),
         requested_at_ms: 1_762_000_000_000,
         target_epoch: Some(1),
+        terminal: false,
+        cause: None,
     };
     store
         .admit(InputRow {

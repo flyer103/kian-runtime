@@ -1,4 +1,4 @@
-//! `kian job list | status | run | cancel` (JOB-MODEL §15.3).
+//! `kian job list | status | run | resume | cancel` (JOB-MODEL §15.3).
 //!
 //! The operator surface over runs. A run is an ordinary session, so every
 //! read here is the same read the runtime does: rebuild the stream, derive
@@ -12,13 +12,16 @@
 
 use std::path::{Path, PathBuf};
 
-use kian_core::model::InputRow;
+use kian_core::control::{EffectAssumption, EffectAssumptionIntent};
+use kian_core::model::{InputRow, SessionId};
 use kian_store::EventStore;
 use kian_superagent::job::{outcome::RunOutcome, plan, status};
 use serde_json::{Value, json};
 
+use crate::cost::{JobCost, JobCostProjection};
+
 #[path = "job_status.rs"]
-mod job_status;
+pub(crate) mod job_status;
 
 /// The cancel row's content. The conductor treats a promoted row whose
 /// content is this word as a cancel request (§5.4); any other message is an
@@ -70,6 +73,26 @@ pub enum JobCommand {
         /// Machine-readable output.
         json: bool,
     },
+    /// `kian job run <job> --plan <file> [...]`
+    RunInline {
+        /// The requested job id.
+        job: String,
+        /// One operator-authored YAML/JSON plan file.
+        plan: PathBuf,
+        /// The slot token; defaults to a fresh `manual:<token>`.
+        slot: Option<String>,
+        /// The evidence pack a self-dev plan admits as its symptom (4.1).
+        pack: Option<PathBuf>,
+        /// The base commit, when the pack was taken outside a git checkout.
+        base: Option<String>,
+        /// Admit one run even when the consecutive-failure breaker is open
+        /// (10.2).
+        force: bool,
+        /// The serve config.
+        config: PathBuf,
+        /// Machine-readable output.
+        json: bool,
+    },
     /// `kian job cancel <run> [--config <path>] [--json]`
     Cancel {
         /// The run id.
@@ -77,6 +100,15 @@ pub enum JobCommand {
         /// The serve config.
         config: PathBuf,
         /// Machine-readable output.
+        json: bool,
+    },
+    Resume {
+        run: String,
+        step: String,
+        assume_no_effect: bool,
+        reason: String,
+        requested_by: Option<String>,
+        config: PathBuf,
         json: bool,
     },
 }
@@ -131,7 +163,7 @@ pub fn run(args: &[String]) -> Result<String, JobCliError> {
 pub fn parse_args(args: &[String]) -> Result<JobCommand, JobCliError> {
     let Some((subcommand, rest)) = args.split_first() else {
         return Err(usage(
-            "kian job <list|status|run|cancel> ... (see kian --help)",
+            "kian job <list|status|run|resume|cancel> ... (see kian --help)",
         ));
     };
     match subcommand.as_str() {
@@ -145,12 +177,13 @@ pub fn parse_args(args: &[String]) -> Result<JobCommand, JobCliError> {
             })
         }
         "run" => run_args(rest),
+        "resume" => resume_args(rest),
         "cancel" => {
             let (run, config, json) = positional_and_flags(rest, "cancel")?;
             Ok(JobCommand::Cancel { run, config, json })
         }
         other => Err(usage(format!(
-            "unknown job subcommand {other} (list|status|run|cancel)"
+            "unknown job subcommand {other} (list|status|run|resume|cancel)"
         ))),
     }
 }
@@ -171,6 +204,7 @@ fn list_args(rest: &[String]) -> Result<JobCommand, JobCliError> {
 
 fn run_args(rest: &[String]) -> Result<JobCommand, JobCliError> {
     let mut job: Option<String> = None;
+    let mut plan: Option<PathBuf> = None;
     let mut slot: Option<String> = None;
     let mut pack: Option<PathBuf> = None;
     let mut base: Option<String> = None;
@@ -180,6 +214,14 @@ fn run_args(rest: &[String]) -> Result<JobCommand, JobCliError> {
     let mut iter = rest.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
+            "--plan" => {
+                if plan
+                    .replace(PathBuf::from(next_value(&mut iter, "--plan")?))
+                    .is_some()
+                {
+                    return Err(usage("job run accepts --plan once"));
+                }
+            }
             "--slot" => slot = Some(next_value(&mut iter, "--slot")?.to_string()),
             "--pack" => pack = Some(PathBuf::from(next_value(&mut iter, "--pack")?)),
             "--base" => base = Some(next_value(&mut iter, "--base")?.to_string()),
@@ -199,12 +241,95 @@ fn run_args(rest: &[String]) -> Result<JobCommand, JobCliError> {
     let Some(job) = job else {
         return Err(usage("job run requires a job id"));
     };
-    Ok(JobCommand::Run {
-        job,
-        slot,
-        pack,
-        base,
-        force,
+    if let Some(plan) = plan {
+        Ok(JobCommand::RunInline {
+            job,
+            plan,
+            slot,
+            pack,
+            base,
+            force,
+            config,
+            json,
+        })
+    } else {
+        Ok(JobCommand::Run {
+            job,
+            slot,
+            pack,
+            base,
+            force,
+            config,
+            json,
+        })
+    }
+}
+
+fn resume_args(rest: &[String]) -> Result<JobCommand, JobCliError> {
+    let mut run: Option<String> = None;
+    let mut step: Option<String> = None;
+    let mut assume_no_effect = false;
+    let mut reason: Option<String> = None;
+    let mut requested_by: Option<String> = None;
+    let mut config = default_config();
+    let mut json = false;
+    let mut iter = rest.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--step" => {
+                let value = next_value(&mut iter, "--step")?;
+                if value.trim().is_empty() || step.replace(value.to_string()).is_some() {
+                    return Err(usage("job resume needs exactly one non-empty --step"));
+                }
+            }
+            "--assume-no-effect" => {
+                if assume_no_effect {
+                    return Err(usage("job resume accepts --assume-no-effect once"));
+                }
+                assume_no_effect = true;
+            }
+            "--reason" => {
+                let value = next_value(&mut iter, "--reason")?;
+                if value.trim().is_empty() || reason.replace(value.to_string()).is_some() {
+                    return Err(usage("job resume needs exactly one non-empty --reason"));
+                }
+            }
+            "--requested-by" => {
+                let value = next_value(&mut iter, "--requested-by")?;
+                if value.trim().is_empty() || requested_by.replace(value.to_string()).is_some() {
+                    return Err(usage("job resume accepts one non-empty --requested-by"));
+                }
+            }
+            "--config" => config = PathBuf::from(next_value(&mut iter, "--config")?),
+            "--json" => json = true,
+            other if other.starts_with("--") => {
+                return Err(usage(format!("unknown job resume option {other}")));
+            }
+            other => {
+                if run.replace(other.to_string()).is_some() {
+                    return Err(usage("job resume takes exactly one run id"));
+                }
+            }
+        }
+    }
+    let Some(run) = run else {
+        return Err(usage("job resume requires a canonical run id"));
+    };
+    let Some(step) = step else {
+        return Err(usage("job resume requires --step"));
+    };
+    if !assume_no_effect {
+        return Err(usage("job resume requires --assume-no-effect"));
+    }
+    let Some(reason) = reason else {
+        return Err(usage("job resume requires --reason"));
+    };
+    Ok(JobCommand::Resume {
+        run,
+        step,
+        assume_no_effect,
+        reason,
+        requested_by,
         config,
         json,
     })
@@ -273,6 +398,29 @@ pub async fn execute(command: &JobCommand) -> Result<String, JobCliError> {
         } => {
             run_job(
                 job,
+                None,
+                slot.as_deref(),
+                config,
+                *json,
+                pack.as_deref(),
+                base.as_deref(),
+                *force,
+            )
+            .await
+        }
+        JobCommand::RunInline {
+            job,
+            plan,
+            slot,
+            pack,
+            base,
+            force,
+            config,
+            json,
+        } => {
+            run_job(
+                job,
+                Some(plan),
                 slot.as_deref(),
                 config,
                 *json,
@@ -285,6 +433,25 @@ pub async fn execute(command: &JobCommand) -> Result<String, JobCliError> {
         JobCommand::Cancel { run, config, json } => {
             cancel(run, config, *json).await.map_err(refused)
         }
+        JobCommand::Resume {
+            run,
+            step,
+            assume_no_effect,
+            reason,
+            requested_by,
+            config,
+            json,
+        } => resume(
+            run,
+            step,
+            *assume_no_effect,
+            reason,
+            requested_by.as_deref(),
+            config,
+            *json,
+        )
+        .await
+        .map_err(refused),
     }
 }
 
@@ -402,12 +569,13 @@ fn crockford_base32(bytes: &[u8; 16]) -> String {
     symbols
 }
 
-/// `{job}@{slot}` into its two halves. A token without `@` is not a run id;
-/// a token with more than one is malformed rather than guessed.
+/// `{job}@{slot}` into its two halves. The first `@` is the separator;
+/// slots may contain further `@` characters (alert slots embed the failed
+/// run id).
 #[must_use]
 pub fn split_run_id(raw: &str) -> Option<(&str, &str)> {
     let (job, slot) = raw.split_once('@')?;
-    if job.is_empty() || slot.is_empty() || slot.contains('@') {
+    if job.is_empty() || slot.is_empty() {
         return None;
     }
     Some((job, slot))
@@ -511,75 +679,30 @@ fn job_json(
 
 async fn status_command(target: &str, path: &Path, json_output: bool) -> Result<String, String> {
     let config = load_config(path)?;
+    let price_book = config
+        .price_book()
+        .map_err(|error| format!("config: {error}"))?;
+    let price_book = price_book.has_prices().then_some(&price_book);
     let (_schedules, catalog) = resolved(&config)?;
-    if let Some((job, slot)) = split_run_id(target) {
-        let session = plan::run_session(job, slot);
+    if split_run_id(target).is_some() {
         let store = open_store(&config, true).await?;
-        let events = store
-            .rebuild(session)
-            .await
-            .map_err(|error| format!("run {target}: {error}"))?;
-        // A run row is durable before any drain consumes it, so a fresh run
-        // has no stream and therefore no marker to read. The row's key is
-        // the proof of admission: without it the run id names nothing
-        // (§15.1).
-        let pending_row = if events.is_empty() {
-            let run = plan::run_id(job, slot);
-            let key = plan::run_input_key(&run);
-            let rows = store
-                .input_rows(session)
-                .await
-                .map_err(|error| format!("run {target}: {error}"))?;
-            rows.into_iter()
-                .find(|row| row.idempotency_key.as_deref() == Some(key.as_str()))
-        } else {
-            None
-        };
+        let status = job_status::read_status(&store, target, price_book).await;
         store.close().await;
-        if events.is_empty() {
-            let Some(row) = pending_row else {
-                return Err(format!(
-                    "run {target} was never admitted: no inbox row carries its key                      (kian job run {job} admits one)"
-                ));
-            };
-            let Some(marker_value) = row.payload.get(status::JOB_KEY) else {
-                return Err(format!(
-                    "run {target} carries no job marker: it is not a job run (session {})",
-                    session.0
-                ));
-            };
-            let marker = status::parse_marker(marker_value)
-                .map_err(|error| format!("run {target} carries an invalid job marker: {error}"))?;
-            if marker.run_id != target || marker.job_id != job || marker.slot != slot {
-                return Err(run_identity_conflict(target, session));
-            }
-            let plan_source = marker_value
-                .get("plan_source")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let plan_author = marker_value
-                .get("plan_author")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let view = status::pending_view(&marker, plan_source, plan_author, row.admitted_at);
-            if json_output {
-                let mut value = view_json(&view);
-                value["note"] = json!(MANUAL_NOTE);
-                return serde_json::to_string_pretty(&value).map_err(|error| error.to_string());
-            }
-            return Ok(format!("{}\nnote={MANUAL_NOTE}\n", status::render(&view)));
-        }
-        let Some(view) = status::view(&events) else {
-            return Err(format!(
-                "run {target} carries no job marker: it is not a job run (session {})",
-                session.0
-            ));
-        };
+        let status = status.map_err(|error| error.to_string())?;
         if json_output {
-            return serde_json::to_string_pretty(&view_json(&view))
-                .map_err(|error| error.to_string());
+            let mut value = view_json(&status.view, &status.cost);
+            if status.pending() {
+                value["note"] = json!(MANUAL_NOTE);
+            }
+            return serde_json::to_string_pretty(&value).map_err(|error| error.to_string());
         }
-        return Ok(status::render(&view));
+        if status.pending() {
+            return Ok(format!(
+                "{}\nnote={MANUAL_NOTE}\n",
+                status::render(&status.view)
+            ));
+        }
+        return Ok(status::render(&status.view));
     }
     let Some(job) = catalog.job(target) else {
         return Err(unknown_job(&catalog, target));
@@ -597,65 +720,14 @@ async fn status_command(target: &str, path: &Path, json_output: bool) -> Result<
         }
         return Ok(format!("job={}\nstatus=no_runs\n", job.id));
     };
-    let session = entry.session;
-    let events = store
-        .rebuild(session)
-        .await
-        .map_err(|error| format!("run {}: {error}", entry.run_id))?;
-    let pending = if events.is_empty() {
-        let rows = store
-            .input_rows(session)
-            .await
-            .map_err(|error| format!("run {}: {error}", entry.run_id))?;
-        let key = plan::run_input_key(&entry.run_id);
-        let row = rows
-            .into_iter()
-            .find(|row| row.idempotency_key.as_deref() == Some(key.as_str()))
-            .ok_or_else(|| format!("run {} was never admitted", entry.run_id))?;
-        let marker_value = row.payload.get(status::JOB_KEY).ok_or_else(|| {
-            format!(
-                "run {} carries no job marker (session {})",
-                entry.run_id, session.0
-            )
-        })?;
-        let marker = status::parse_marker(marker_value).map_err(|error| {
-            format!(
-                "run {} carries an invalid job marker: {error}",
-                entry.run_id
-            )
-        })?;
-        let plan_source = marker_value
-            .get("plan_source")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let plan_author = marker_value
-            .get("plan_author")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        Some(status::pending_view(
-            &marker,
-            plan_source,
-            plan_author,
-            row.admitted_at,
-        ))
-    } else {
-        None
-    };
+    let status = job_status::read_status(&store, &entry.run_id, price_book).await;
     store.close().await;
-    let view = if let Some(view) = pending {
-        view
-    } else if let Some(view) = status::view(&events) {
-        view
-    } else {
-        return Err(format!(
-            "run {} carries no valid job marker (session {})",
-            entry.run_id, session.0
-        ));
-    };
+    let status = status.map_err(|error| error.to_string())?;
     if json_output {
-        return serde_json::to_string_pretty(&view_json(&view)).map_err(|error| error.to_string());
+        return serde_json::to_string_pretty(&view_json(&status.view, &status.cost))
+            .map_err(|error| error.to_string());
     }
-    Ok(status::render(&view))
+    Ok(status::render(&status.view))
 }
 
 fn unknown_job(catalog: &crate::job_config::JobCatalog, target: &str) -> String {
@@ -671,7 +743,7 @@ fn unknown_job(catalog: &crate::job_config::JobCatalog, target: &str) -> String 
     )
 }
 
-fn view_json(view: &status::RunView) -> Value {
+fn view_json(view: &status::RunView, cost: &JobCostProjection) -> Value {
     let mut object = serde_json::Map::new();
     object.insert("run_id".into(), json!(view.run_id));
     object.insert("job_id".into(), json!(view.job_id));
@@ -693,36 +765,77 @@ fn view_json(view: &status::RunView) -> Value {
     );
     object.insert("started_ms".into(), json!(view.started_ms));
     object.insert("ended_ms".into(), json!(view.ended_ms));
+    object.insert("cost".into(), job_cost_json(&cost.run));
     object.insert(
         "steps".into(),
         json!(
             view.steps
                 .iter()
-                .map(|step| json!({
-                    "id": step.id,
-                    "action": step.action,
-                    "state": step.state.as_str(),
-                    "next_due_ms": step.next_due_ms,
-                    "gate": step.gate,
-                    "checks": step.checks,
-                    "attempts": step.attempts.iter().map(|attempt| json!({
-                        "attempt": attempt.attempt,
-                        "worker": attempt.worker,
-                        "started_ms": attempt.started_ms,
-                        "ended_ms": attempt.ended_ms,
-                        "outcome": attempt.outcome.as_ref().map(|outcome| outcome.as_str()),
-                        "gate": attempt.gate,
-                        "checks": attempt.checks,
-                    })).collect::<Vec<Value>>(),
-                }))
+                .map(|step| {
+                    let step_cost = &cost.steps[&step.id];
+                    json!({
+                        "id": step.id,
+                        "action": step.action,
+                        "state": step.state.as_str(),
+                        "next_due_ms": step.next_due_ms,
+                        "gate": step.gate,
+                        "checks": step.checks,
+                        "cost": job_cost_json(step_cost),
+                        "attempts": step.attempts.iter().map(|attempt| {
+                            let key = (step.id.clone(), attempt.attempt);
+                            json!({
+                                "attempt": attempt.attempt,
+                                "worker": attempt.worker,
+                                "started_ms": attempt.started_ms,
+                                "ended_ms": attempt.ended_ms,
+                                "outcome": attempt.outcome.as_ref().map(|outcome| outcome.as_str()),
+                                "gate": attempt.gate,
+                                "checks": attempt.checks,
+                                "cost": job_cost_json(&cost.attempts[&key]),
+                            })
+                        }).collect::<Vec<Value>>(),
+                    })
+                })
                 .collect::<Vec<Value>>()
         ),
     );
     json!(object)
 }
 
+fn job_cost_json(cost: &JobCost) -> Value {
+    json!({
+        "basis": cost.basis,
+        "state": cost.state,
+        "as_of_ms": cost.as_of_ms,
+        "tokens": {
+            "input_tokens": cost.tokens.input_tokens,
+            "output_tokens": cost.tokens.output_tokens,
+            "cache_read_input_tokens": cost.tokens.cache_read_input_tokens,
+            "cache_miss_input_tokens": cost.tokens.cache_miss_input_tokens,
+            "cache_creation_input_tokens": cost.tokens.cache_creation_input_tokens,
+        },
+        "requests": {
+            "total": cost.requests.total,
+            "with_usage": cost.requests.with_usage,
+            "usage_unknown": cost.requests.usage_unknown,
+            "unpriced": cost.requests.unpriced,
+            "priced": cost.requests.priced,
+        },
+        "coverage": {
+            "usage": cost.coverage.usage,
+            "pricing": cost.coverage.pricing,
+        },
+        "priced_subtotal_micros": cost.priced_subtotal_micros,
+        "estimated_cost_micros": cost.estimated_cost_micros,
+        "currency": &cost.currency,
+        "price_book_available": cost.price_book_available,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_job(
     job_id: &str,
+    inline_plan: Option<&Path>,
     slot: Option<&str>,
     path: &Path,
     json_output: bool,
@@ -732,8 +845,21 @@ async fn run_job(
 ) -> Result<String, JobCliError> {
     let config = load_config(path).map_err(refused)?;
     let (_schedules, catalog) = resolved(&config).map_err(refused)?;
-    let Some(job) = catalog.job(job_id) else {
-        return Err(refused(unknown_job(&catalog, job_id)));
+    let (candidate, source, plan_path) = if let Some(plan_file) = inline_plan {
+        (
+            crate::job_config::read_inline_plan(plan_file).map_err(usage)?,
+            kian_superagent::router::JobPlanSource::Inline,
+            format!("--plan {}", plan_file.display()),
+        )
+    } else {
+        let Some(job) = catalog.job(job_id) else {
+            return Err(refused(unknown_job(&catalog, job_id)));
+        };
+        (
+            job.plan.frozen_json(),
+            kian_superagent::router::JobPlanSource::Config,
+            format!("superagent.jobs.jobs[{job_id}]"),
+        )
     };
     let slot = match slot {
         Some(slot) => slot.to_string(),
@@ -742,9 +868,27 @@ async fn run_job(
     if slot.trim().is_empty() {
         return Err(usage("--slot must be a non-empty token"));
     }
+    let channels = config
+        .superagent
+        .as_ref()
+        .map(|superagent| superagent.channels.clone())
+        .unwrap_or_default();
+    let context_check = crate::job_config::job_plan_context_check(channels);
+    let request = |selfdev: Option<Value>| kian_superagent::router::JobPlanAdmissionRequest {
+        candidate: candidate.clone(),
+        requested_job: job_id.to_string(),
+        slot: slot.clone(),
+        trigger: crate::job_config::TRIGGER_MANUAL.to_string(),
+        source: source.clone(),
+        selfdev,
+        path: plan_path.clone(),
+    };
+    let prepared =
+        kian_superagent::router::prepare_job_plan_admission(&request(None), context_check.as_ref())
+            .map_err(|error| usage(error.to_string()))?;
     // V24: a plan that declares the surface cannot be admitted without a
     // symptom, and a plan that declares nothing takes no pack (14).
-    let verified = match (job.plan.declares_surface(), pack) {
+    let verified = match (prepared.plan.declares_surface(), pack) {
         (true, Some(dir)) => {
             // V30: a base commit is a full commit, never an abbreviation.
             if let Some(base) = base
@@ -773,16 +917,11 @@ async fn run_job(
             None
         }
     };
-    let session = plan::run_session(job_id, &slot);
-    let run = plan::run_id(job_id, &slot);
-    let content =
-        crate::job_config::admission_content(job_id, &slot, crate::job_config::TRIGGER_MANUAL);
-    let key = plan::run_input_key(&run);
     let store = open_store(&config, false).await.map_err(refused)?;
     // (10.2) the breaker is a trigger rule: it reads the last N settled runs
     // of this job through the operator projection and refuses before any row
     // exists, so an open circuit writes nothing.
-    let streak = job.plan.limits.consecutive_failures;
+    let streak = prepared.plan.limits.consecutive_failures;
     let circuit_open = if streak > 0 {
         match recent_run_outcomes(&store, job_id, streak).await {
             Ok(recent) => breaker_tripped(&recent, streak),
@@ -809,37 +948,22 @@ async fn run_job(
         }
         value
     });
-    let marker = status::marker_payload_with_selfdev(
-        job_id,
-        &slot,
-        crate::job_config::TRIGGER_MANUAL,
-        &job.plan,
-        selfdev,
-    );
-    if let Err(error) = ensure_run_identity(&store, session, &run, &marker).await {
-        store.close().await;
-        return Err(refused(error));
-    }
-    let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
-    let admitted = store
-        .admit(InputRow {
-            id: uuid::Uuid::new_v4(),
-            session,
-            payload: json!({"content": content, "job": marker}),
-            admitted_at: now,
-            eligible_at: now,
-            idempotency_key: Some(key),
-        })
-        .await
-        .map_err(|error| refused(format!("admit run {run}: {error}")))?;
+    let admission_store = crate::job_config::StoreJobAdmission::new(store.clone(), None);
+    let admitted = kian_superagent::router::admit_job_plan(
+        admission_store.as_ref(),
+        request(selfdev),
+        context_check.as_ref(),
+    )
+    .await
+    .map_err(|error| refused(error.to_string()))?;
     store.close().await;
     if json_output {
         return serde_json::to_string_pretty(&json!({
-            "run_id": run,
+            "run_id": admitted.run_id,
             "job_id": job_id,
             "slot": slot,
-            "session": session.0.to_string(),
-            "plan_digest": job.digest,
+            "session": admitted.session.0.to_string(),
+            "plan_digest": admitted.plan_digest,
             "state": "admitted",
             "deduplicated": admitted.deduplicated,
             "note": MANUAL_NOTE,
@@ -848,50 +972,12 @@ async fn run_job(
     }
     Ok(format!(
         "run={run}\njob={}\nslot={slot}\nsession={}\nplan={}\nstate=admitted\ndeduplicated={}\nnote={MANUAL_NOTE}\n",
-        job.id, session.0, job.digest, admitted.deduplicated
+        job_id,
+        admitted.session.0,
+        admitted.plan_digest,
+        admitted.deduplicated,
+        run = admitted.run_id,
     ))
-}
-
-async fn ensure_run_identity(
-    store: &EventStore,
-    session: kian_core::model::SessionId,
-    run: &str,
-    expected: &Value,
-) -> Result<(), String> {
-    let expected = status::parse_marker(expected)
-        .map_err(|error| format!("invalid admitted marker for {run}: {error}"))?;
-    let events = store
-        .rebuild(session)
-        .await
-        .map_err(|error| format!("run identity read {run}: {error}"))?;
-    if !events.is_empty() {
-        return match status::marker(&events) {
-            Some(Ok(found)) if found.same_frozen_identity(&expected) => Ok(()),
-            Some(Ok(_)) => Err(run_identity_conflict(run, session)),
-            Some(Err(error)) => Err(format!(
-                "run_identity_conflict: {run} carries an invalid marker: {error}"
-            )),
-            None => Err(run_identity_conflict(run, session)),
-        };
-    }
-    let rows = store
-        .input_rows(session)
-        .await
-        .map_err(|error| format!("run identity inbox read {run}: {error}"))?;
-    let Some(row) = rows.first() else {
-        return Ok(());
-    };
-    let Some(marker) = row.payload.get(status::JOB_KEY) else {
-        return Err(run_identity_conflict(run, session));
-    };
-    let found = status::parse_marker(marker).map_err(|error| {
-        format!("run_identity_conflict: {run} carries an invalid marker: {error}")
-    })?;
-    if found.same_frozen_identity(&expected) {
-        Ok(())
-    } else {
-        Err(run_identity_conflict(run, session))
-    }
 }
 
 /// The frozen selfdev value an admitted row carries (4.2), built from facts
@@ -1077,7 +1163,7 @@ async fn cancel(run: &str, path: &Path, json_output: bool) -> Result<String, Str
             payload,
             admitted_at: now,
             eligible_at: now,
-            idempotency_key: Some(format!("kian job:cancel:{run}")),
+            idempotency_key: Some(format!("kian:job:cancel:{run}")),
         })
         .await
     {
@@ -1109,6 +1195,263 @@ async fn cancel(run: &str, path: &Path, json_output: bool) -> Result<String, Str
         "run={run}\nsession={}\nstate=cancel_requested\ndeduplicated={}\nnote={CANCEL_NOTE}\n",
         session.0, admitted.deduplicated
     ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resume(
+    run: &str,
+    step: &str,
+    assume_no_effect: bool,
+    reason: &str,
+    requested_by: Option<&str>,
+    path: &Path,
+    json_output: bool,
+) -> Result<String, String> {
+    if !assume_no_effect {
+        return Err("job resume requires the explicit --assume-no-effect assertion".to_string());
+    }
+    let Some((job, slot)) = split_run_id(run) else {
+        return Err(format!("{run} is not a run id (expected <job>@<slot>)"));
+    };
+    let session = plan::run_session(job, slot);
+    let config = load_config(path)?;
+    let store = open_store(&config, false).await?;
+    let events = store
+        .rebuild(session)
+        .await
+        .map_err(|error| format!("run {run}: {error}"))?;
+    if events.is_empty() {
+        store.close().await;
+        return Ok(resume_output(
+            run,
+            session,
+            step,
+            None,
+            "refused",
+            Some("not_admitted"),
+            false,
+            json_output,
+        ));
+    }
+    let marker = match status::marker(&events) {
+        Some(Ok(marker)) => marker,
+        Some(Err(_error)) => {
+            store.close().await;
+            return Ok(resume_output(
+                run,
+                session,
+                step,
+                None,
+                "refused",
+                Some(if status::run_verdict(&events).is_some() {
+                    "already_settled"
+                } else {
+                    "invalid_frozen_marker"
+                }),
+                false,
+                json_output,
+            ));
+        }
+        None => {
+            store.close().await;
+            return Ok(resume_output(
+                run,
+                session,
+                step,
+                None,
+                "refused",
+                Some("not_a_job_run"),
+                false,
+                json_output,
+            ));
+        }
+    };
+    if marker.run_id != run || marker.job_id != job || marker.slot != slot {
+        store.close().await;
+        return Ok(resume_output(
+            run,
+            session,
+            step,
+            None,
+            "refused",
+            Some("invalid_run_id"),
+            false,
+            json_output,
+        ));
+    }
+    if status::run_verdict(&events).is_some() {
+        store.close().await;
+        return Ok(resume_output(
+            run,
+            session,
+            step,
+            None,
+            "refused",
+            Some("already_settled"),
+            false,
+            json_output,
+        ));
+    }
+    let hold = match status::holding_effect_attempt(&marker.plan, &events, step) {
+        Ok(hold) => hold,
+        Err(refusal) => {
+            store.close().await;
+            return Ok(resume_output(
+                run,
+                session,
+                step,
+                None,
+                if refusal == status::ResumeRefusal::AlreadyResumed {
+                    "already_resumed"
+                } else {
+                    "refused"
+                },
+                Some(refusal.reason()),
+                false,
+                json_output,
+            ));
+        }
+    };
+    let child_end = match status::dispatches(&events)
+        .into_iter()
+        .find(|record| record.step == step && record.attempt == hold.prior_attempt)
+    {
+        Some(record) => store.rebuild(record.child).await.ok().and_then(|child| {
+            child.iter().rev().find_map(|event| match event.kind {
+                kian_core::events::EventKind::SessionEnded { reason } => Some(reason),
+                _ => None,
+            })
+        }),
+        None => None,
+    };
+    let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+    match status::validate_effect_assumption(
+        &marker.plan,
+        &events,
+        step,
+        hold.prior_attempt,
+        now,
+        child_end,
+    ) {
+        Ok(hold) => {
+            let intent = EffectAssumptionIntent {
+                run: session,
+                step: step.to_string(),
+                prior_attempt: hold.prior_attempt,
+                assumed: EffectAssumption::NoEffect,
+                reason: reason.to_string(),
+                requested_by: requested_by.map(str::to_string),
+                requested_at_ms: now,
+            };
+            let key = EffectAssumptionIntent::idempotency_key(
+                &session,
+                &intent.step,
+                intent.prior_attempt,
+            );
+            let admitted = store
+                .admit(InputRow {
+                    id: uuid::Uuid::new_v4(),
+                    session,
+                    payload: intent.envelope(),
+                    admitted_at: now,
+                    eligible_at: now,
+                    idempotency_key: Some(key),
+                })
+                .await;
+            let admitted = match admitted {
+                Ok(admitted) => admitted,
+                Err(kian_store::InboxError::SessionTerminal { .. }) => {
+                    store.close().await;
+                    return Ok(resume_output(
+                        run,
+                        session,
+                        step,
+                        Some(hold.prior_attempt),
+                        "refused",
+                        Some("already_settled"),
+                        false,
+                        json_output,
+                    ));
+                }
+                Err(error) => {
+                    store.close().await;
+                    return Err(format!("resume run {run}: {error}"));
+                }
+            };
+            if !admitted.deduplicated
+                && let Err(error) = store.notify_wake(session).await
+            {
+                tracing::warn!(
+                    session = %session.0,
+                    error = %error,
+                    "job resume wake notification failed (advisory)"
+                );
+            }
+            store.close().await;
+            Ok(resume_output(
+                run,
+                session,
+                step,
+                Some(hold.prior_attempt),
+                if admitted.deduplicated {
+                    "already_resumed"
+                } else {
+                    "accepted"
+                },
+                (!admitted.deduplicated).then_some("accepted"),
+                admitted.deduplicated,
+                json_output,
+            ))
+        }
+        Err(refusal) => {
+            store.close().await;
+            Ok(resume_output(
+                run,
+                session,
+                step,
+                Some(hold.prior_attempt),
+                if refusal == status::ResumeRefusal::AlreadyResumed {
+                    "already_resumed"
+                } else {
+                    "refused"
+                },
+                Some(refusal.reason()),
+                false,
+                json_output,
+            ))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resume_output(
+    run: &str,
+    session: SessionId,
+    step: &str,
+    prior_attempt: Option<u32>,
+    state: &str,
+    reason: Option<&str>,
+    deduplicated: bool,
+    json_output: bool,
+) -> String {
+    if json_output {
+        return serde_json::to_string_pretty(&json!({
+            "run_id": run,
+            "session": session.0.to_string(),
+            "step": step,
+            "prior_attempt": prior_attempt,
+            "state": state,
+            "reason": reason,
+            "deduplicated": deduplicated,
+        }))
+        .expect("resume output serializes");
+    }
+    format!(
+        "run={run}\nsession={}\nstep={step}\nprior_attempt={}\nstate={state}\nreason={}\ndeduplicated={deduplicated}\n",
+        session.0,
+        prior_attempt.map_or_else(|| "-".to_string(), |attempt| attempt.to_string()),
+        reason.unwrap_or("-"),
+    )
 }
 
 fn terminal_run_outcome(events: &[kian_core::events::Event]) -> Option<RunOutcome> {
@@ -1157,6 +1500,9 @@ fn run_identity_conflict(run: &str, session: kian_core::model::SessionId) -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kian_core::events::{Event, EventKind, SCHEMA_VERSION};
+    use kian_core::model::Epoch;
+    use kian_store::AppendGuard;
 
     fn trigger_of_slot(slot: &str) -> &'static str {
         if slot.starts_with("manual:") {
@@ -1258,6 +1604,7 @@ superagent:
         plan:
           - id: fetch
             prompt: "fetch the news"
+            effect: "write"
             requires: ["net.unrestricted"]
             produces:
               name: raw
@@ -1309,6 +1656,86 @@ superagent:
         let temp = Temp::new(name);
         let config = write_config(temp.path(), &temp.path().join("events.sqlite"));
         (temp, config)
+    }
+
+    async fn seed_effect_hold(config: &Path) -> kian_core::model::SessionId {
+        let serve = load_config(config).expect("the fixture config");
+        let catalog = resolved(&serve).expect("resolved jobs").1;
+        let plan = catalog.job("digest").expect("digest").plan.clone();
+        let run = plan::run_id("digest", "manual:TEST");
+        let session = plan::run_session("digest", "manual:TEST");
+        let store = open_store(&serve, false).await.expect("store");
+        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+        let events = [
+            (
+                EventKind::InputAdmitted,
+                json!({
+                    "role": "user",
+                    "content": "run the digest",
+                    "job": status::marker_payload("digest", "manual:TEST", "manual", &plan),
+                }),
+            ),
+            (
+                EventKind::ThreadStarted,
+                json!({
+                    "thread_id": uuid::Uuid::from_u128(100).to_string(),
+                    "parent": session.0.to_string(),
+                    "worker": uuid::Uuid::from_u128(200).to_string(),
+                    "pinned_version": 7,
+                    "task": {"role": "user", "content": "task"},
+                    "exec_worker": "worker",
+                    "job": {"step": "fetch", "attempt": 1},
+                }),
+            ),
+            (
+                EventKind::EvidenceVerdict,
+                json!({
+                    "gate": "step:fetch",
+                    "passed": false,
+                    "checks": [{
+                        "name": "effect_gate",
+                        "passed": false,
+                        "detail": "tool/call observed"
+                    }],
+                    "attempt": 0,
+                    "job": {
+                        "run": run,
+                        "step": "fetch",
+                        "attempt": 1,
+                        "outcome": "needs_operator"
+                    }
+                }),
+            ),
+            (
+                EventKind::SessionEnded {
+                    reason: kian_core::events::EndReason::Failed,
+                },
+                json!({}),
+            ),
+        ];
+        for (seq, (kind, bytes)) in events.into_iter().enumerate() {
+            store
+                .append(
+                    session,
+                    Event {
+                        seq: seq as u64 + 1,
+                        session,
+                        epoch: Epoch(1),
+                        ts: now,
+                        kind,
+                        bytes,
+                        version: SCHEMA_VERSION,
+                    },
+                    AppendGuard {
+                        epoch: Epoch(1),
+                        expected_seq: seq as u64 + 1,
+                    },
+                )
+                .await
+                .expect("seed event");
+        }
+        store.close().await;
+        session
     }
 
     fn config_arg(config: &Path) -> String {
@@ -1418,6 +1845,229 @@ superagent:
     }
 
     #[test]
+    fn parse_run_accepts_one_inline_plan_file() {
+        assert_eq!(
+            parse_args(&[
+                "run".to_string(),
+                "adhoc".to_string(),
+                "--plan".to_string(),
+                "/tmp/plan.yaml".to_string(),
+                "--slot".to_string(),
+                "manual:INLINE".to_string(),
+            ])
+            .expect("run with an inline plan"),
+            JobCommand::RunInline {
+                job: "adhoc".to_string(),
+                plan: PathBuf::from("/tmp/plan.yaml"),
+                slot: Some("manual:INLINE".to_string()),
+                pack: None,
+                base: None,
+                force: false,
+                config: PathBuf::from("kian.yaml"),
+                json: false,
+            }
+        );
+        assert!(matches!(
+            parse_args(&[
+                "run".to_string(),
+                "adhoc".to_string(),
+                "--plan".to_string(),
+                "one.yaml".to_string(),
+                "--plan".to_string(),
+                "two.yaml".to_string(),
+            ]),
+            Err(JobCliError::Usage(_))
+        ));
+    }
+
+    #[test]
+    fn parse_resume_requires_the_explicit_assertion_and_reason() {
+        assert_eq!(
+            parse_args(&[
+                "resume".into(),
+                "digest@manual:TEST".into(),
+                "--step".into(),
+                "fetch".into(),
+                "--assume-no-effect".into(),
+                "--reason".into(),
+                "checked the remote".into(),
+                "--requested-by".into(),
+                "alice".into(),
+            ])
+            .expect("a resume command"),
+            JobCommand::Resume {
+                run: "digest@manual:TEST".into(),
+                step: "fetch".into(),
+                assume_no_effect: true,
+                reason: "checked the remote".into(),
+                requested_by: Some("alice".into()),
+                config: PathBuf::from("kian.yaml"),
+                json: false,
+            }
+        );
+        for args in [
+            vec![
+                "resume",
+                "digest@manual:TEST",
+                "--step",
+                "fetch",
+                "--reason",
+                "x",
+            ],
+            vec![
+                "resume",
+                "digest@manual:TEST",
+                "--step",
+                "fetch",
+                "--assume-no-effect",
+                "--reason",
+                " ",
+            ],
+            vec![
+                "resume",
+                "digest@manual:TEST",
+                "--assume-no-effect",
+                "--reason",
+                "x",
+            ],
+        ] {
+            let args: Vec<String> = args.into_iter().map(str::to_string).collect();
+            assert!(matches!(parse_args(&args), Err(JobCliError::Usage(_))));
+        }
+    }
+
+    #[test]
+    fn resume_admits_one_exact_effect_assumption_row_and_replays_idempotently() {
+        let (_temp, config) = fixture("resume");
+        let session = block_on(seed_effect_hold(&config));
+        let path = config_arg(&config);
+        let first = run_cli(&[
+            "resume",
+            "digest@manual:TEST",
+            "--step",
+            "fetch",
+            "--assume-no-effect",
+            "--reason",
+            "checked the remote",
+            "--requested-by",
+            "alice",
+            "--config",
+            &path,
+        ])
+        .expect("resume");
+        assert!(first.contains("state=accepted"), "{first}");
+        assert!(first.contains("prior_attempt=1"), "{first}");
+
+        let serve = load_config(&config).expect("config");
+        let store = block_on(open_store(&serve, true)).expect("store");
+        let rows = block_on(store.input_rows(session)).expect("rows");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].idempotency_key.as_deref(),
+            Some(EffectAssumptionIntent::idempotency_key(&session, "fetch", 1).as_str())
+        );
+        let parsed = EffectAssumptionIntent::parse(&rows[0].payload)
+            .expect("a valid envelope")
+            .expect("the effect-assumption action");
+        assert_eq!(parsed.run, session);
+        assert_eq!(parsed.step, "fetch");
+        assert_eq!(parsed.prior_attempt, 1);
+        assert_eq!(parsed.assumed, EffectAssumption::NoEffect);
+        assert_eq!(parsed.reason, "checked the remote");
+        assert_eq!(parsed.requested_by.as_deref(), Some("alice"));
+        block_on(store.close());
+
+        let replay = run_cli(&[
+            "resume",
+            "digest@manual:TEST",
+            "--step",
+            "fetch",
+            "--assume-no-effect",
+            "--reason",
+            "checked the remote again",
+            "--config",
+            &path,
+        ])
+        .expect("resume replay");
+        assert!(replay.contains("state=already_resumed"), "{replay}");
+        assert!(replay.contains("deduplicated=true"), "{replay}");
+        let store = block_on(open_store(&serve, true)).expect("store");
+        assert_eq!(
+            block_on(store.input_rows(session)).expect("rows").len(),
+            1,
+            "the key deduplicates the replay"
+        );
+        block_on(store.close());
+    }
+
+    #[test]
+    fn resume_refuses_a_settled_run_and_an_invalid_run_id() {
+        let (_temp, config) = fixture("resume-settled");
+        let session = block_on(seed_effect_hold(&config));
+        let serve = load_config(&config).expect("config");
+        let store = block_on(open_store(&serve, false)).expect("store");
+        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+        let catalog = resolved(&serve).expect("catalog").1;
+        let plan = catalog.job("digest").expect("digest").plan.clone();
+        block_on(store.append(
+            session,
+            Event {
+                seq: 5,
+                session,
+                epoch: Epoch(1),
+                ts: now,
+                kind: EventKind::EvidenceVerdict,
+                bytes: status::run_verdict_payload(
+                    Some("digest@manual:TEST"),
+                    RunOutcome::Failed,
+                    &plan.digest(),
+                    &[(
+                        "fetch".into(),
+                        kian_superagent::job::outcome::AttemptOutcome::Failed,
+                    )],
+                    Some("fetch"),
+                    Some("effect_unknown"),
+                ),
+                version: SCHEMA_VERSION,
+            },
+            AppendGuard {
+                epoch: Epoch(1),
+                expected_seq: 5,
+            },
+        ))
+        .expect("run verdict");
+        block_on(store.close());
+        let path = config_arg(&config);
+        let settled = run_cli(&[
+            "resume",
+            "digest@manual:TEST",
+            "--step",
+            "fetch",
+            "--assume-no-effect",
+            "--reason",
+            "checked",
+            "--config",
+            &path,
+        ])
+        .expect("settled resume");
+        assert!(settled.contains("state=refused"), "{settled}");
+        assert!(settled.contains("reason=already_settled"), "{settled}");
+
+        let invalid = run_cli(&[
+            "resume",
+            "digest",
+            "--step",
+            "fetch",
+            "--assume-no-effect",
+            "--reason",
+            "checked",
+            "--config",
+            &path,
+        ]);
+        assert!(matches!(invalid, Err(JobCliError::Refused(_))));
+    }
+
+    #[test]
     fn the_breaker_needs_a_full_streak_of_failed_runs() {
         use RunOutcome::{Cancelled, Failed, Succeeded, Unverified};
         assert!(breaker_tripped(&[Failed, Failed, Failed], 3));
@@ -1436,6 +2086,7 @@ superagent:
         let config = write_config(temp.path(), &temp.path().join("kian.sqlite"));
         let error = block_on(run_job(
             "digest",
+            None,
             Some("manual:ABC"),
             &config,
             false,
@@ -1481,12 +2132,16 @@ superagent:
     }
 
     #[test]
-    fn split_run_id_needs_exactly_one_separator() {
+    fn split_run_id_uses_the_first_separator() {
         assert_eq!(
             split_run_id("digest@2026-11-23T09:00:00+08:00"),
             Some(("digest", "2026-11-23T09:00:00+08:00"))
         );
-        for raw in ["digest", "digest@", "@slot", "a@b@c"] {
+        assert_eq!(
+            split_run_id("alert:ops@alert:digest@manual:ONE"),
+            Some(("alert:ops", "alert:digest@manual:ONE"))
+        );
+        for raw in ["digest", "digest@", "@slot"] {
             assert_eq!(split_run_id(raw), None, "{raw}");
         }
     }

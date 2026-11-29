@@ -1012,9 +1012,15 @@ pub fn reconstruct_delivery(
         payload
     };
     Some(ChannelDelivery {
+        delivery_key: entry
+            .arguments
+            .get("delivery_key")
+            .and_then(Value::as_str)
+            .map(str::to_string),
         channel,
         target,
         content,
+        attachment: None,
     })
 }
 
@@ -1460,6 +1466,7 @@ mod tests {
         let d = reconstruct_delivery(&reply, &im, &structured, false).expect("reply reconstructs");
         assert_eq!(d.channel, "mock-im");
         assert_eq!(d.content, json!({"text": im.enforce("one two three").text}));
+        assert_eq!(d.delivery_key, None);
 
         let structured_entry = OutboxEntry {
             tool: DELIVER_STRUCTURED_TOOL.into(),
@@ -1481,6 +1488,34 @@ mod tests {
             ..structured_entry
         };
         assert!(reconstruct_delivery(&invalid, &im, &structured, false).is_none());
+    }
+
+    #[test]
+    fn delivery_reconstruction_preserves_the_persisted_key() {
+        use kian_core::events::Event;
+        use kian_core::model::{Epoch, SessionId};
+        let key = "job:deliver:run-1:notify";
+        let events = vec![Event {
+            seq: 1,
+            session: SessionId(uuid::Uuid::nil()),
+            epoch: Epoch(1),
+            ts: 1,
+            kind: EventKind::ToolCall,
+            bytes: json!({"role": "assistant", "content": {"id": "c1", "name": "reply",
+                "arguments": {"channel": "mock-im", "target": {"chat_id": 1},
+                              "text": "retry exactly", "delivery_key": key}}}),
+            version: 0,
+        }];
+        let entry = outbox_pending(&events).pop().expect("pending intent");
+        let delivery = reconstruct_delivery(
+            &entry,
+            &ImPolicy::default(),
+            &StructuredPolicy::default(),
+            false,
+        )
+        .expect("keyed intent reconstructs");
+
+        assert_eq!(delivery.delivery_key.as_deref(), Some(key));
     }
 
     /// A details request reconstructs as the full delivery — the

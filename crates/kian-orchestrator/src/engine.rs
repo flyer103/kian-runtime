@@ -67,7 +67,7 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 use kian_core::confirmation::{PendingCall, effective_decision, is_expired, pending_calls};
-use kian_core::control::{BudgetIntent, ConfirmDecision, ConfirmIntent};
+use kian_core::control::{BudgetIntent, ConfirmDecision, ConfirmIntent, EffectAssumptionIntent};
 use kian_core::events::{EndReason, Event, EventKind, SCHEMA_VERSION};
 use kian_core::model::{Epoch, InputRow, LeaseRecord, SessionId};
 use kian_core::seams::{LoopDriver, LoopOutcome};
@@ -215,6 +215,8 @@ pub enum EngineError {
     /// change the projection.
     #[error("invalid budget raise: {reason}")]
     InvalidBudget { reason: String },
+    #[error("invalid reserved control row for {session:?}: {reason}")]
+    InvalidControl { session: SessionId, reason: String },
 }
 
 /// What a [`Engine::wake`] call did.
@@ -481,6 +483,9 @@ struct DrainCtxCore {
     /// built via [`DrainCtx::new`] owns a detached flag (tests,
     /// recovery helpers).
     interrupt: Arc<AtomicBool>,
+    /// Terminal child cancellation shares the interrupt safe-boundary
+    /// behavior but maps the resulting end to `cancelled`.
+    terminal_cancel: Arc<AtomicBool>,
     clock: Arc<dyn Clock>,
     metrics: Arc<Metrics>,
     /// ADR-056 tool-result spill (engine-configured; `None` = legacy bytes).
@@ -760,6 +765,7 @@ impl DrainCtx {
                 in_turn: AtomicBool::new(false),
                 events: tokio::sync::Mutex::new(Arc::new(Vec::new())),
                 interrupt,
+                terminal_cancel: Arc::new(AtomicBool::new(false)),
                 clock,
                 metrics,
                 artifacts,
@@ -783,6 +789,13 @@ impl DrainCtx {
     #[must_use]
     pub fn interrupt_requested(&self) -> bool {
         self.core.interrupt.load(Ordering::Acquire)
+    }
+
+    /// Whether a consumed current-epoch control row is a terminal
+    /// job-child cancellation rather than an ordinary resumable interrupt.
+    #[must_use]
+    pub fn terminal_cancel_requested(&self) -> bool {
+        self.core.terminal_cancel.load(Ordering::Acquire)
     }
 
     /// Whether a provider turn is in flight (promote boundary closed).
@@ -912,13 +925,11 @@ impl DrainCtx {
     /// in flight (invariant 3) — steer inputs land only at turn
     /// boundaries.
     ///
-    /// reserved control-envelope rows are consumed here too — they
-    /// append a `control/interrupt` event (the audit record) instead of
-    /// a message, and a current-epoch row sets the drain's interrupt
-    /// flag. Control rows are never returned: they are never wrapped
-    /// into model messages.
+    /// Reserved control-envelope rows stay eligible for the engine's
+    /// boundary take. A driver must not consume a terminal child
+    /// cancellation and then start another model/tool iteration.
     pub async fn take_eligible_inputs(&self) -> Result<Vec<InputRow>, EngineError> {
-        Ok(self.consume_inputs(false).await?.messages)
+        Ok(self.consume_inputs(false, false).await?.messages)
     }
 
     /// [`DrainCtx::take_eligible_inputs`] with the control flags kept:
@@ -926,20 +937,24 @@ impl DrainCtx {
     /// consumed" (an answer is applied by the loop, so it is real work
     /// even though it yields no message row).
     async fn take_eligible_inputs_report(&self) -> Result<TakeReport, EngineError> {
-        self.consume_inputs(false).await
+        self.consume_inputs(false, true).await
     }
 
     /// The final take before the end write: consumes ONLY pending
     /// control rows (regular inputs stay eligible for the resumer) and
     /// returns whether a current-epoch control row fired the interrupt.
     pub async fn take_control_inputs(&self) -> Result<bool, EngineError> {
-        Ok(self.consume_inputs(true).await?.control_interrupt)
+        Ok(self.consume_inputs(true, true).await?.control_interrupt)
     }
 
     /// The shared consumption loop. `control_only` selects control rows
     /// (the pre-end-write final take); otherwise every eligible row is
     /// consumed in inbox order.
-    async fn consume_inputs(&self, control_only: bool) -> Result<TakeReport, EngineError> {
+    async fn consume_inputs(
+        &self,
+        control_only: bool,
+        consume_controls: bool,
+    ) -> Result<TakeReport, EngineError> {
         if self.core.in_turn.load(Ordering::Acquire) {
             return Err(EngineError::NotAtSafeBoundary {
                 session: self.core.session,
@@ -963,8 +978,15 @@ impl DrainCtx {
             .eligible_inputs(self.core.session, now)
             .await?;
         for r in rows {
-            match consumption_plan(&r) {
+            let plan = consumption_plan(&r).map_err(|reason| EngineError::InvalidControl {
+                session: self.core.session,
+                reason,
+            })?;
+            match plan {
                 Consumption::Control(intent) => {
+                    if !consume_controls {
+                        continue;
+                    }
                     // The audit append first, then the binding — the
                     // row may only lose eligibility once its
                     // `control/interrupt` event exists (the same
@@ -986,11 +1008,17 @@ impl DrainCtx {
                         // drain flag — `supervise` and `drain_episode`
                         // settle at the next safe boundary.
                         report.control_interrupt = true;
+                        if intent.terminal {
+                            self.core.terminal_cancel.store(true, Ordering::Release);
+                        }
                         self.core.interrupt.store(true, Ordering::Release);
                     }
                     self.bind_consumed(&r, ev.seq).await?;
                 }
                 Consumption::Budget(intent) => {
+                    if !consume_controls {
+                        continue;
+                    }
                     // The audit append first, then the binding (the same
                     // admit-before-consume ordering as every other row).
                     // The final control-only take leaves raises eligible:
@@ -1007,12 +1035,29 @@ impl DrainCtx {
                     report.control_budget = true;
                 }
                 Consumption::Confirm(intent) => {
+                    if !consume_controls {
+                        continue;
+                    }
                     // The durable decision first, then the binding (the
                     // same admit-before-consume ordering as everything
                     // else). The final pre-end-write take leaves confirm
                     // rows eligible: only the loop's apply step turns a
                     // decision into an effect, so consuming one without
                     // driving the loop would strand it.
+                    if control_only {
+                        continue;
+                    }
+                    let ev = self
+                        .core
+                        .append_event(EventKind::ControlConfirm, intent.event_payload())
+                        .await?;
+                    self.bind_consumed(&r, ev.seq).await?;
+                    report.control_confirm = true;
+                }
+                Consumption::EffectAssumption(intent) => {
+                    if !consume_controls {
+                        continue;
+                    }
                     if control_only {
                         continue;
                     }
@@ -1045,6 +1090,7 @@ impl DrainCtx {
                         }
                         Consumption::Control(_)
                         | Consumption::Confirm(_)
+                        | Consumption::EffectAssumption(_)
                         | Consumption::Budget(_) => {
                             unreachable!("matched above")
                         }
@@ -1105,9 +1151,24 @@ impl DrainCtx {
             return Ok(false); // targets this drain's own claim
         }
         let events = self.events().await?;
-        Ok(events
-            .iter()
-            .any(|e| matches!(e.kind, EventKind::SessionEnded { .. }) && e.epoch.0 == target))
+        Ok(events.iter().any(|e| {
+            if e.epoch.0 != target {
+                return false;
+            }
+            match e.kind {
+                EventKind::SessionEnded { reason } => {
+                    if intent.terminal {
+                        matches!(
+                            reason,
+                            EndReason::Completed | EndReason::Cancelled | EndReason::Rotated
+                        )
+                    } else {
+                        true
+                    }
+                }
+                _ => false,
+            }
+        }))
     }
 
     /// Pure read: does the session hold eligible-but-unconsumed input?
@@ -2110,6 +2171,8 @@ where
             requested_by: Some(requested_by.to_string()),
             requested_at_ms: now,
             target_epoch,
+            terminal: false,
+            cause: None,
         };
         let input = InputRow {
             id: Uuid::new_v4(),
@@ -2606,6 +2669,19 @@ where
                     end_reason = EndReason::Interrupted;
                     break 'episodes;
                 }
+                match ctx.take_control_inputs().await {
+                    Ok(true) => {
+                        end_reason = if ctx.terminal_cancel_requested() {
+                            EndReason::Cancelled
+                        } else {
+                            EndReason::Interrupted
+                        };
+                        break 'episodes;
+                    }
+                    Ok(false) => {}
+                    Err(EngineError::NotAtSafeBoundary { .. }) => {}
+                    Err(e) => return Err(e),
+                }
                 // ADR-041: a takeover chain is bounded. The claims since
                 // the last end are a projection of the committed stream
                 // (never a stored counter); when the third one lands, the
@@ -2659,7 +2735,11 @@ where
             // flips the shared flag — honor it now, before the
             // empty-inbox branch below can settle `completed` past it.
             if ctx.interrupt_requested() && claimed {
-                end_reason = EndReason::Interrupted;
+                end_reason = if ctx.terminal_cancel_requested() {
+                    EndReason::Cancelled
+                } else {
+                    EndReason::Interrupted
+                };
                 break 'episodes;
             }
             if taken.is_empty() && !takeover && !took_confirm && !took_budget {
@@ -2679,7 +2759,11 @@ where
                 .await
             {
                 Supervised::Interrupted => {
-                    end_reason = EndReason::Interrupted;
+                    end_reason = if ctx.terminal_cancel_requested() {
+                        EndReason::Cancelled
+                    } else {
+                        EndReason::Interrupted
+                    };
                     break 'episodes;
                 }
                 Supervised::Settled => {
@@ -2755,11 +2839,13 @@ where
         // interrupt flag owns that case, and any pending control row
         // stays for the resumer.
         match ctx.take_control_inputs().await {
-            Ok(fired) => {
-                if fired && end_reason != EndReason::Cancelled {
-                    end_reason = EndReason::Interrupted;
-                }
+            Ok(fired) if fired && ctx.terminal_cancel_requested() => {
+                end_reason = EndReason::Cancelled;
             }
+            Ok(fired) if fired && end_reason != EndReason::Cancelled => {
+                end_reason = EndReason::Interrupted;
+            }
+            Ok(_) => {}
             Err(EngineError::NotAtSafeBoundary { .. }) => {}
             Err(e) => return Err(e),
         }
@@ -2915,12 +3001,16 @@ struct TakeReport {
 /// operator admit and `{"content": X, "cron": C, "job": M}` for a firing
 /// (JOB-MODEL §14 A1); the frozen plan rides top-level so the conductor
 /// classifies on it alone.
+#[derive(Debug)]
 enum Consumption {
     /// One `input/admitted` event (the entire legacy surface).
     Single(Value),
     /// The pair: `input/admitted` then `input/spilled`, appended
     /// atomically under one CAS (`append_batch`).
-    SpillPair { admitted: Value, spill: Value },
+    SpillPair {
+        admitted: Value,
+        spill: Value,
+    },
     /// The reserved control envelope: a `control/interrupt` audit
     /// event, never a message. The row is bound to the event's seq like
     /// any other consumption.
@@ -2930,21 +3020,29 @@ enum Consumption {
     /// the decision at its next turn start; the row is bound to the
     /// event's seq like any other consumption.
     Confirm(ConfirmIntent),
+    EffectAssumption(EffectAssumptionIntent),
     /// The reserved budget envelope (ADR-055): a `budget/raised` audit
     /// event, never a message. The row is bound to the event's seq like
     /// any other consumption.
     Budget(BudgetIntent),
 }
 
-fn consumption_plan(row: &InputRow) -> Consumption {
+fn consumption_plan(row: &InputRow) -> Result<Consumption, String> {
     if let Some(intent) = kian_core::control::InterruptIntent::parse(&row.payload) {
-        return Consumption::Control(intent);
+        return Ok(Consumption::Control(intent));
+    }
+    if EffectAssumptionIntent::is_action(&row.payload) {
+        return match EffectAssumptionIntent::parse(&row.payload) {
+            Ok(Some(intent)) => Ok(Consumption::EffectAssumption(intent)),
+            Ok(None) => unreachable!("is_action checked the effect-assumption discriminator"),
+            Err(reason) => Err(reason),
+        };
     }
     if let Some(intent) = ConfirmIntent::parse(&row.payload) {
-        return Consumption::Confirm(intent);
+        return Ok(Consumption::Confirm(intent));
     }
     if let Some(intent) = BudgetIntent::parse(&row.payload) {
-        return Consumption::Budget(intent);
+        return Ok(Consumption::Budget(intent));
     }
     if let Some(obj) = row.payload.as_object() {
         // kian-96 (kian-95 review N-1): the steer wrapper is exactly
@@ -2957,17 +3055,17 @@ fn consumption_plan(row: &InputRow) -> Consumption {
             && obj.get("synthetic").and_then(Value::as_bool) == Some(true)
             && let Some(content) = obj.get("content")
         {
-            return Consumption::Single(
+            return Ok(Consumption::Single(
                 json!({"role": "user", "content": content, "synthetic": true}),
-            );
+            ));
         }
         if obj.len() == 2
             && let (Some(content), Some(spill)) = (obj.get("content"), obj.get("spill"))
         {
-            return Consumption::SpillPair {
+            return Ok(Consumption::SpillPair {
                 admitted: json!({"role": "user", "content": content}),
                 spill: spill.clone(),
-            };
+            });
         }
         if obj.len() == 2
             && let (Some(content), Some(dream)) = (obj.get("content"), obj.get("dream"))
@@ -2976,9 +3074,9 @@ fn consumption_plan(row: &InputRow) -> Consumption {
             // marker rides the admitted payload verbatim — additive,
             // non-context (derive_model_context reads role/content
             // only, so request bytes are unchanged).
-            return Consumption::Single(
+            return Ok(Consumption::Single(
                 json!({"role": "user", "content": content, "dream": dream}),
-            );
+            ));
         }
         if obj.len() == 2
             && let (Some(content), Some(memory)) = (obj.get("content"), obj.get("memory"))
@@ -2989,9 +3087,9 @@ fn consumption_plan(row: &InputRow) -> Consumption {
             // marker riding verbatim — additive, non-context
             // (derive_model_context reads role/content/synthetic
             // only, so request bytes are unchanged).
-            return Consumption::Single(
+            return Ok(Consumption::Single(
                 json!({"role": "system", "content": content, "synthetic": true, "memory": memory}),
-            );
+            ));
         }
         if obj.len() == 2
             && let (Some(content), Some(cron)) = (obj.get("content"), obj.get("cron"))
@@ -3001,7 +3099,9 @@ fn consumption_plan(row: &InputRow) -> Consumption {
             // an additive, non-context key (derive_model_context reads
             // role/content only, so every firing sends the same prompt
             // bytes).
-            return Consumption::Single(json!({"role": "user", "content": content, "cron": cron}));
+            return Ok(Consumption::Single(
+                json!({"role": "user", "content": content, "cron": cron}),
+            ));
         }
         if obj.len() == 2
             && let (Some(content), Some(job)) = (obj.get("content"), obj.get("job"))
@@ -3010,7 +3110,9 @@ fn consumption_plan(row: &InputRow) -> Consumption {
             // ride as an additive, non-context key (derive_model_context
             // reads role/content only) and the conductor classifies on this
             // key alone — never on the prompt text.
-            return Consumption::Single(json!({"role": "user", "content": content, "job": job}));
+            return Ok(Consumption::Single(
+                json!({"role": "user", "content": content, "job": job}),
+            ));
         }
         if obj.len() == 3
             && let (Some(content), Some(cron), Some(job)) =
@@ -3019,9 +3121,9 @@ fn consumption_plan(row: &InputRow) -> Consumption {
             // JOB-MODEL §7.1a: a firing that starts a run carries the
             // scheduler's proof beside the plan (CRON-MODEL §6.1 keeps that
             // proof additive the same way).
-            return Consumption::Single(
+            return Ok(Consumption::Single(
                 json!({"role": "user", "content": content, "cron": cron, "job": job}),
-            );
+            ));
         }
         if obj.len() == 3
             && let (Some(content), Some(cron), Some(defer)) =
@@ -3031,15 +3133,17 @@ fn consumption_plan(row: &InputRow) -> Consumption {
             // decision beside the proof. The decision is additive and
             // non-context (derive_model_context reads role/content only), so
             // the model still receives the prompt alone.
-            return Consumption::Single(json!({
+            return Ok(Consumption::Single(json!({
                 "role": "user",
                 "content": content,
                 "cron": cron,
                 "defer": defer,
-            }));
+            })));
         }
     }
-    Consumption::Single(json!({"role": "user", "content": row.payload}))
+    Ok(Consumption::Single(
+        json!({"role": "user", "content": row.payload}),
+    ))
 }
 
 #[cfg(test)]
@@ -4467,7 +4571,8 @@ mod tests {
             sid,
             1,
             json!({"content": "run the digest", "job": plan.clone()}),
-        ));
+        ))
+        .expect("a valid job row");
         let Consumption::Single(bytes) = manual else {
             panic!("a job row consumes to one message");
         };
@@ -4480,7 +4585,8 @@ mod tests {
             sid,
             2,
             json!({"content": "run the digest", "cron": {"firing": "f1"}, "job": plan.clone()}),
-        ));
+        ))
+        .expect("a valid fired job row");
         let Consumption::Single(bytes) = fired else {
             panic!("a fired job row consumes to one message");
         };
@@ -4502,11 +4608,50 @@ mod tests {
     fn job_shaped_supersets_stay_ordinary_content() {
         let superset = json!({"content": "not a run", "job": {"run_id": "forged"}, "extra": 1});
         let Consumption::Single(bytes) =
-            consumption_plan(&row(SessionId::new(), 1, superset.clone()))
+            consumption_plan(&row(SessionId::new(), 1, superset.clone())).expect("a plain row")
         else {
             panic!("a superset consumes to one message");
         };
         assert_eq!(bytes, json!({"role": "user", "content": superset}));
+    }
+
+    #[test]
+    fn effect_assumption_control_row_has_its_own_consumption_arm() {
+        let sid = SessionId(Uuid::from_u128(77));
+        let intent = kian_core::control::EffectAssumptionIntent {
+            run: sid,
+            step: "fetch".into(),
+            prior_attempt: 1,
+            assumed: kian_core::control::EffectAssumption::NoEffect,
+            reason: "operator checked".into(),
+            requested_by: None,
+            requested_at_ms: T0,
+        };
+        let Consumption::EffectAssumption(parsed) =
+            consumption_plan(&row(sid, 1, intent.envelope())).expect("a valid effect assumption")
+        else {
+            panic!("an effect assumption is a control fact");
+        };
+        assert_eq!(parsed, intent);
+    }
+
+    #[test]
+    fn malformed_effect_assumption_is_refused_instead_of_promoted() {
+        let sid = SessionId::new();
+        let malformed = json!({
+            "kian": {
+                "type": "control",
+                "action": "effect-assumption",
+                "run": sid.0.to_string(),
+                "step": "fetch",
+                "prior_attempt": 1,
+                "assumed": "effect_landed",
+                "reason": "operator checked",
+                "requested_at_ms": T0
+            }
+        });
+        let error = consumption_plan(&row(sid, 1, malformed)).expect_err("malformed refusal");
+        assert!(error.contains("no_effect"), "{error}");
     }
 
     // -- invariant 4: drain has no durable identity -------------------------
@@ -4759,6 +4904,112 @@ mod tests {
 
     // -- durable interrupt intent (ADR-014) -----------------------------
 
+    #[tokio::test]
+    async fn terminal_job_child_cancel_closes_a_resumable_end_as_cancelled_once() {
+        let (store, path) = open_store().await;
+        let driver = Arc::new(ScriptedDriver::scripted(vec![
+            vec![
+                Step::BeginTurn,
+                Step::EndTurn,
+                Step::Outcome(LoopOutcome::SoftFailed {
+                    reason: "needs an operator".into(),
+                }),
+            ],
+            vec![
+                Step::BeginTurn,
+                Step::EndTurn,
+                Step::Outcome(LoopOutcome::Settled),
+            ],
+        ]));
+        let eng = engine(&store, Arc::clone(&driver));
+        let sid = eng.create_session().await.unwrap();
+        eng.admit(sid, json!("write something"), Some("work".into()))
+            .await
+            .unwrap();
+        assert!(
+            wait_for(5_000, || async {
+                projection_of(&store, sid).await == SessionState::Idle
+                    && events_of(&store, sid).await.iter().any(|event| {
+                        matches!(
+                            event.kind,
+                            EventKind::SessionEnded {
+                                reason: EndReason::Failed
+                            }
+                        )
+                    })
+            })
+            .await
+        );
+        let failed_epoch = events_of(&store, sid).await.last().unwrap().epoch.0;
+        let intent = kian_core::control::InterruptIntent {
+            reason: Some("the parent cut off the child".into()),
+            requested_by: Some("job:digest@manual:T1:fetch:1".into()),
+            requested_at_ms: T0,
+            target_epoch: Some(failed_epoch),
+            terminal: true,
+            cause: Some(kian_core::control::InterruptIntent::JOB_CHILD_CANCEL.to_string()),
+        };
+        eng.admit(
+            sid,
+            intent.envelope(),
+            Some(
+                kian_core::control::InterruptIntent::job_child_cancel_idempotency_key(
+                    "digest@manual:T1",
+                    "fetch",
+                    1,
+                    Some(failed_epoch),
+                ),
+            ),
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            wait_for(5_000, || async {
+                projection_of(&store, sid).await == SessionState::Cancelled
+            })
+            .await
+        );
+        let events = events_of(&store, sid).await;
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(
+                    event.kind,
+                    EventKind::SessionEnded {
+                        reason: EndReason::Cancelled
+                    }
+                ))
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind == EventKind::ControlInterrupt)
+                .count(),
+            1
+        );
+        let control = events
+            .iter()
+            .find(|event| event.kind == EventKind::ControlInterrupt)
+            .unwrap();
+        assert_eq!(control.bytes["terminal"], true);
+        assert_eq!(
+            control.bytes["cause"],
+            kian_core::control::InterruptIntent::JOB_CHILD_CANCEL
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind == EventKind::TurnStart)
+                .count(),
+            1,
+            "the terminal row is consumed before any further model turn"
+        );
+        cleanup(&path);
+    }
+
     /// Unit: a reserved control-envelope row consumes to a
     /// `control/interrupt` audit event — never a message row — and a
     /// current-epoch row sets the drain's interrupt flag. The final
@@ -4787,6 +5038,8 @@ mod tests {
             requested_by: Some("ops".into()),
             requested_at_ms: T0,
             target_epoch: Some(1), // this drain's own claim — current
+            terminal: false,
+            cause: None,
         };
         store.admit(row(sid, 1, intent.envelope())).await.unwrap();
         store
@@ -5105,6 +5358,8 @@ mod tests {
             requested_by: Some("replica-b".into()),
             requested_at_ms: T0,
             target_epoch: Some(1),
+            terminal: false,
+            cause: None,
         };
         store.admit(row(sid, 99, late.envelope())).await.unwrap();
 
@@ -5185,6 +5440,8 @@ mod tests {
             requested_by: Some("racer".into()),
             requested_at_ms: T0,
             target_epoch: Some(1),
+            terminal: false,
+            cause: None,
         };
         store.admit(row(sid, 77, intent.envelope())).await.unwrap();
         gate.notify_one();

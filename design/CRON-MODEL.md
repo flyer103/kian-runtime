@@ -19,6 +19,10 @@
 > per-firing `sandbox.*` knobs (§8.2–§8.3), store-scoped schedules, a global concurrency
 > ceiling. A declaration that asks for an unimplemented policy **refuses load** (§3.3 rule 8):
 > the v1 contract does not accept a knob it cannot enforce.
+>
+> Parent, channel-event and session-event job triggers are landed beyond v1
+> ([ADR-094](decisions/ADR-094-event-and-parent-triggers.md), accepted). They are not cron
+> schedules; §7.5 fixes only their relation to scheduling.
 
 ## 0. Scope and relationship to the other contracts
 
@@ -35,7 +39,9 @@ names, error codes, SSE frames, metrics keys — `API-CONTRACT.md`; drain/recove
 `DESIGN.md`; session admission, worker templates, delegation and the board — `WORKER-MODEL.md`,
 `MULTIAGENT-MODEL.md`; hook points — `PLUGIN-SPEC.md`; read versions, snapshots and
 retention/archive mechanics — `READ-MODEL.md` (this contract only decides *when* an operator
-pass is triggered).
+pass is triggered). Trigger declarations and job admission semantics are owned by
+[JOB-MODEL](JOB-MODEL.md) §2.1/§7; this contract owns wall-clock due-ness and defines where other
+trigger sources sit beside the scheduler.
 
 The decision record is [ADR-034](decisions/ADR-034-cron-scheduler.md). The dsh bridge it
 executes through is [ADR-010](decisions/ADR-010-dsh-session-mapping.md); the resident-server and
@@ -176,6 +182,9 @@ into the schedule vector ([JOB-MODEL](JOB-MODEL.md) §7.1); it is not a second d
 shape. Its firing admits that job run's first input row in the deterministic run session. The
 firing is not settled by the schedule event or by `session/ended`: its terminal state is the
 committed run verdict, and a cancelled job run is terminal.
+
+Only a trigger with `kind: cron` is lowered here. `kind: parent` and `kind: event` are job
+admissions over committed facts and never create schedule rows, schedule cursors or cron firings.
 
 **The target is a delivery anchor, not a permanent sink.** A plain session ends `completed` after
 its turn (terminal, frozen), so a recurring schedule cannot keep delivering there. Resolution at
@@ -542,6 +551,27 @@ arbiter, so a stale supervisor or a second `serve` cannot dispatch the same slot
 **firing-record uniqueness** — `firing_id` is a primary key, and a duplicate insert is detected
 and treated as already-fired.
 
+### 7.5 Relationship to parent, channel and session triggers
+
+The job trigger coordinator supplements the wall-clock scheduler without becoming a second
+scheduler. One bounded pass evaluates parent run-verdict triggers, then channel-event triggers,
+then session-event tails. This is an admission order, not run priority. Each source contributes at
+most one bounded batch per pass; a busy source cannot starve the others.
+
+* A parent trigger consumes a committed run verdict ordered by `(verdict.ts, source_session,
+  verdict.seq)`. The source conductor's settlement path and the settlement sweep call the same
+  idempotent admission. `session/ended` and step verdicts are not parent completion facts.
+* A channel trigger rides the existing `SubscriptionService` admission and channel occurrence id;
+  it does not pass through a cron cursor.
+* A session trigger reads a bounded committed tail through a read-only event-source port and
+  advances its durable cursor only after every event in the batch is evaluated. It never subscribes
+  to an SSE stream or process-local wake queue.
+
+Every source resolves to the same job-admission primitive, canonical occurrence identity and
+durable run input key. The conductor remains the only run driver. A cursor or watermark is
+positioning state, never outcome authority; losing it can re-observe a source but cannot create a
+second run.
+
 ## 8. Security and permissions
 
 **8.1 Who may declare.** Schedules are **operator config only** in v1: they live in the `kian
@@ -751,6 +781,7 @@ document does not trigger that path.
 | Unit (migration) | a real v7 database with an existing `cron_firings` row opens under this build | v8 applies additively; the old row decodes with `session: NULL`; `set_firing_session` round-trips and never rewrites a settled row (`v7_database_with_a_firing_row_upgrades_additively`, `set_firing_session_round_trips_and_never_touches_a_settled_row`, `v8_generation_sql_is_frozen`; pg twin env-gated) |
 | Unit (startup) | frozen session with leftover rows at boot, and an unprojectable stream | the frozen session is not woken, live sessions still drain, a corrupt stream does not abort the NoLostWork pass (`startup_rebuild_skips_frozen_sessions_but_recovers_live_ones`, `startup_rebuild_survives_an_unprojectable_stream`) |
 | Integration (config) | `overlap: queue` / resident `timeout_ms` / watchdog target | load refuses, naming the rule (§3.3 rules 6–8) |
+| Integration (trigger integration, designed) | parent verdict, channel occurrence, session tail | fixed source order and bounded batches; replay deduplicates; a cursor advances only after the evaluated batch; no source writes execution |
 | Integration (CLI) | `list` → `run-now` → `logs --schedule` → `rm` | round-trip; logs names the state, the firing's session and the skip reason; `run-now` refuses a resident schedule (`cron_logs_renders_the_recorded_session`) |
 | Regression | existing issue-watch timer config | unchanged behaviour, no cron table created |
 

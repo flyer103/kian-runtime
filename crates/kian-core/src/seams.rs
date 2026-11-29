@@ -345,6 +345,25 @@ pub struct ChannelDelivery {
     pub target: Value,
     /// The message content to deliver, already policy-shaped.
     pub content: Value,
+    /// Optional caller-chosen logical delivery identity (ADR-089): a
+    /// non-empty opaque string of at most 256 UTF-8 bytes. Two deliveries
+    /// carrying the same key are the same logical message, so an adapter
+    /// that implements idempotency must not send it twice. Absent on every
+    /// unkeyed delivery; None serializes to nothing, so the unkeyed wire
+    /// form is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_key: Option<String>,
+    /// Optional exact-byte attachment. It is absent from every text
+    /// delivery, preserving the pre-ADR-092 serialized shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment: Option<ChannelAttachment>,
+}
+
+/// One exact-byte outbound attachment (ADR-092).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelAttachment {
+    pub media_type: String,
+    pub bytes: Vec<u8>,
 }
 
 /// Proof that a delivery landed: the adapter's own id for the sent
@@ -380,6 +399,19 @@ pub trait ChannelAdapter: Send + Sync {
     /// Outbound delivery. Resolves only after the channel accepted the
     /// message — an honest error never masquerades as a receipt.
     fn send(&self, out: ChannelDelivery) -> BoxFuture<'static, Result<SendReceipt, ChannelError>>;
+    /// Whether a delivery carrying a logical delivery key is deduplicated
+    /// by this adapter (ADR-089). The default is false: an adapter is
+    /// unkeyed unless it explicitly implements the capability, and a keyed
+    /// delivery to an unkeyed adapter is refused before send.
+    fn supports_delivery_idempotency(&self) -> bool {
+        false
+    }
+
+    /// Whether this adapter can deliver an exact-byte attachment of the
+    /// given non-empty media type (ADR-092). The default is false.
+    fn supports_media(&self, _media_type: &str) -> bool {
+        false
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -471,7 +503,37 @@ mod tests {
             channel: "mock-im".into(),
             target: json!({"chat_id": 42}),
             content: json!({"text": "done"}),
+            delivery_key: None,
+            attachment: None,
         };
+        let unkeyed = serde_json::to_value(&delivery).unwrap();
+        assert!(unkeyed.get("delivery_key").is_none());
+        assert_eq!(
+            serde_json::to_string(&delivery).unwrap(),
+            r#"{"channel":"mock-im","target":{"chat_id":42},"content":{"text":"done"}}"#
+        );
+        let keyed = ChannelDelivery {
+            delivery_key: Some("job:deliver:run-1:notify".into()),
+            ..delivery.clone()
+        };
+        assert_eq!(
+            serde_json::to_value(&keyed).unwrap()["delivery_key"],
+            "job:deliver:run-1:notify"
+        );
+        let binary = ChannelDelivery {
+            attachment: Some(super::ChannelAttachment {
+                media_type: "application/octet-stream".into(),
+                bytes: vec![0, 255, 1],
+            }),
+            ..delivery.clone()
+        };
+        assert_eq!(
+            serde_json::to_value(&binary).unwrap()["attachment"],
+            json!({
+                "media_type": "application/octet-stream",
+                "bytes": [0, 255, 1]
+            })
+        );
         let receipt = SendReceipt {
             message_id: "msg-9".into(),
             ts_ms: 1_762_000_000_001,

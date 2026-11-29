@@ -14,6 +14,7 @@ use serde_json::Value;
 
 use crate::error::ClientError;
 use crate::transport::KianClient;
+use crate::typed::JobStatusResult;
 
 /// One parsed frame of the SSE event stream.
 #[derive(Debug, Clone, PartialEq)]
@@ -44,6 +45,27 @@ pub enum SseFrame {
     /// `event: error` — the server failed the read; `data` is the
     /// message.
     Error(String),
+}
+
+/// One parsed frame of the one-shot job-status stream (ADR-088).
+///
+/// This is a separate type from [`SseFrame`]: the legacy per-session parser
+/// remains byte-compatible and gains no new variants.
+#[derive(Debug, Clone, PartialEq)]
+pub enum JobStatusFrame {
+    /// `event: status` — the one committed `{"version","view"}` snapshot.
+    Status(JobStatusResult),
+    /// `event: done` — the snapshot stream completed with data `ended`.
+    Done,
+    /// `event: error` — one coded JSON refusal.
+    Error(JobStatusError),
+}
+
+/// The coded refusal carried by a job-status `event: error`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct JobStatusError {
+    pub code: i64,
+    pub message: String,
 }
 
 impl KianClient {
@@ -111,6 +133,40 @@ impl KianClient {
         Ok(frames(resp))
     }
 
+    /// Opens the one-shot job-status SSE surface (ADR-088). It performs
+    /// one GET and yields exactly the server frames; no `Last-Event-ID` is
+    /// sent, because a reconnect is a fresh read rather than a resume.
+    pub async fn job_status_events(
+        &self,
+        run: &str,
+    ) -> Result<impl Stream<Item = Result<JobStatusFrame, ClientError>> + Send + 'static, ClientError>
+    {
+        let url = format!("{}/jobs/{}/events", self.base, encode_path_segment(run));
+        let resp = self
+            .http
+            .get(&url)
+            .header("accept", "text/event-stream")
+            .send()
+            .await
+            .map_err(|error| ClientError::Http(format!("{url}: {error}")))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            if let Some(error) = coded_http_error(&text) {
+                return Err(error);
+            }
+            return Err(ClientError::Http(format!("{url}: status {status}: {text}")));
+        }
+        Ok(job_status_frames(resp))
+    }
+
+    /// Reads and validates the complete one-shot status stream: exactly one
+    /// `status` frame, then `done`, then EOF. A stream `error` becomes the
+    /// same structured [`ClientError::Rpc`] the JSON-RPC method returns.
+    pub async fn job_status_snapshot(&self, run: &str) -> Result<JobStatusResult, ClientError> {
+        complete_job_status_stream(Box::pin(self.job_status_events(run).await?)).await
+    }
+
     async fn events_impl(
         &self,
         session: &str,
@@ -135,9 +191,94 @@ impl KianClient {
     }
 }
 
+async fn complete_job_status_stream<S>(mut frames: S) -> Result<JobStatusResult, ClientError>
+where
+    S: Stream<Item = Result<JobStatusFrame, ClientError>> + Unpin,
+{
+    let snapshot = match frames.next().await {
+        Some(Ok(JobStatusFrame::Status(snapshot))) => snapshot,
+        Some(Ok(JobStatusFrame::Error(error))) => {
+            return Err(ClientError::Rpc {
+                code: error.code,
+                message: error.message,
+            });
+        }
+        Some(Ok(JobStatusFrame::Done)) => {
+            return Err(ClientError::Malformed(
+                "job-status stream ended before its status frame".into(),
+            ));
+        }
+        Some(Err(error)) => return Err(error),
+        None => {
+            return Err(ClientError::Malformed(
+                "job-status stream closed before its status frame".into(),
+            ));
+        }
+    };
+    match frames.next().await {
+        Some(Ok(JobStatusFrame::Done)) => {}
+        Some(Ok(JobStatusFrame::Error(error))) => {
+            return Err(ClientError::Rpc {
+                code: error.code,
+                message: error.message,
+            });
+        }
+        Some(Ok(JobStatusFrame::Status(_))) => {
+            return Err(ClientError::Malformed(
+                "job-status stream emitted a second status frame".into(),
+            ));
+        }
+        Some(Err(error)) => return Err(error),
+        None => {
+            return Err(ClientError::Malformed(
+                "job-status stream closed before its done frame".into(),
+            ));
+        }
+    }
+    if frames.next().await.is_some() {
+        return Err(ClientError::Malformed(
+            "job-status stream continued after its done frame".into(),
+        ));
+    }
+    Ok(snapshot)
+}
+
+fn encode_path_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+fn coded_http_error(body: &str) -> Option<ClientError> {
+    let value: Value = serde_json::from_str(body).ok()?;
+    let error = value.get("error")?;
+    Some(ClientError::Rpc {
+        code: error.get("code")?.as_i64()?,
+        message: error.get("message")?.as_str()?.to_string(),
+    })
+}
+
 /// Incremental SSE parser over the response byte stream: buffer
 /// chunks, emit one item per `\n\n`-delimited frame.
-fn frames(resp: reqwest::Response) -> SseFrames {
+fn frames(resp: reqwest::Response) -> SseFrames<SseFrame> {
+    frames_with(resp, parse_frame)
+}
+
+fn job_status_frames(resp: reqwest::Response) -> SseFrames<JobStatusFrame> {
+    frames_with(resp, parse_job_status_frame)
+}
+
+fn frames_with<T>(
+    resp: reqwest::Response,
+    parse: fn(&[u8]) -> Result<Option<T>, ClientError>,
+) -> SseFrames<T> {
     // Map to owned Vec<u8> so the chunk type is nameable without a
     // direct `bytes` dependency (reqwest 0.12 does not re-export it).
     let chunks = resp
@@ -146,6 +287,7 @@ fn frames(resp: reqwest::Response) -> SseFrames {
     SseFrames {
         chunks: Box::pin(chunks),
         buf: Vec::new(),
+        parse,
     }
 }
 
@@ -154,20 +296,21 @@ type ByteChunks = Pin<Box<dyn Stream<Item = reqwest::Result<Vec<u8>>> + Send>>;
 
 /// [`futures::Stream`] of parsed SSE frames; `buf` holds bytes read but
 /// not yet terminated by a frame boundary.
-struct SseFrames {
+struct SseFrames<T> {
     chunks: ByteChunks,
     buf: Vec<u8>,
+    parse: fn(&[u8]) -> Result<Option<T>, ClientError>,
 }
 
-impl futures::Stream for SseFrames {
-    type Item = Result<SseFrame, ClientError>;
+impl<T> futures::Stream for SseFrames<T> {
+    type Item = Result<T, ClientError>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
         loop {
             if let Some(end) = frame_boundary(&this.buf) {
                 let frame: Vec<u8> = this.buf.drain(..end).collect();
-                match parse_frame(&frame) {
+                match (this.parse)(&frame) {
                     Ok(Some(frame)) => return std::task::Poll::Ready(Some(Ok(frame))),
                     Ok(None) => continue, // keep-alive / comment frame
                     Err(e) => return std::task::Poll::Ready(Some(Err(e))),
@@ -295,9 +438,78 @@ fn parse_frame(raw: &[u8]) -> Result<Option<SseFrame>, ClientError> {
     }
 }
 
+fn parse_job_status_frame(raw: &[u8]) -> Result<Option<JobStatusFrame>, ClientError> {
+    let text = String::from_utf8_lossy(raw);
+    let mut event: Option<String> = None;
+    let mut data = String::new();
+    let mut saw_field = false;
+    for line in text.split('\n') {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() || line.starts_with(':') {
+            continue;
+        }
+        let (name, value) = match line.split_once(':') {
+            Some((name, value)) => (name, value.strip_prefix(' ').unwrap_or(value)),
+            None => (line, ""),
+        };
+        match name {
+            "event" => {
+                event = Some(value.to_string());
+                saw_field = true;
+            }
+            "data" => {
+                if !data.is_empty() {
+                    data.push('\n');
+                }
+                data.push_str(value);
+                saw_field = true;
+            }
+            _ => {}
+        }
+    }
+    if !saw_field {
+        return Ok(None);
+    }
+    let Some(event) = event else {
+        return Ok(None);
+    };
+    match event.as_str() {
+        "status" => {
+            let snapshot = serde_json::from_str(&data).map_err(|error| {
+                ClientError::Malformed(format!(
+                    "job-status frame data is not the envelope: {error}"
+                ))
+            })?;
+            Ok(Some(JobStatusFrame::Status(snapshot)))
+        }
+        "done" => {
+            if data == "ended" {
+                Ok(Some(JobStatusFrame::Done))
+            } else {
+                Err(ClientError::Malformed(format!(
+                    "job-status done data is `{data}`, expected `ended`"
+                )))
+            }
+        }
+        "error" => {
+            let error = serde_json::from_str(&data).map_err(|error| {
+                ClientError::Malformed(format!("job-status error data is not coded JSON: {error}"))
+            })?;
+            Ok(Some(JobStatusFrame::Error(error)))
+        }
+        other => Err(ClientError::Malformed(format!(
+            "unknown job-status sse event `{other}` (expected status, done, error)"
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{SseFrame, frame_boundary, parse_frame};
+    use super::{
+        JobStatusError, JobStatusFrame, SseFrame, complete_job_status_stream, encode_path_segment,
+        frame_boundary, parse_frame, parse_job_status_frame,
+    };
+    use crate::typed::JobStatusResult;
 
     /// Frame boundaries handle both newline conventions.
     #[test]
@@ -407,5 +619,76 @@ mod tests {
         );
         // Compound shape naming no session.
         assert!(parse_frame(b"event: kian\nid: :7\ndata: {\"seq\":7}\n\n").is_err());
+    }
+
+    #[test]
+    fn job_status_frames_parse_the_additive_snapshot_set() {
+        let raw = br#"event: status
+data: {"version":7,"view":{"run_id":"digest@manual:ONE","status":"running"}}
+
+"#;
+        let Some(JobStatusFrame::Status(snapshot)) =
+            parse_job_status_frame(raw).expect("status frame")
+        else {
+            panic!("expected status frame");
+        };
+        assert_eq!(snapshot.version, 7);
+        assert_eq!(snapshot.view["run_id"], "digest@manual:ONE");
+        assert_eq!(
+            parse_job_status_frame(b"event: done\ndata: ended\n\n").unwrap(),
+            Some(JobStatusFrame::Done)
+        );
+        assert_eq!(
+            parse_job_status_frame(
+                b"event: error\ndata: {\"code\":-32009,\"message\":\"unknown_job_run\"}\n\n"
+            )
+            .unwrap(),
+            Some(JobStatusFrame::Error(super::JobStatusError {
+                code: -32009,
+                message: "unknown_job_run".into(),
+            }))
+        );
+        assert!(parse_job_status_frame(b"event: done\ndata: no\n\n").is_err());
+        assert!(parse_job_status_frame(b"event: kian\ndata: {}\n\n").is_err());
+    }
+
+    #[test]
+    fn job_status_paths_encode_the_run_as_one_segment() {
+        assert_eq!(
+            encode_path_segment("digest@manual:ONE/+"),
+            "digest%40manual%3AONE%2F%2B"
+        );
+    }
+
+    #[tokio::test]
+    async fn job_status_one_shot_requires_exactly_status_then_done() {
+        let snapshot = JobStatusResult {
+            version: 3,
+            view: serde_json::json!({"run_id": "digest@manual:ONE"}),
+        };
+        let frames = futures::stream::iter(vec![
+            Ok(JobStatusFrame::Status(snapshot.clone())),
+            Ok(JobStatusFrame::Done),
+        ]);
+        assert_eq!(complete_job_status_stream(frames).await.unwrap(), snapshot);
+
+        let frames = futures::stream::iter(vec![
+            Ok(JobStatusFrame::Status(snapshot)),
+            Ok(JobStatusFrame::Status(JobStatusResult {
+                version: 4,
+                view: serde_json::json!({}),
+            })),
+            Ok(JobStatusFrame::Done),
+        ]);
+        assert!(complete_job_status_stream(frames).await.is_err());
+
+        let frames = futures::stream::iter(vec![Ok(JobStatusFrame::Error(JobStatusError {
+            code: -32009,
+            message: "unknown_job_run".into(),
+        }))]);
+        assert!(matches!(
+            complete_job_status_stream(frames).await,
+            Err(crate::error::ClientError::Rpc { code: -32009, .. })
+        ));
     }
 }

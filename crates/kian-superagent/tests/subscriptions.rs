@@ -792,6 +792,8 @@ async fn mock_channel_round_trip_through_the_subscription_pipeline() {
 
     // Outbound round trip: send captures the delivery with a receipt.
     let delivery = ChannelDelivery {
+        delivery_key: None,
+        attachment: None,
         channel: "mock-im".into(),
         target: json!({"chat_id": 1}),
         content: json!({"text": "done"}),

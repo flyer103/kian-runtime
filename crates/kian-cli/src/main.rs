@@ -161,6 +161,8 @@ const USAGE: &str = "usage:
   kian job run <job> [--pack <dir>] [--base <commit>] [--force] [--slot <token>] [--config <path>] [--json]
                                          admit one manual run (a fresh manual:<token> slot by default);
                                          --pack hands a self-dev job its verified pack, --force overrides the breaker
+  kian job resume <run> --step <id> --assume-no-effect --reason <text> [--requested-by <id>] [--config <path>] [--json]
+                                         authorize exactly one continuation of a needs_operator effect hold
   kian job cancel <run> [--config <path>] [--json]
                                          ask the run's conductor to end the run cancelled
   kian --version                        print the version

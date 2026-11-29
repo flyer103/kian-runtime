@@ -12,10 +12,10 @@
 > and a read-only worker catalog. Where this document names such a fact it means the fact, not a
 > particular implementation.
 >
-> This contract adds **no** new event kind, **no** new authoritative table, **no** new HTTP route
-> and **no** new crate. It adds three additive event keys, two additive receipt fields, one
-> superagent.jobs config section, one rebuildable read projection, two metric names, and one CLI
-> verb group.
+> This contract adds **no** new event kind, **no** new authoritative table and **no** new crate. Its
+> additive plan fields, event keys and serving surfaces are introduced in the owning contract
+> sections; wire shapes are fixed by [API-CONTRACT](API-CONTRACT.md). The durable source remains the
+> run stream, its child streams and the durable inbox.
 
 ## 0. Scope and reading
 
@@ -46,8 +46,9 @@ A request reaches the runtime through one of three entries, and only one of them
 
 "Router is optional" therefore does not mean "every request is a job": it means the job path is one
 entry among several, and a deployment may run jobs with no Router at all. The plan is an internal run
-fact produced at admission; a caller supplies a job id, a slot and parameters, not necessarily plan
-bytes.
+fact produced at admission. A configured trigger resolves declared plan bytes; an operator may admit
+an inline plan, and the Router may author one, but every source passes the same admission primitive
+and freezes the same kind of marker.
 
 The four axes are trigger, plan, placement and evidence. They may influence each other only through
 the five named functions in §2.5. Everything else in this document is either a consequence of that
@@ -122,15 +123,42 @@ idempotent: (job, slot) names at most one run, forever.
 | cron | the firing id schedule_id@fire_time | one slot per scheduled instant; catch-up and overlap are trigger policy |
 | manual | manual:<26-character ULID> | one slot per operator request; an explicit slot may be supplied for idempotence |
 | alert | alert:<failed run id> | at most one alert run per failed run with an enabled alert declaration; a run without a committed failed verdict does not alert |
-| event | designed, not v1 | an event subscription may later resolve a slot |
+| parent | parent:<trigger id>:<occurrence id> | a committed source-run verdict is the occurrence; the source run and verdict seq are part of identity |
+| event | event:<trigger id>:<occurrence id> | a channel occurrence or committed source-session event is the occurrence |
+
+Configured `kind` is one of `cron`, `parent` or `event`; `alert` remains synthetic-only. A parent
+trigger names one source `job` and a non-empty, duplicate-free subset of run outcomes
+`succeeded|unverified|failed|cancelled`. It observes the committed run verdict, never a
+`session/ended` and never a step verdict. An event trigger selects exactly one source:
+
+* `channel` names a declared channel and uses the existing subscription matcher vocabulary:
+  `always`, `{mentions:<string>}` or `{topic:<string>}`. The adapter's non-empty `event_id` is the
+  channel occurrence; an empty id admits nothing.
+* `session` names one exact session UUID and a non-empty, duplicate-free set of existing durable
+  event kinds. It advances a durable per-trigger cursor only after the bounded committed batch has
+  been evaluated; read errors and inbox errors leave the cursor unchanged. A cursor ahead of the
+  source head is `cursor_ahead` and admits nothing until an operator resolves the inconsistency. An
+  unknown or empty source session waits. A permanently refused matching event advances only after
+  its refusal is audited, so it cannot block later events.
+
+A parent or event trigger refuses every cron-only field. Every trigger id is unique across schedules
+and jobs; `enabled:false` is validated and listed but observes nothing. A trigger added after a run
+settled does not backfill it: its parent watermark starts at the source job's current settled head.
+Occurrence observation is at least once, while admission identity is at most once. A trigger-created
+marker carries the source occurrence's `trigger_ref.ancestry`; before admission the coordinator
+refuses `event_trigger_cycle` when the target job equals any ancestor job. Parent jobs cannot name
+themselves, use the reserved `alert.` prefix, or form a declared parent-job cycle. A channel or
+session payload is referenced by identity and is not copied into the plan or model prompt merely
+because a trigger matched.
 
 A trigger resolves a slot into a run **decision**: which job, and which plan bytes. Resolution is a
-pure function of the admission request and the loaded configuration, and happens in the trigger's
-own actor. In v1 the only source is a declared job, so plan = resolve(job_id, loaded_config); a
-template is a declared plan with no trigger and resolves through the same config path. An inline or
-Router-authored plan is admitted only after the phase in §17.4 lands, and is validated and frozen by
-the same rule. The trigger never executes; it freezes the plan and admits one input row with a slot
-token.
+pure function of the admission request, committed source occurrence and loaded declarations, and
+happens before admission. A configured job resolves its declared plan; a template is a declared plan
+with no trigger and resolves through the same config path. Inline and Router-authored plans are
+validated, digested and frozen by the same admission rule. The trigger never executes; it freezes
+the plan and admits one input row with a slot token. A source contributes at most one bounded batch
+per pass; parent verdicts, channel events and session tails are evaluated in that order, which is an
+admission order rather than a run priority ([ADR-094](decisions/ADR-094-event-and-parent-triggers.md)).
 
 The cron trigger has one clock, one cursor and one firing record. It supports catch_up = skip or
 latest and overlap = skip, and nothing else in v1. A missed slot with catch_up = latest produces at
@@ -169,6 +197,8 @@ The axes may influence each other **only** through these named functions:
 | plan → evidence | checks(step.verify) | §11.2 |
 | attempt → evidence | observed(attempt events) | §11.3 |
 | evidence → trigger | alert(run, reason) = a new run of an alert job | §13.6 |
+| committed run verdict → trigger | parent_occurrence(run verdict) = one source-discriminated trigger occurrence | §2.1 |
+| exact plan reference → readiness | run_dependency(ref) = satisfied, pending, failed, or unreadable | §8.1 |
 
 No other cross-axis channel exists. A plan may not contain a placement decision beyond the checked
 pin of §9.2, a trigger may not contain plan content beyond the job id, a placement may not weaken a
@@ -184,15 +214,15 @@ table, a daemon, or a service.
 | **job** | config declaration | A named, reusable plan plus its limits. It carries no trigger and no state. |
 | **plan** | config, frozen per run | The ordered DAG of steps plus limits. Canonicalized to bytes and digested. Once a run is admitted, that copy is the plan. |
 | **step** | plan node | id, action, depends_on, requires, inputs, produces, timeout_ms, retries, effect, pin. A description, never an execution. |
-| **trigger** | existing runtime fact | What makes a run exist: a cron slot, a manual command, or an alert. Its only job is to admit one input row with a slot token. |
-| **slot** | derived string | The discriminator that makes (job, slot) unique: a fire time, manual:<ULID>, or alert:<failed run id>. |
+| **trigger** | existing runtime fact | What makes a run exist: a cron slot, a manual command, an alert, a parent verdict, or a channel/session event. Its only job is to resolve an occurrence and admit one input row with a slot token. |
+| **slot** | derived string | The discriminator that makes (job, slot) unique: a fire time, manual:<ULID>, alert:<failed run id>, or a deterministic parent/event occurrence slot. |
 | **run** | session | One execution of one job at one slot. A run is an ordinary session whose first input carries a job marker; its drain is driven by the conductor. There is no run table. |
 | **run id** | derived string | job_id@slot. |
 | **conductor** | loop driver decorator | The driver that runs a run session's drain. Stateless: every tick re-derives run state from committed events. |
 | **attempt** | derived pair | (step, attempt_no), attempt_no starting at 1. A retry is a new attempt, never a re-run of the same one. |
 | **dispatch record** | parent-side commit | The run stream's thread/started for one agent attempt, carrying the frozen placement and exec_worker. Written before the child is admitted, so a crash after it is a re-drive, not a lost spawn. |
 | **placement** | derived once per attempt | The resolved execution site for an agent step: a worker id. Deliver steps have no placement. Computed from requires × the catalog × declared priority, then committed. |
-| **artifact** | reference | One declared output of an attempt: name, media, bytes, sha256, ref, producer. The ref points at committed event bytes. Never a copy into a new store of record. |
+| **artifact** | reference | One declared output of an attempt: name, media, bytes, sha256, ref, producer. A text ref points at committed event bytes; a binary ref points at a disposable content-addressed blob. The event stream remains the store of record for identity and lineage. |
 | **effect** | plan attribute | read (retry freely) or write (a side effect that may have happened). Drives the retry gate (§10). |
 | **verdict** | event | An evidence/verdict on the run stream: gate, passed, checks, attempt, plus the additive job key. |
 | **step outcome** | derived enum | succeeded, unverified, invalid_output, timed_out, interrupted, needs_operator, failed. A skipped step has no attempt outcome; skipped is a step state. |
@@ -203,7 +233,7 @@ table, a daemon, or a service.
 | **driver** | loop driver | The single loop that advances a session, selected when the session is assembled and fixed for its life. For a job run it is the conductor; for any other session it is the ordinary loop, the Router driver, a worker loop, or a harness. |
 | **Router** | optional bundle session | An ordinary session that may act as front door, client, plan author and observer. It is never the driver of a job run and never a layer inside one. |
 | **plan_source** | additive input field | Audit provenance of the frozen plan: config, inline, or router. It never overrides the plan bytes or the digest. |
-| **plan_author** | additive input field | Audit provenance of the author: operator, a Router session id, or an external planner id. |
+| **plan_author** | additive input field | Audit provenance of the author: operator, or the full Router session UUID for a router plan. It is never an external planner id. |
 
 Two naming rules, stated so the vocabulary does not drift:
 
@@ -268,16 +298,19 @@ retried freely. effect: write may be retried only when the plan declares idempot
 previous attempt provably did not reach the effect. Otherwise the attempt is needs_operator and the
 run halts honestly instead of guessing.
 
-**J10 — Artifacts are references, not copies.** A text artifact is producer session, seq, bytes,
+**J10 — Artifacts are references, not copies.** A text artifact is producer session, seq, bytes and
 sha256 pointing into committed, immutable event bytes: no TTL, no storage, replayable forever. A
-binary artifact is a blob path plus digest and TTL, and a missing blob is artifact_unavailable (the
-check fails), never an empty string. An artifact over its declared cap is a failed attempt, never a
-truncation.
+binary artifact is producer identity, media type, byte count, sha256 and an event-carried blob
+reference. The blob is a disposable content-addressed cache with no per-blob TTL; the global
+artifact GC owns retention. A missing or unreadable blob is `artifact_unavailable` (the check fails),
+never empty bytes or success. An artifact over its declared cap is a failed attempt, never a
+truncation ([ADR-092](decisions/ADR-092-binary-artifacts.md)).
 
-**J11 — One clock per stage.** timeout_ms bounds exactly one attempt and is observed by the
-conductor. deadline_ms bounds exactly one run and is observed by the conductor. Neither is used to
-bound admission, dispatch, or queue pickup: "no candidate" is an instant refusal, not a slow
-timeout. A wait for a busy worker is bounded by defer_budget_ms and is a distinct fact.
+**J11 — One clock per stage, enforced by the parent.** timeout_ms bounds exactly one attempt and
+deadline_ms bounds exactly one run. At timeout or deadline, the parent conductor alone commits the
+attempt verdict, then admits its terminal child-cancel intent, then retries or settles. Neither
+clock bounds admission, dispatch or queue pickup: "no candidate" is an instant refusal, and a busy
+worker wait is bounded by defer_budget_ms.
 
 **J12 — Truth is monotone.** The first committed step verdict for an attempt, and the first
 committed run verdict for a run, are final. Facts that arrive later from an abandoned child are
@@ -308,12 +341,13 @@ candidate, cap exceeded, digest mismatch, gate failed, allowlist miss, budget ex
 conflict. Nothing runs anyway, nothing is dropped without a record, and an unreadable child stream
 is unknown — never "still running", never "dead".
 
-**J17 — Cancellation is a terminal close.** A cancelled run writes exactly one run verdict with
-outcome cancelled and ends session/ended with reason cancelled. It never resumes, never rebinds,
-never dispatches another step. Outstanding children are abandoned, not interrupted: the conductor
-has no write path into another session's stream. Their attempts settle interrupted with a cancelled
-check, without writing to the child; their later facts are ignored by the run. Cancel is idempotent
-by input key; a cancel that arrives after the run verdict is a no-op.
+**J17 — Cancellation is a terminal close.** The parent conductor settles every outstanding attempt,
+admits each child's durable terminal-cancel intent, and only then writes exactly one cancelled run
+verdict followed by the engine's one atomic session/ended{cancelled}. A read attempt, or a write
+with no effect fact, settles interrupted with a cancelled check; a write with a committed tool/call,
+receipt or other observable effect settles needs_operator. The child's own drain consumes the intent
+and ends cancelled; the parent never writes the child stream. Cancel is idempotent by input key; a
+cancel that arrives after the run verdict is a no-op.
 
 **J18 — The run verdict is the sole outcome record.** session/ended carries no job key. Status,
 settlement and alerting read the run verdict first. A terminal end without a run verdict is failed
@@ -385,13 +419,19 @@ Rules, in order of authority:
 7. The derived run session id must not already belong to a session without the same job marker. If
    it does, the trigger refuses to admit with run_identity_conflict; it never overwrites or reuses
    another session's stream.
-8. plan_source is config, inline or router; plan_author is operator, a Router session id, or an
-   external planner id. Both are audit provenance, never authority: the plan bytes and the digest
-   remain the only execution input. In v1 only source config with author operator is admitted; any
-   other source or author refuses with invalid_job_input until its phase lands.
+8. plan_source is config, inline or router; plan_author is operator, or the full Router session UUID
+   for a router plan. Both are server-minted audit provenance, never authority: the plan bytes and
+   the digest remain the only execution input. Config plans pair source `config` with author
+   `operator`; inline plans pair source `inline` with author `operator`; Router plans pair source
+   `router` with the Router session id. A caller-provided provenance field is refused.
 9. A session without a job marker is not a run and carries no plan. A request that does not choose the
    job path does not need one; a job run always does, but the plan may be resolved from a declaration
    and need not be written by the caller.
+10. Config, inline and Router plans use one admission primitive. It performs closed decoding, default
+    filling, validation V1–V38, secret scanning, canonicalization, digesting, identity derivation,
+    conflict checking, row construction, inbox admission and advisory wake. A refusal precedes every
+    side effect. Repeating the same `(job, slot, plan bytes, provenance)` deduplicates; a different
+    frozen identity is `run_identity_conflict` ([ADR-090](decisions/ADR-090-inline-and-router-authored-plan-admission.md)).
 
 The frozen plan is stored in the event, not in the content, for three reasons: events are the
 immutable record; the digest can be recomputed by any reader; and the plan cannot be confused with
@@ -418,12 +458,13 @@ tick(now):
   promote_inputs()                            # drain newly admitted rows first (cancel, notes, answers)
   facts = derive(run_stream)                  # pure: plan, dispatch records, verdicts, outcomes
   if facts.run_verdict: ensure_end(facts); return finished
-  if canceled(facts): write_run_verdict(cancelled); end(Cancelled); return finished
+  if canceled(facts): settle_outstanding(cancelled); ensure_child_cancel_intents(); write_run_verdict(cancelled); end(Cancelled); return finished
   if invalid_input(facts): write_run_verdict(failed, invalid_job_input); end(Failed); return finished
   for attempt in facts.outstanding:
       observe(child_stream(attempt))          # read-only
       if closed(attempt): settle_attempt(attempt)
-      elif attempt_timed_out(attempt, now): settle_attempt(attempt, timed_out)
+      elif attempt_timed_out(attempt, now): settle_attempt_from_cutoff(attempt)
+      ensure_child_cancel_intent(attempt)
   facts = derive(run_stream)                  # settlements above are now visible
   if all_steps_terminal(facts) and no_outstanding(facts):
       write_run_verdict(fold(facts))
@@ -454,7 +495,8 @@ Four properties are load-bearing:
   for observation, an inbox writer for child admits, a spawner for child creation, and a session
   writer for creation. It never touches another session's store rows and never mutates a projection.
 * **Cancellation is processed before observation and dispatch.** Once a cancel is consumed, no
-  further step is dispatched and the run verdict is cancelled. A step verdict already committed
+  further step is dispatched. Every outstanding attempt is settled and every child has a durable
+  terminal-cancel intent before the one cancelled run verdict. A step verdict already committed
   remains a fact; the run outcome is still cancelled.
 
 ### 5.4 Park, and why park is the only honest wait
@@ -481,11 +523,12 @@ Park mechanics:
 | Lease | untouched: one claim, ordinary heartbeat | a long park is not a crash; the claim count counts claims, not ticks |
 
 The conductor promotes its own inputs. Otherwise a control row admitted while the run parks would
-sit unconsumed until the run ended. The v1 meaning of a promoted row on a run stream:
+sit unconsumed until the run ended. The meaning of a promoted row on a run stream:
 
-| Row kind | v1 meaning |
+| Row kind | Meaning |
 |---|---|
-| control/interrupt, or a steer row whose content is exactly "cancel" | cancel the run: no new dispatch, outstanding attempts settle interrupted with no child write, run verdict cancelled, end cancelled |
+| control/interrupt, or a steer row whose content is exactly "cancel" | cancel the run: no new dispatch; outstanding attempts settle by the effect rule, each cut-off child receives a durable terminal-cancel intent, then one run verdict cancelled and end cancelled |
+| control/confirm action `effect-assumption` | resume one eligible needs_operator step exactly once under the accepted operator assertion; see §10.3 |
 | any other admitted message | recorded as an operator note on the run stream; no plan mutation. The exception is a second job-marked input, which is invalid_job_input (§5.2) and is never downgraded to a note. |
 
 Plan mutation by steer is deliberately out of scope. A plan is frozen at admit; a change is a new
@@ -533,25 +576,38 @@ Sequence:
    cancel is the same row and has no second effect.
 2. The conductor promotes the row before observation and dispatch. If a run verdict already exists,
    the cancel is a no-op; the run is already settled.
-3. For every outstanding attempt, the conductor writes a step verdict with outcome interrupted and
-   check cancelled, without writing to the child's stream. The child is abandoned.
-4. The conductor writes the run verdict with outcome cancelled, reason cancelled, and the list of
-   step states (settled attempts keep their earlier outcome; outstanding attempts are interrupted).
-5. The conductor yields the terminal-cancel outcome; the engine ends the session cancelled.
+3. For every outstanding attempt, the parent conductor commits one step verdict before requesting
+   child cancellation. A read attempt, or a write attempt with no committed tool/call, receipt or
+   other observable effect fact, is interrupted with check cancelled. A write with any such effect
+   fact is needs_operator with check cancelled and the effect evidence. An attempt with no child
+   session is settled by the same rule from the absence of a child effect.
+4. For each cut-off child session, the conductor admits the terminal job-child cancel intent under
+   `kian:job:child-cancel:<run>:<step>:<attempt>:<target_epoch>`. The row is accepted, deduplicated,
+   or satisfied by a proven terminal child. Any other result parks the conductor and retries the
+   same intent; it never skips the intent. A dispatch reservation with no child session needs no row.
+5. After every outstanding child has a durable cancel intent or is proven terminal, the conductor
+   writes one run verdict with outcome cancelled, reason cancelled, and the final step states. The
+   engine then writes exactly one session/ended{cancelled} for the run.
 
 Properties:
 
 * A cancelled run never resumes, never rebinds, never dispatches another step. It is terminal in the
   job sense and in the session sense.
-* A cancel that races a step completion: cancel is processed first in the tick, so the run is
-  cancelled even if the child had already completed but the conductor had not yet settled it. A step
-  verdict committed before the cancel remains; the run outcome is still cancelled.
+* A cancel that races a step completion is processed before observation, so the run is cancelled
+  even if the child had already completed but the conductor had not settled it. A step verdict
+  committed before the cancel remains; the run outcome is still cancelled.
 * A cancel that races the run verdict: first committed verdict wins. If the run verdict is first, the
   cancel is a no-op; if the cancel row is consumed first, the run is cancelled.
-* A cancel does not kill a live child and does not interrupt a tool future. The runtime has no write
-  path into another session's stream. The child ends whenever its own loop ends; its later facts are
-  on its own stream and are never folded into the run (J12). This is honest abandonment, not a
-  promise of preemption.
+* The parent writes only the child's inbox. The child's own drain consumes the terminal intent at
+  its next safe boundary, performs no further model or tool work, and ends session/ended{cancelled}.
+  This does not force-kill a process or cancel a wedged provider future; the durable intent is the
+  obligation, not a claim of physical preemption.
+* A child terminal end that races the intent satisfies it once the parent re-reads and proves the
+  child terminal. A later child fact is never folded into an already settled run.
+* Cancelling an unknown run admits nothing. Cancelling an already-settled run is an
+  `already_terminal` no-op. A missing child session is satisfied because there is no execution
+  target. Any other inbox write error or ambiguous result leaves the run unsettled and retries the
+  same intent key.
 * A cancelled run is never alerted. Only failed runs alert.
 
 ### 5.7 Interruption is not failure
@@ -568,6 +624,10 @@ The retry gate decides whether a new attempt is legal:
 A run session that ends interrupted because its drain was interrupted (crash, shutdown) has no run
 verdict and is resumable. It is not settled and not failed by the sweep. On takeover the conductor
 re-derives and continues. Only a run with a committed run verdict is settled.
+
+A job-child terminal cancel is different from an ordinary operator interrupt. The latter remains
+resumable. A job child consumes `{"terminal":true,"cause":"job_child_cancel"}` and ends cancelled,
+so it cannot resume into work for a run that has already settled.
 
 ### 5.8 Control drivers and the Router boundary
 
@@ -595,9 +655,14 @@ four ways, all outside the run:
    or template; decide the approval path.
 2. **Client.** Submit a run, read status, and cancel it through the ordinary public surfaces. It
    receives a run id, not a control handle over the conductor.
-3. **Plan author.** When the inline plan-admission phase lands, produce a candidate plan (or select
-   a declared job); the candidate is validated by the same rules as any other plan and is frozen at
-   admission. After admission the Router has no authority over it.
+3. **Plan author.** Produce a candidate plan through the `run_job` bundle tool or select a declared
+   job. `run_job` takes `{"job":"<job-id>","plan":<JobPlan>}` and no slot. It reads the committed
+   `tool/call` that invoked it and derives
+   `slot = "router:<uuid5(router-session, \"kian:router-run:\" + call.id)>"`; a replay of the same
+   call therefore resolves one run, while a different call id intentionally resolves a different
+   run. The tool is mounted only on the assembled Router session, validates through the same
+   admission primitive, admits the row and wakes; it never drives, places or settles the run.
+   After admission the Router has no authority over it.
 4. **Observer.** Read the same run, step and attempt projection as every other client; summarize,
    escalate, and submit a follow-up run.
 
@@ -652,6 +717,13 @@ alert_job(alert_id)        = "alert." + alert_id
 alert_run_id               = alert_job + "@alert:" + failed_run_id
 alert_input_key            = "kian:alert:" + failed_run_id
 cancel_input_key           = "kian:job:cancel:" + run_id
+effect_assumption_key      = "effect-assumption:" + run_session + ":" + step + ":" + prior_attempt
+child_cancel_key           = "kian:job:child-cancel:" + run + ":" + step + ":" + attempt + ":" + target_epoch
+delivery_key               = "job:deliver:" + run_session + ":" + step
+occurrence_id(trigger, o)  = uuid5(KIAN_NS, "kian:job:trigger:" + trigger + ":" + canonical_json(o))
+parent_event_slot          = "parent:" + trigger + ":" + occurrence_id
+channel_session_event_slot = "event:" + trigger + ":" + occurrence_id
+artifact_pair_key          = "job:artifact:" + step + ":" + attempt
 ~~~
 
 Notes:
@@ -670,10 +742,15 @@ Notes:
   from the failed run id. Two different failed runs never share an alert run. The alert. prefix is
   reserved: a declared job id may not start with it, so a synthetic alert job can never collide with a
   configured job.
+* Parent and event occurrences use canonical JSON in their occurrence id. Their slot formulas are
+  frozen admission identities; a different trigger id intentionally creates a different run even
+  when two triggers match the same source occurrence.
+* `delivery_key` excludes the attempt number so a retry, crash continuation or ADR-087 continuation
+  presents one logical message identity to a capable channel adapter.
 
 ## 7. Configuration
 
-### 7.1 One new section, one lowered trigger
+### 7.1 One declaration surface, several trigger sources
 
 The section is mounted at superagent.jobs; the excerpt below shows its body. It has three lists:
 plans, triggers and alerts.
@@ -738,6 +815,21 @@ jobs:
       catch_up: latest
       overlap: skip
 
+    - id: digest-after-parent
+      job: digest
+      kind: parent
+      parent:
+        job: source-digest
+        outcomes: [succeeded, failed]
+
+    - id: digest-after-main
+      job: digest
+      kind: event
+      event:
+        source: channel
+        channel: github
+        match: {topic: main}
+
   alerts:
     - id: digest-failed
       on_failure_of: digest
@@ -754,21 +846,23 @@ limits is the whole job's budget and defaults; it is not a plan node:
 | limits field | Default | Meaning | Section |
 |---|---|---|---|
 | deadline_ms | 1800000 | Wall-clock budget for the entire run, measured from the run input's ts. | §8.8 |
-| max_parallel | 1 | How many steps of one run may be in flight at once. v1 = 1. | §8.2 |
+| max_parallel | 1 | Work-slot ceiling for one run, accepted in 1..=32; only read agent attempts may overlap. | §8.2 |
 | prefer | [] | Job-wide default for every step's prefer list. A step's own list wins outright. | §9.3 |
 | accept_unverified | [] | Producer steps whose unverified outcome still satisfies a dependent. The run outcome becomes unverified, never succeeded. | §8.1 |
-| defer_budget_ms | 300000 | How long a step may wait for a capable but busy worker before failing no_candidate. | §9.4 |
+| defer_budget_ms | 300000 | How long a step may wait for a capable but busy worker before failing no_candidate, or for an unsettled cross-run dependency before settling dependency_failed. | §9.4 |
 | inline_max_bytes | 65536 | Largest artifact a step may inline into an agent consumer's task message. Larger artifacts may feed a deliver step by reference, but not an agent input. | §12.4 |
 | max_plan_bytes | 1048576 | Maximum canonical plan size at load. | §7.5 |
 | max_prompt_bytes | 65536 | Maximum bytes of one agent step's prompt at load. | §7.5 |
 
 Two structural decisions:
 
-**(a) A job carries no trigger; a trigger names a job.** The trigger list is lowered at load into
-the runtime's existing schedule vector, with a target that names the job. Everything the scheduler
-already owns then applies with no second scheduler: the durable cursor, claim-firing on
-(schedule_id, fire_time), misfire and catch-up, overlap skip, coalescing, one-shot-at-a-time, the
-settlement sweep, and the schedule CLI. A job trigger is a schedule whose turn is a job run.
+**(a) A job carries no trigger; a trigger names a job.** Configured `kind` is one of `cron`,
+`parent`, or `event`; `alert` remains synthetic-only. A cron trigger is lowered into the existing
+schedule vector, so the durable cursor, claim-firing, misfire/catch-up, overlap policy, coalescing,
+settlement sweep and schedule CLI apply unchanged. Parent, channel and session triggers are observed
+by the job trigger coordinator in that fixed admission order; they are not cron schedules and own no
+second scheduler. A trigger only admits a run; the conductor is always its driver
+([ADR-094](decisions/ADR-094-event-and-parent-triggers.md)).
 
 **(b) The job's resolved runtime form is a frozen value, not a live reference.** At trigger resolve
 time the tick loop canonicalizes the plan and embeds it in the input row (§5.2). Editing jobs.jobs
@@ -788,10 +882,11 @@ to a plan.
 | allow_offline | bool | false | Admit an Offline worker as the last-ranked candidate. Default false: a step cannot progress without tools, so dispatching to an offline worker is a guaranteed timeout. |
 | prefer | string[] | the job's limits.prefer, else [] | Worker ids this step would rather run on, in order; a soft tie-break inside the deterministic sort key. Absent or unrecognized ids rank nothing and never fail a load. Distinct from pin, a hard constraint. |
 | depends_on | string[] | [] | Step ids that must reach a success outcome first (§8.1). |
+| depends_on_runs | run-ref[] | [] | Exact `{job, slot, step, accept_unverified?}` cross-run gates. The target run id is `job@slot`; omitted when empty (§8.1). |
 | inputs | ref[] | [] | {step, name} artifact references; the producer's produces.name must exist (V5) and the producer must be a dependency (V29). |
-| produces | object | absent | {name, media: text or binary, max_bytes}. At most one per step in v1; absent = no artifact. |
-| output_schema | object | absent | JSON object passed to the child as its structured-output tool schema. At most 16 KiB. |
-| timeout_ms | u64 | 300000 | One attempt (§8.6). Observed, not enforced, for agent steps; see §8.6. |
+| produces | object | absent | {name, media: text or binary, max_bytes, selector?}. At most one per step. Binary media requires `{tool, artifact_name}`; text media forbids selector. |
+| output_schema | object | absent | Closed roster schema vocabulary over the child's final assistant text, at most 8 KiB canonical JSON. |
+| timeout_ms | u64 | 300000 | One attempt (§8.6). The parent conductor enforces it by settling the attempt and admitting a terminal child-cancel intent. |
 | retries | u8 | 0 | Extra attempts: total = retries + 1, at most 5 (V8). |
 | effect | read or write | read | The retry gate (§10). A write with retries > 0 and no idempotent: true is a config error (V7). Deliver is always write. |
 | idempotent | bool | false | Declares that repeating the effect is harmless. Only meaningful for effect: write. |
@@ -803,6 +898,20 @@ deliver steps use instead: channel (required), target (required, the channel's t
 ({text} or {from_artifact: {step, name}}, exactly one), timeout_ms, retries and verify. They have no
 requires, no pin, no prefer, no allow_offline, no produces and no output_schema. effect is write and
 idempotent is false; a successful delivery is proven by its receipt, not by a repeat-safe flag.
+
+A binary producer is an ordinary committed child-side tool receipt selected by the frozen plan:
+
+~~~yaml
+produces:
+  name: report
+  media: binary
+  max_bytes: 262144
+  selector: {tool: artifact_put, artifact_name: report}
+~~~
+
+The selected `tool/call` and successful `tool/result` pair must be unique, and the result's
+`content.output` must carry `{"name":<artifact_name>,"artifact":{"id","size","media_type"}}`.
+Binary artifacts may feed deliver steps by reference; they may not be inputs to agent steps.
 
 Publishing is not an action. A publishing step is an agent step with a prompt that uses the publish
 tool; the tool's own contract owns the publish sequence and its receipt, and the step declares
@@ -822,10 +931,13 @@ in declared order. resolved_plan has every default filled in. plan_digest is
   "explain this run" is answered without trusting the config file;
 * the step digest is over the frozen step, so a re-drive produces byte-identical prompts and
   dispatch records.
+* `depends_on_runs` is omitted when empty, preserving existing canonical plan bytes. When present,
+  every entry and its `accept_unverified` default is part of the frozen step and plan digest.
 
 ### 7.4 Validation
 
-All checks run at config load and refuse the whole config with a path-qualified message. Nothing is
+Plan rules run at config load for declared jobs and in the shared admission primitive for inline or
+Router-authored plans. They refuse the whole plan with a path-qualified message. Nothing is
 validated lazily except where stated. Unknown fields are refused on every struct.
 
 | # | Rule | Refusal |
@@ -839,30 +951,35 @@ validated lazily except where stated. Unknown fields are refused on every struct
 | V7 | effect: write with retries > 0 requires idempotent: true. Deliver is exempt only because its retry gate is receipt-based. | write effect must be idempotent to retry |
 | V8 | retries at most 5; timeout_ms at least 1000; timeout_ms * (retries + 1) <= deadline_ms. | budget cannot be spent |
 | V9 | deadline_ms at least 60000 and at least the largest step timeout. | invalid deadline |
-| V10 | max_parallel == 1 in v1. | max_parallel > 1 is not supported |
-| V11 | produces.max_bytes in 1..=262144; media: binary is refused in v1. | invalid artifact cap |
+| V10 | max_parallel is in 1..=32. The effective ceiling is min(max_parallel, plan step count). | invalid max_parallel |
+| V11 | produces.max_bytes in 1..=262144; media is exactly text or binary. | invalid artifact cap/media |
 | V12 | Every alerts[].channel differs from every deliver step's channel in the alerted job. | alert channel must be independent |
-| V13 | Every trigger's job exists; catch_up is skip or latest; overlap is skip. | unknown job / unsupported trigger policy |
+| V13 | Every trigger's job exists. A cron trigger uses catch_up skip or latest and overlap skip. A parent or event trigger disables every cron-only field rather than ignoring it. | unknown job / invalid trigger policy |
 | V14 | Every step is reachable from a root; no orphan subgraph. | unreachable step |
-| V15 | A job has at most one trigger in v1; that trigger uses overlap: skip and max_concurrent 1. | duplicate trigger / unsupported overlap policy |
-| V16 | deliver steps: channel, target and content present; content exactly one of {text} or {from_artifact}; no requires/pin/prefer/allow_offline/produces/output_schema; channel known to the channel registry at load; target shape valid for that channel; effect is write; idempotent false; retries at most 5. | unknown channel / invalid target / invalid deliver step |
-| V17 | output_schema is a JSON object of at most 16 KiB serialized. | invalid output_schema |
+| V15 | A lowered cron trigger uses overlap: skip and max_concurrent 1. A job may have additional parent/event triggers; their occurrence identity keeps those runs distinct. | duplicate trigger / unsupported overlap policy |
+| V16 | deliver steps: channel, target and content present; content exactly one of {text} or {from_artifact}; no requires/pin/prefer/allow_offline/produces/output_schema; channel known to the channel registry at load; target shape valid for that channel; when the deployment exposes the channel adapter's media capability, the plan is refused at load if that adapter cannot accept the selected artifact media, otherwise the conductor refuses the delivery before any intent or send with `delivery_media_unsupported` (§8.4); effect is write; idempotent false; retries at most 5. | unknown channel / invalid target / unsupported delivery media / invalid deliver step |
+| V17 | output_schema is a JSON object of at most 8 KiB canonical JSON, accepted exactly by the roster validator's closed keyword and type vocabulary. Unknown keywords, malformed values, non-object schemas and values outside the subset are refused. | invalid output_schema |
 | V18 | Prompts and schema strings contain no literal matching the secret redactor's patterns. | prompt contains a secret-shaped literal |
 | V19 | A job with no trigger is valid (manual-only); recorded, not an error. | — |
 | V20 | Every alerts[].on_failure_of names a declared job, and every trigger's job exists. A declared job id may not start with alert. (V31), so an alert declaration cannot name a synthetic alert job; a synthetic alert job has no alert declaration and no trigger, so an alert cannot chain. | unknown job / alert chain refused |
 | V21 | Every step resolves to at least one check after defaults. The only exception is an agent step listed in limits.accept_unverified with verify: [] exactly; that step settles unverified if its child completes and failed if it does not. A deliver step can never have verify: []. Every accept_unverified entry must name an agent step in this plan; an unknown entry or a deliver step refuses load. | plan declares no evidence |
 | V22 | prefer entries are non-empty, at most 128 bytes, unique within one list. | invalid prefer list |
-| V23 | For every artifact edge into an agent step, the producer's max_bytes is at most limits.inline_max_bytes. A deliver step's from_artifact edge is exempt because it reads by reference. | agent input exceeds inline cap |
+| V23 | For every text artifact edge into an agent step, the producer's max_bytes is at most limits.inline_max_bytes. A deliver step's from_artifact edge is exempt because it reads by reference. A binary artifact may never be an input edge to an agent step. | agent input exceeds inline cap / binary agent input refused |
 | V24 | canonical_json(resolved_plan) is at most limits.max_plan_bytes. | plan exceeds size cap |
 | V25 | Every agent prompt is at most limits.max_prompt_bytes. | prompt exceeds size cap |
 | V26 | The derived child task message is at most 1 MiB; a plan that would exceed it is refused at load, not truncated at dispatch. | task message exceeds cap |
-| V27 | Every check name is in the closed set of §11.2 and its parameters validate; artifact_within_cap names a produces on the same step or an input; delivery_receipt names a deliver step's channel and target. no_candidate, binding_conflict, artifact_unavailable, artifact_digest_mismatch, effect_gate and cancelled are conductor-added and are never declarable in verify. | invalid check |
+| V27 | Every check name is in the closed set of §11.2 and its parameters validate; artifact_within_cap names a produces on the same step or an input; delivery_receipt names a deliver step's channel and target; report_matches_schema is parameterless. no_candidate, binding_conflict, timeout, cancelled, artifact_unavailable, artifact_digest_mismatch, delivery_key_unsupported, delivery_media_unsupported, dependency_failed and effect_gate are conductor-added and are never declarable in verify. | invalid check |
 | V28 | optional: true requires on_failure: continue. | optional step must continue on failure |
 | V29 | Every inputs[i].step is a direct or transitive dependency of the consuming step. | input is not a dependency |
-| V30 | A declaration requesting a later-phase policy is refused at load: output_schema or report_matches_schema in v1, event or parent triggers. Binary produces and max_parallel > 1 already fail V11 and V10. | phase_unavailable |
+| V30 | A declaration requesting a policy whose phase in §17.4 is not implemented by the running build is refused at load rather than silently degraded. | phase_unavailable |
 | V31 | Alert ids match the job-id shape, are at most 58 bytes so alert. plus the id fits V1, and are unique; at most one alert declaration names the same job; the channel is known at load and the target validates for it; a declared job id may not start with alert., which is reserved for synthetic alert jobs. | invalid alert / duplicate alert / reserved job id |
 | V32 | No step declares the retired action publish. A publish is an agent step that calls the publish tool (§7.2), and a plan that names action: publish is refused before any publish-specific capability could be read. The publish field is refused on any step that is not the frozen publish action. | invalid action / invalid publish step |
 | V33 | publish_ok is allowed only on an agent step that declares exactly one step input (the patch it publishes) and retries: 0, and a plan declares at most one such step. A publish is never retried: a second publish could not tell a landed write from a missing one. | invalid publish step |
+| V34 | A step with output_schema includes report_matches_schema by default and cannot omit, duplicate or parameterize it. report_matches_schema without output_schema is refused, and output_schema on a deliver step is refused. | invalid structured-output check |
+| V35 | An inline or Router-authored plan has exactly `{id, limits, steps}` at the top level, contains no trigger, alert, provenance or job key, and `plan.id` equals the requested job id byte-for-byte. An inline file is one YAML document; JSON is accepted as a YAML subset. | invalid inline/router plan |
+| V36 | A binary produces declares exactly `selector: {tool, artifact_name}`, `selector.artifact_name` equals `produces.name`, and no text produces declares selector. Binary artifacts may feed only deliver steps in this phase; the selected channel adapter must declare the media class, refused at load when the deployment exposes adapter capability and otherwise by the conductor before any intent or send with `delivery_media_unsupported`. | invalid binary artifact |
+| V37 | Parent triggers have a declared source job and a non-empty, duplicate-free outcome subset; event triggers have exactly one `channel` or `session` source with the closed matcher/kind shape; every trigger id is unique across schedules and jobs; a disabled trigger is validated but observes nothing. Source-parent self-reference, the reserved `alert.` prefix and every declared parent-job cycle are refused. | invalid parent/event trigger / trigger cycle |
+| V38 | Every depends_on_runs entry names exactly one `(job, slot, step)` with a non-empty exact slot and no selector or unknown field; duplicates on one step, self-job references and cycles in the declared job graph are refused. A target job absent from current config is allowed because its exact historical run may exist. `accept_unverified` defaults to false. | invalid run dependency / dependency cycle |
 
 V21 deserves its own sentence: a plan that cannot produce evidence is not a plan, it is a prompt
 with extra steps. Evidence is the reason. The single exception is an explicit, named acceptance of
@@ -889,6 +1006,7 @@ ready(step, facts) :=
       attempts_used(step) == 0
    and step has no dispatch record or step verdict for attempt 1
    and every d in step.depends_on: outcome(d) in SUCCESS
+   and every r in step.depends_on_runs: run_dependency(r, facts) == satisfied
    and run not halted and run not cancelled and deadline not passed
 
 retry_due(step, facts, now) :=
@@ -898,12 +1016,17 @@ retry_due(step, facts, now) :=
    and now >= last_verdict_ts(step) + min(2000 * 2^(attempts_used(step) - 1), 60000)
    and step has no dispatch record or step verdict for attempt attempts_used(step) + 1
    and every d in step.depends_on: outcome(d) in SUCCESS
+   and every r in step.depends_on_runs: run_dependency(r, facts) == satisfied
    and run not halted and run not cancelled and deadline not passed
    and the effect gate permits another attempt
    and not artifact_failed(step)
 
 artifact_failed(step) := the last settled attempt's verdict carries artifact_unavailable or
                          artifact_digest_mismatch
+
+run_dependency(r, facts) :=
+      lookup_exact_run(r.job, r.slot)
+   -> satisfied | pending | failed | unreadable
 
 SUCCESS := { succeeded } union { unverified | producer is in limits.accept_unverified }
 ~~~
@@ -913,7 +1036,7 @@ unverified artifact is building on nothing. But a plan may declare limits.accept
 editorial case ("a digest with no receipts is still worth sending, but the run must not claim
 success"). Even then the run's outcome is unverified, never succeeded.
 
-A step that cannot be readied because a dependency failed is skipped, not attempted:
+A step that cannot be readied because an in-plan `depends_on` dependency failed is skipped, not attempted:
 
 * if the step is optional and on_failure: continue, the skip does not fail the run;
 * otherwise a skipped required step fails the run with reason dependency_failed;
@@ -928,16 +1051,45 @@ a truncated prompt. The same pre-check runs before a retry dispatch, so a vanish
 consume the retry budget. An artifact failure is terminal for the step: the stream cannot heal a
 missing ref or altered bytes, so the step settles failed and is not retried.
 
+A cross-run dependency names one exact `(job, slot, step)`; no latest-run, version or wildcard
+lookup exists. With `accept_unverified:false`, it is satisfied only by a committed target run
+verdict whose plan digest matches, a succeeded target run and a succeeded exact target step. With
+`accept_unverified:true`, the pair may instead be an unverified target run and unverified exact
+target step. A committed failure makes the edge failed; a missing verdict is pending; a read error
+is unreadable. Pending and unreadable consume no attempt and no work slot. At the defer bound the
+consuming step settles failed with conductor-added `dependency_failed`; at the run deadline the
+deadline reason takes precedence. An exact lookup back to the consuming run, or a lookup chain that
+revisits a run, refuses `dependency_cycle`
+([ADR-096](decisions/ADR-096-cross-run-dependencies.md)).
+
+A parent-trigger occurrence and a `depends_on_runs` entry name the same exact `job@slot` identity,
+but trigger causality and dependency readiness remain separate facts. A parent-triggered run does
+not inherit artifacts or budgets, and matching the trigger source does not silently satisfy a
+dependency.
+
 ### 8.2 Ordering
 
 Ready steps dispatch in plan declaration order, never in DAG-topological order. Two runs of the same
-plan therefore dispatch in the same order, which makes the streams diffable. max_parallel is 1 in
-v1, so order is observable as sequence; a later parallel mode keeps declaration order as the
-tie-break.
+plan therefore dispatch in the same order, which makes the streams diffable.
+
+`max_parallel` is a work-slot ceiling in 1..=32. A step with effective effect `read` is a parallel
+work unit. A write agent step and every deliver attempt are exclusive: each starts only when no
+other work unit exists, blocks every other start while in flight, and still occupies one slot.
+This preserves the serial write/effect boundary while allowing read fan-out
+([ADR-095](decisions/ADR-095-parallel-step-execution.md)).
+
+A work unit is committed work, not merely a live child: an outstanding dispatch record, a live
+child left by a settled attempt, and an outstanding `job.deliver` intent each count exactly once
+by `(step, attempt)`. A reservation counts before the child exists. One tick may advance several
+independent steps, but each step advances at most once: settle, first dispatch, or one due retry.
+Observation folds every outstanding attempt in plan declaration order, and a halted run continues
+settling work already in flight while starting no new work. Read candidates are considered in plan
+declaration order, and each successful reservation updates the remaining slot count and busy-worker
+set before the next candidate is placed.
 
 ### 8.3 Dispatch: the exact sequence for an agent step
 
-For one ready step, attempt n:
+For one ready step in the deterministic candidate order, attempt n:
 
 1. **Select placement** (section 9). This yields one worker id or a refusal (no candidate, all busy,
    pin unknown, pin ineligible). A refusal never creates a child.
@@ -992,21 +1144,32 @@ A deliver step has no placement and no child. It does not write thread/started. 
 2. If the run stream already has a receipt or a result for this call_id, this is a re-drive: reuse
    them and settle from the receipt when one exists, otherwise from the result's disposition
    (section 13.5). A result without a receipt is not evidence of delivery.
-3. Apply the effect gate (section 10): a deliver is a write, but its receipt is its proof. If an
+3. Read the committed delivery intent when one exists. A retry copies its exact channel, target,
+   shaped content, content sha256, `delivery_key` and, for a binary delivery, the exact attachment
+   bytes; it never re-reads the source artifact, re-shapes content or re-resolves the target.
+4. Check adapter capability before any intent or send. A keyed job delivery to an adapter that does
+   not support logical idempotency settles the attempt failed with conductor-added
+   `delivery_key_unsupported`, creates no tool/call, performs no send and consumes no retry budget.
+   A binary job delivery to an adapter that does not accept the artifact's media class settles the
+   same way with conductor-added `delivery_media_unsupported`.
+5. Apply the effect gate (section 10): a deliver is a write, but its receipt is its proof. If an
    earlier attempt for this step has an intent, no receipt, and no result that reports not_started,
    the current attempt must not be dispatched; the earlier attempt is needs_operator and the run
    halts.
-4. Resolve content: literal text, or read the artifact by reference, verify its sha256 and its cap.
-   A missing, over-cap or mismatched artifact settles the attempt failed with artifact_unavailable
-   before any intent is written; no send starts.
-5. Shape the content through the channel's policy: allowlist, echo guard, splitting, truncation
+6. Resolve content for a first attempt: literal text, or read the artifact by reference and verify
+   its sha256 and cap. For a binary artifact, verify the blob is readable and its bytes reproduce
+   the declared id, size and media type. A missing, over-cap or mismatched artifact settles the
+   attempt failed before any intent is written; no send starts.
+7. Shape the first attempt's content through the channel's policy: allowlist, echo guard, splitting, truncation
    policy. Shaping is deterministic for a frozen target and policy.
-6. Append tool/call with call_id, tool job.deliver, and the shaped content digest. The intent is
-   durable before the adapter is called.
-7. Call the channel adapter's send.
-8. On a delivered disposition: append channel/delivered with call_id, attempt, channel, target,
+8. Append tool/call with call_id, tool job.deliver, the shaped content digest, exact shaped content,
+   the stable `delivery_key` and, for a binary delivery, the verified attachment
+   `{media_type, size, sha256, base64}`. The intent is durable before the adapter is called.
+9. Call the channel adapter's send with the logical key; a binary delivery passes the exact verified
+   bytes.
+10. On a delivered disposition: append channel/delivered with call_id, attempt, channel, target,
    policy, words, parts_sent and parts_total, then append tool/result ok with the same call_id.
-9. On an error disposition: append tool/result with ok: false, the disposition, channel, target and
+11. On an error disposition: append tool/result with ok: false, the disposition, channel, target and
    call_id; settle per section 13.3.
 
 The receipt is not a return value that can be lost with the process. It is an event. The result after
@@ -1053,7 +1216,7 @@ child's stream through a read-only child-stream port and derives:
 | started / alive | the child's liveness: released for completed, cancelled or rotated; live for failed, interrupted or awaiting input; never started when there is no created session and no admitted input |
 | last activity | the maximum event timestamp on the child stream, 0 if empty |
 | report | the child's completion summary plus its final message |
-| artifacts | for each produces, the last assistant message with non-empty text and no tool calls, or the structured output payload (P2) |
+| artifacts | for text, the last assistant message with non-empty text and no tool calls; for binary, the unique committed producer receipt selected by `produces.selector` |
 | delivery receipt | channel/delivered on the child's stream for an agent-driven reply, or on the run's stream for a deliver step |
 
 Settlement writes exactly two facts for an agent attempt, in this order:
@@ -1073,27 +1236,26 @@ The attempt outcome is derived from the verdict plus the child's end reason and 
   needs_operator;
 * no terminal fact by timeout: timed_out, unless a write attempt has a tool/call fact, which is
   needs_operator;
-* schema validation fails (P2): invalid_output.
+* `report_matches_schema` fails: invalid_output.
 
-> **Honesty boundary: step timeouts are observed, not enforced.** An interrupt is consumed at a
-> driver's outcome boundaries, not inside an in-flight tool future. A child blocked inside a tool
-> call bound to an offline worker therefore never sees a control interrupt, and there is no
-> queue-pickup bound to fall back on. Consequences, stated rather than hidden:
->
-> * timeout_ms means "the conductor stops waiting and records timed_out", not "the child is killed".
->   v1 does not admit a control interrupt to the abandoned child: a drain has no write path into
->   another session's stream, so the child keeps its worker binding and ends whenever its own loop
->   ends. The attempt's outcome is final; a later fact from the abandoned child is never folded back
->   into the run.
-> * an abandoned write attempt is needs_operator, because it may still reach the effect;
-> * a retry that selects the same worker finds it busy (1:1 binding) and defers until the abandoned
->   child ends and releases the binding. The repeat preference ranks a freed worker after untried
->   workers but never bypasses 1:1; on a single-worker fleet a wedged child blocks every retry until
->   the child ends. The step still consumes its retry and defer budgets and the run fails once the
->   step is terminal; the abandoned child may keep the worker bound past that point.
-> * the designed fix is a cancellation seam that lets an interrupt cancel the in-flight tool future.
->   That is a core change and is out of v1. Until it lands, plans prefer short timeouts and read
->   effects over long blocking writes.
+At `dispatch_ts + timeout_ms`, capped by the run deadline, the parent conductor is the only
+authority that cuts off an attempt. It first reads the child stream and commits one step verdict:
+
+* a child already carrying a terminal fact is settled from that fact, not from the timeout;
+* a read step with no terminal fact is `timed_out`;
+* a write step with no committed `tool/call`, receipt or other observable external-effect fact is
+  `timed_out`;
+* a write step with any committed `tool/call`, receipt or other observable effect fact is
+  `needs_operator`; a `tool/result` is not required to make a `tool/call` effect-uncertain;
+* a write step whose child stream cannot be read at the cutoff is `needs_operator`.
+
+The conductor then admits a terminal child-cancel intent under the child-cancel key and may retry
+or settle only after that intent is accepted, deduplicated or proven unnecessary by a terminal
+child. A child blocked inside a tool or provider future consumes the intent at its next safe
+boundary; this contract does not claim physical process termination. A settled attempt never folds
+a later child fact into its outcome. The still-live child continues to occupy its worker and one
+work slot until it ends or releases the binding
+([ADR-091](decisions/ADR-091-enforced-step-timeout-and-child-cancellation.md)).
 
 ### 8.7 Retries
 
@@ -1131,10 +1293,11 @@ out by 09:15".
 On expiry:
 
 * no new dispatch;
-* every outstanding attempt is settled with outcome timed_out, except an outstanding write attempt
-  with a tool/call fact, which settles needs_operator because it may still land;
+* every outstanding attempt is settled by the cutoff rule above;
+* every cut-off child receives the durable terminal child-cancel intent before the run verdict;
 * the run verdict is failed with reason deadline_exceeded;
-* the run ends failed; live children are abandoned, not killed.
+* the run ends failed. The child's own drain ends cancelled at its next safe boundary; physical
+  process termination is not claimed.
 
 The deadline is a run bound and is never applied to an individual step; timeout_ms owns that. The
 two clocks can never double-bound one wait.
@@ -1158,6 +1321,7 @@ candidates(step, catalog) :=
 admissible(step, catalog, attempt) :=
     candidates(step, catalog)
       minus { w | w.state == Offline }                 unless step.allow_offline
+      minus { w | w is named by an outstanding dispatch record }
       minus { w | catalog.live_binding(w) is non-empty }
 ~~~
 
@@ -1173,10 +1337,12 @@ them:
   allow_offline: true. That default is what makes "no available worker" true at refusal time
   instead of by a long timeout.
 
-The live-binding exclusion is a hint, not authority. The catalog reports the session or thread
-currently bound to a worker; the hint may be stale by one heartbeat. The spawn admission is the only
-1:1 refusal authority. A stale view can select a busy worker, the spawn refuses binding_conflict,
-and the attempt settles failed with that check; placement never creates a second binding.
+The busy exclusion covers both a committed reservation whose attempt has no verdict and a worker
+whose referenced child is still live. A reservation therefore counts before its child session
+exists; `NeverStarted` is not free capacity. The catalog live-binding half is a hint, not authority.
+Spawn admission remains the only 1:1 refusal authority. A stale view can select a busy worker, the
+spawn refuses binding_conflict, and the attempt settles failed with that check; placement never
+creates a second binding.
 
 The repeat rule is a **preference**, not an exclusion:
 
@@ -1197,7 +1363,7 @@ If admissible is empty, distinguish four cases:
 |---|---|---|
 | no capable worker | candidates is empty | instant no_candidate; no child; attempt failed |
 | all capable workers are offline | candidates nonempty, every candidate is Offline, allow_offline false | instant no_candidate; no child; attempt failed |
-| all remaining candidates are busy | candidates nonempty, and every candidate that passes the offline filter has a live binding | defer, no verdict, until defer_budget_ms |
+| all remaining candidates are busy | candidates nonempty, and every candidate that passes the offline filter is reserved by an outstanding attempt or has a live binding | defer, no verdict, until defer_budget_ms |
 | pin unknown or ineligible | pin not in catalog, or requires not subset of its capabilities | instant no_candidate; no child; attempt failed |
 
 A deferral writes nothing: no verdict, no dispatch record, no child. It is a next_due_ms in the
@@ -1222,8 +1388,11 @@ day. Stickiness is expressed explicitly with prefer; a plan that wants a machine
 
 ### 9.4 Busy, refusal, and the defer budget
 
-* **A capable worker with a live binding is not a candidate for this attempt.** It is busy by the
-  1:1 rule. If every capable worker is busy, the step defers; it does not fail on the first tick.
+* **A capable worker with a committed reservation or live binding is not a candidate for this
+  attempt.** A reservation is busy before the child exists, and a settled attempt does not free a
+  worker whose child is still live. If every capable worker is busy, the step defers; it does not
+  fail on the first tick. Work-slot accounting remains separate: a waiting candidate is not a work
+  unit until it is dispatched.
 * **A deferral is not an attempt.** It has no attempt number, no dispatch record and no verdict. It
   is recorded only as status next_due_ms. When a worker frees, the next tick dispatches.
 * **The defer budget is anchored to durable facts, not to process memory.** defer_started(step) is the
@@ -1288,17 +1457,47 @@ of the gate.
 ### 10.3 needs_operator
 
 needs_operator is an outcome, not a retry. It means the runtime cannot decide whether the effect
-landed. The step settles needs_operator, the run halts, and the run verdict is failed with reason
-effect_unknown and failed_step naming the step. The ledger is the step verdict's effect_gate check,
-which names the evidence (tool/call, no result) and the decision.
+landed. The step verdict is failed with `effect_gate` naming the evidence. The conductor does not
+write a run verdict: the run drain ends `failed` as a resumable end, status reads as
+`interrupted`, and no alert is raised because there is no run verdict.
 
-v1 operator actions are:
+Only a trusted operator may make an explicit, audited one-shot assumption that the prior effect did
+not land:
 
-* re-run the job at a new slot, after inspecting the effect; or
-* cancel the run, which is terminal.
+~~~text
+kian job resume <run-id> --step <id> --assume-no-effect --reason <text> [--requested-by <id>]
+~~~
 
-A resume with --assume-no-effect is not v1: it would let an operator assert a fact the runtime could
-not prove. If it ships later, it is an explicit, audited operator action, not an automatic retry.
+The command admits the reserved row
+`{"kian":{"type":"control","action":"effect-assumption", ...}}` under
+`effect-assumption:<run-session>:<step>:<prior-attempt>`. The child drain consumes it into the
+existing `control/confirm` event kind with action `effect-assumption`. Its exact payload is `run`,
+`step`, `prior_attempt`, `assumed:"no_effect"`, `reason`, `requested_at_ms` and `requested_by` when the
+operator supplies an id; `run` is the run session id, never the slot-bearing run id.
+A Router, model, job step, public RPC, webhook, alert or channel message cannot submit it.
+
+Acceptance recomputes all eligibility from committed facts: a valid frozen marker, no run verdict,
+the latest step verdict is needs_operator from `effect_gate`, no later attempt, no consumed cancel,
+an unexpired run deadline, `effect:write` and `idempotent:false`. An unresolved publish or delivery
+intent also qualifies only when no committed negative result proves the external effect never
+started. Awaiting input, budget, schema failure, ordinary tool failure and settled runs do not
+qualify.
+
+The first accepted assumption authorizes exactly one continuation attempt numbered
+`prior_attempt + 1`. It is not a plan
+mutation, does not refund retries, and is not a second resume lane. Its timeout remains the frozen
+`timeout_ms`; a later timeout or deadline fails that final attempt honestly. Repeating the request
+or requesting a different assumption for the same unresolved attempt converges on the inbox key or
+refuses `already_resumed`. The continuation's normal verdict is followed by one run verdict; if it
+again settles needs_operator, the run fails with reason `effect_unknown`. Cancellation remains the
+only terminal action available while the hold or continuation is outstanding. A run with a
+committed legacy run verdict is settled and refuses resume with `already_settled`
+([ADR-087](decisions/ADR-087-resuming-an-unknown-effect.md)).
+
+Cancel, resume and final settlement follow normal committed stream order. A consumed cancel before
+acceptance wins. An accepted assumption followed by cancel cuts off the continuation and closes the
+run cancelled. Once a run verdict exists, later cancel and resume are no-ops or refusals; neither
+rewrites the verdict.
 
 ### 10.4 The ledger
 
@@ -1306,7 +1505,8 @@ The effect gate is not a separate store. It is a check on the step verdict:
 
 ~~~text
 { check: "effect_gate", passed: <retry was legal or the attempt was not retried>,
-  detail: "read" | "idempotent" | "no tool/call" | "tool/call without result" | "receipt" | "not_started" }
+  detail: "read" | "idempotent" | "no tool/call" | "tool/call observed" | "receipt" |
+          "the child stream is unreadable at cutoff" }
 ~~~
 
 The verdict is the audit record. An operator can read the step's tool/call and tool/result facts and
@@ -1381,24 +1581,28 @@ Rules:
 
 Plan checks are pure predicates over the attempt's own committed events. The set is closed; a plan
 cannot invent a predicate. Conductor-added checks record a decision the conductor made from committed
-facts, including the absence of a child; a plan cannot declare them. P2 adds report_matches_schema.
+facts, including the absence of a child; a plan cannot declare them.
 
 | Check | Parameters | Meaning |
 |---|---|---|
-| final_message_present | - | The child has a final assistant message with non-empty text and no tool calls, or the structured output payload when output_schema is set. |
+| final_message_present | - | The child has a final assistant message with non-empty text and no tool calls. This remains the presence check when output_schema is also declared. |
 | tool_result_since_last_user_input | - | At least one tool/result event after the child's last user input. |
 | no_error_tool_result_tail | k, 1..10 | The last k tool/result events contain no error. |
 | min_tool_results | n, 1..100 | At least n tool/result events in the attempt. |
-| artifact_within_cap | name | The named artifact exists, its bytes are at most produces.max_bytes, and its sha256 matches the ref. |
+| artifact_within_cap | name | The named artifact exists, its bytes are at most produces.max_bytes, and its sha256 matches. A binary artifact also requires the unique selected producer receipt, readable blob, matching size/media type and content digest. |
 | delivery_receipt | channel, target | A channel/delivered receipt for this attempt's call_id, this channel and this target exists, with no later error tool/result for the same call_id. |
 | publish_ok | - | The child of this attempt called the publish tool exactly once, with no arguments, and has a tool/result receipt that is ok: true with a 40-hex commit, the derived branch selfdev/<run_session>, and, when the gate is configured, gate.exit_code 0. An intent without a receipt is a failed check that settles needs_operator, never a pass. |
-| report_matches_schema | schema | P2. The structured output validates against the step's output_schema. |
+| report_matches_schema | - | The child's non-empty final assistant text is one JSON value that validates against the frozen step's `output_schema`. It never carries or overrides a schema. |
 | no_candidate | - | Conductor-added, not declarable. Placement produced no dispatchable candidate; detail is no_capable, all_offline, pin_unknown, pin_ineligible, or all_busy after the defer budget. |
 | binding_conflict | - | Conductor-added, not declarable. Spawn admission refused because the worker already has a live binding; no child exists. |
+| timeout | - | Conductor-added, not declarable. The parent conductor cut off the attempt at `timeout_ms` or the run deadline and names the evidence used to settle it. |
+| cancelled | - | Conductor-added, not declarable. The attempt was settled cut-off by run cancellation; a terminal child-cancel intent is then admitted to the child inbox. |
 | artifact_unavailable | - | Conductor-added, not declarable. A required input artifact is missing, over cap or unreadable; the step does not consume a substitute. |
 | artifact_digest_mismatch | - | Conductor-added, not declarable. A readable artifact's bytes do not match the ref's sha256; the stream is corrupt and the step fails rather than consuming altered bytes. |
+| delivery_key_unsupported | - | Conductor-added, not declarable. A keyed job delivery was refused before any intent or send because the concrete channel adapter does not support logical idempotency. |
+| delivery_media_unsupported | - | Conductor-added, not declarable. A binary job delivery was refused before any intent or send because the concrete channel adapter does not declare support for the artifact's media class. |
+| dependency_failed | - | Conductor-added, not declarable. An exact cross-run dependency could not satisfy its closed success set before the defer bound; detail is run_not_found, run_unreadable, run_failed, step_failed, unverified_not_accepted, run_identity_conflict or dependency_cycle. |
 | effect_gate | - | Conductor-added, not declarable. Records the retry decision: passed when no retry was attempted or a retry was legal, failed when the attempt is needs_operator. Detail names the evidence. |
-| cancelled | - | Conductor-added, not declarable. The attempt was settled interrupted because a cancel was consumed; the child was not written. |
 
 A check that cannot be evaluated (for example, artifact_within_cap when no artifact was produced)
 is a failure, not an abstention. The one exception is an explicit verify: [] accepted by
@@ -1413,9 +1617,9 @@ total and disjoint; skipped is a step state, not an attempt outcome:
 |---|---|
 | succeeded | The child completed (agent) or a receipt for this attempt is committed (deliver), and every check, including the section 13.4 receipt check, passed. |
 | unverified | The step is in accept_unverified with verify: [], and the child completed. There is no evidence; this is a first-class non-success. |
-| invalid_output | P2: the structured output does not validate against output_schema. |
-| timed_out | No terminal child fact by timeout_ms. If a write attempt has a tool/call, the outcome is needs_operator instead. |
-| interrupted | The child ended interrupted. If a write attempt has a tool/call, the outcome is needs_operator instead. |
+| invalid_output | A mandatory `report_matches_schema` check fails because the final output is missing, is not one JSON value, or violates the schema. |
+| timed_out | The parent conductor observes timeout_ms or the run deadline with no terminal child fact, and the attempt is read or its write has no committed effect fact. A write with a tool/call, receipt or other observable effect fact is needs_operator instead. |
+| interrupted | The child ended interrupted or was cut off by cancellation. A write with a tool/call, receipt or other observable effect fact is needs_operator instead. |
 | needs_operator | The effect gate cannot prove whether the effect landed. |
 | failed | The child ended failed or released other than completed; a check failed; an artifact exceeded its cap; an input was unavailable; a dispatch was refused; or no evidence exists and the step is not in accept_unverified. |
 | skipped (step state) | A dependency did not succeed and the step was not attempted. There is no attempt verdict. |
@@ -1446,7 +1650,9 @@ Rules:
 * An optional step's non-success does not fail the run, except needs_operator, which is always
   fatal to a successful run. A required step's skip fails the run.
 * A run with any unverified step is unverified, never succeeded.
-* A run with a needs_operator step is failed with reason effect_unknown, never unverified.
+* A run with a needs_operator step has no run verdict while the operator hold is open and reads as
+  interrupted. A continuation permits normal settlement; a second needs_operator in that
+  continuation settles failed with reason effect_unknown. It is never unverified.
 * The run verdict's passed flag is true only for succeeded.
 
 The run verdict's reason, when present, is one of: child_identity_conflict, step_failed,
@@ -1471,7 +1677,8 @@ the truth, and the end is a lifecycle detail.
 
 If a step does not declare verify, the default is:
 
-* agent: final_message_present, plus artifact_within_cap for every produces;
+* agent: final_message_present, plus artifact_within_cap for every produces, plus the mandatory
+  parameterless report_matches_schema when output_schema is present;
 * deliver: delivery_receipt for the step's channel and target.
 
 A publish step is an agent step that declares publish_ok explicitly (V33); it has no implicit
@@ -1501,15 +1708,41 @@ A text artifact is:
 The ref points at committed event bytes. The artifact is not copied into a new table and has no TTL.
 A reader that has the event stream can replay the exact bytes forever.
 
+A binary artifact replaces `ref` with an event-carried blob reference:
+
+~~~json
+{
+  "name": "report",
+  "media": "binary",
+  "bytes": 8192,
+  "sha256": "sha256:77de...",
+  "blob": {"artifact":{"id":"77de...","size":8192,"media_type":"application/pdf"}},
+  "producer": {"run": "digest@...", "step": "compose", "attempt": 1}
+}
+~~~
+
+The blob is a disposable content-addressed cache, not a second store of record. There is no
+per-blob TTL, reference count, pin manifest or job-specific retention clock. The configured global
+artifact GC owns retention. Losing a blob makes the artifact unavailable; the committed producer
+receipt and artifact identity remain auditable.
+
 ### 12.2 The producer
 
-An agent step's artifact is its final answer: the last assistant/message with non-empty text and no
-tool calls. When the step declares output_schema (P2), the artifact is the structured output payload
-instead. There is no child tool named job.artifact; the child is not asked to announce anything. The
-conductor derives the artifact from the child's own stream, so a model cannot forget to declare it.
+A text artifact is the child's last assistant/message with non-empty text and no tool calls. When
+`output_schema` is present, the validator parses a copy of that final text but the artifact still
+references its exact UTF-8 bytes, preserving whitespace, key order, escaping and number spelling. A
+valid result is committed through the artifact pair before the step verdict; a crash between the
+pair and verdict re-validates the same stream prefix to the same check result.
+
+A binary artifact is selected only by the frozen `produces.selector`. On the child stream there
+must be exactly one matching successful `tool/call` plus `tool/result` pair whose result output is a
+canonical `{"name":<artifact_name>,"artifact":{"id","size","media_type"}}`. Zero matches,
+multiple matches, a malformed receipt or a missing call/result counterpart is
+`artifact_unavailable`. The conductor verifies the blob's size, media type and sha256 before
+committing the job artifact.
 
 A deliver step produces nothing. A step that declares produces but never produces a final message
-fails artifact_within_cap; it does not invent an empty artifact.
+fails its artifact check; it does not invent an empty artifact or substitute another tool result.
 
 ### 12.3 The artifact pair and its repair
 
@@ -1518,7 +1751,7 @@ The conductor commits the artifact on the run stream as an ordinary tool/call pl
 ~~~text
 tool/call   call_id = job:artifact:<step>:<attempt>
             tool = job.artifact
-            args = {ref: <artifact ref>}
+            args = {artifact: <artifact ref>}
 tool/result call_id = job:artifact:<step>:<attempt>
             ok = true
             artifact = <artifact ref>
@@ -1528,9 +1761,12 @@ Rules:
 
 * The pair is committed before the step verdict, so artifact_within_cap can read it.
 * The pair is idempotent by call_id. If the call exists and the result exists, the conductor
-  recomputes the sha256 and compares; a mismatch fails the step with artifact_digest_mismatch.
+  re-verifies the text bytes or binary blob. A text digest mismatch fails the step with
+  artifact_digest_mismatch; an unreadable or missing binary blob fails with artifact_unavailable.
 * If the call exists and the result is missing (crash between appends), the conductor appends the
   missing result. It does not append a second call.
+* If the result exists and the call is missing, the conductor appends the missing call with
+  `args = {artifact: <artifact ref>, orphan_result: true}`. It never commits a second pair.
 * If both are missing, the conductor commits both. It never appends a duplicate pair for the same
   attempt.
 * The pair is written by the conductor, not by the child. A child's own tool calls are ordinary
@@ -1548,19 +1784,32 @@ Rules:
 * A **deliver** from_artifact edge is exempt from the inline cap: the conductor reads the bytes by
   ref, verifies the sha256, and sends them. A 256 KiB artifact can be delivered without being
   inlined into a model prompt.
-* Binary artifacts are designed, not v1. They need an upload seam and a blob root, and V11 refuses
-  media: binary. When they land, a missing blob is artifact_unavailable; it is never an empty
-  string.
+* A binary artifact may feed only a deliver step in this phase. Its channel adapter must declare
+  support for the media class: the plan is refused at load when the deployment exposes adapter
+  capability, and otherwise the conductor refuses the delivery before its intent or send with
+  `delivery_media_unsupported`. The conductor passes the exact verified bytes to the adapter.
+  Binary bytes and previews are never rendered into an agent prompt.
+* A missing blob after the delivery intent is an unknown delivery effect under the existing gate.
+  A missing blob before the intent is `artifact_unavailable` and starts no send.
 * Text artifacts have no TTL. Deleting the producer session would break the ref, so retention obeys
   the same rule as the event stream: the bytes are kept as long as the run is readable.
 
 ### 12.5 Availability
 
-An input artifact that is missing, unreadable or over cap is caught by the pre-dispatch input check
-and fails the attempt with artifact_unavailable. If the producer's ref is readable but the bytes no
-longer match its sha256, the attempt fails with artifact_digest_mismatch: that is a corrupt stream,
-not an artifact. Either way the attempt is failed, the run fails when the step is terminal, and the
-conductor does not retry the producer silently or substitute an empty string.
+An input text artifact that is missing, unreadable or over cap is caught by the pre-dispatch input
+check and fails the attempt with artifact_unavailable. If its ref is readable but the bytes no
+longer match sha256, the attempt fails with artifact_digest_mismatch: that is a corrupt stream, not
+an artifact. A binary producer's missing receipt, ambiguous receipt, malformed metadata, missing
+blob or unreadable blob is artifact_unavailable; readable bytes with a different digest are
+artifact_digest_mismatch. These failures are terminal for the step, do not retry, and never
+substitute an empty artifact or another producer.
+
+The structured-output check has three closed refusals: no non-empty final assistant text, text that
+is not exactly one JSON value, or a value that fails the schema. Each produces a failed
+`report_matches_schema` row and step outcome `invalid_output`; none produces an artifact, coerced
+value, prose fallback or copied rejected value. The child keeps the roster's at-most-one correction
+turn. The conductor injects no second correction and consults the existing retry budget only after
+the child ends.
 
 ## 13. Delivery and alerts
 
@@ -1571,6 +1820,17 @@ capability requirement and no child session. The channel adapter is server-side;
 calls it with the frozen target and the shaped content. The adapter's allowlist, echo guard,
 splitting and truncation policy are part of the send, not part of the plan.
 
+Every job delivery carries a stable logical `delivery_key`, derived once as
+`job:deliver:<run-session>:<step>` and excluding the attempt number. The channel seam's additive
+`ChannelDelivery.delivery_key` is optional, non-empty and at most 256 UTF-8 bytes; unkeyed legacy
+deliveries omit it byte-identically. An adapter advertises
+`supports_delivery_idempotency() -> bool`, default false. A keyed job delivery to a non-capable
+adapter is refused before the delivery intent and before `send`. A capable adapter must collapse a
+repeated key for its declared horizon and return the original outcome. For multipart sends it
+derives each part key from exactly `(logical key, part index, part count)` with a length-framed,
+domain-separated SHA-256 encoding
+([ADR-089](decisions/ADR-089-channel-delivery-idempotency.md)).
+
 ### 13.2 The sequence
 
 See section 8.4 for the dispatch sequence. The delivery-specific rules are:
@@ -1578,9 +1838,14 @@ See section 8.4 for the dispatch sequence. The delivery-specific rules are:
 * The content is either literal text or one artifact, read by reference and digest-verified.
 * Shaping happens before the intent is appended. The same frozen target and policy produce the same
   shaped bytes on a re-drive.
-* The intent is a tool/call with call_id job:deliver:<step>:<attempt>, tool job.deliver. It is
-  committed before the adapter is called. A crash after the intent and before the receipt is an
-  unknown effect, not a safe retry.
+* The intent is a tool/call with call_id job:deliver:<step>:<attempt>, tool job.deliver. It records
+  the exact shaped `channel`, `target`, `content`, `delivery_key`, content sha256 and, for binary
+  content, the exact verified `attachment {media_type, size, sha256, base64}` before the adapter is
+  called. A crash after the intent and before the receipt is an unknown effect, not a safe retry.
+* A job retry or accepted effect-assumption continuation copies the committed intent bytes and
+  changes only the attempt-scoped call id. It does not re-read the source artifact, re-shape
+  content, re-resolve the target or recompute the key. If the copied bytes fail their recorded
+  digest, the attempt fails.
 * A successful send produces one channel/delivered receipt with call_id, attempt, channel, target,
   policy, words, parts_sent and parts_total. The receipt is committed before the ok result.
 * A failed send produces a tool/result with ok: false and a disposition. It does not produce a
@@ -1593,6 +1858,8 @@ See section 8.4 for the dispatch sequence. The delivery-specific rules are:
 | Adapter disposition | Durable facts | Attempt outcome | Retry |
 |---|---|---|---|
 | delivered | receipt, then ok result | succeeded (if the receipt check passes) | no |
+| delivery_key_unsupported | no intent, no send | failed | no; static adapter capability |
+| delivery_media_unsupported | no intent, no send | failed | no; static adapter capability |
 | not_started | error result | failed | yes, if budget; the send did not start |
 | unavailable | error result | failed | yes, if budget |
 | delivery_failed | error result | failed; needs_operator if the adapter says a part may have landed | yes, only if budget and no part may have landed |
@@ -1623,15 +1890,20 @@ is not evidence of success.
 ### 13.5 Crash repair
 
 * Crash after the intent, before the adapter returns: intent with no receipt. The attempt is
-  needs_operator; no automatic retry. The child (none) and the target are frozen.
+  needs_operator; no automatic retry. The intent, logical key, shaped bytes and target are frozen.
 * Crash after the adapter returns, before the receipt: same as above. The runtime cannot know
-  whether the message landed.
+  whether the message landed. An accepted operator continuation presents the same logical key.
 * Crash after the receipt, before the ok result: the next tick sees the receipt for the call_id. If
   no later error result exists, it appends an ok result and settles succeeded. The receipt is the
   commit; the result is repaired.
 * Crash after the ok result, before the step verdict: the next tick sees the receipt and result and
   settles succeeded. No second send.
 * Crash after the step verdict: first verdict is final; the run continues.
+
+A capable adapter's duplicate observation may appear in result detail, but the receipt is still the
+evidence. The adapter owns part-level dedupe because only it owns the split boundary and external
+idempotency horizon. The guarantee ends if the adapter loses its key record or the external system
+ignores the key.
 
 ### 13.6 Alerts
 
@@ -1663,6 +1935,8 @@ refused invalid_job_input. The marker is validated, not cryptographically authen
 itself is a trusted local control path. Its channel must differ from every deliver channel of the
 failed job (V12). Its content is a short human-readable failure report: job, run, failed step,
 reason and a pointer to the run. It is not a retry and it does not carry the failed run's artifacts.
+Its delivery key uses the same `job:deliver:<run-session>:<step>` derivation from the synthetic alert
+run and step, so a redelivery of one alert remains one logical message.
 
 Admission:
 
@@ -1701,30 +1975,35 @@ unset:
 
 | # | Fact | Where | Shape |
 |---|---|---|---|
-| A1 | input/admitted.job | the run's first input | {run_id, job_id, slot, trigger, plan_source, plan_author, plan_digest, plan:{steps,limits}} |
+| A1 | input/admitted.job | the run's first input | {run_id, job_id, slot, trigger, trigger_ref?, plan_source, plan_author, plan_digest, plan:{steps,limits}}; trigger is `cron\|manual\|alert\|parent\|event`; trigger_ref carries the trigger id, source and canonical occurrence plus ancestry |
 | A2 | thread/started.job | the run stream, for an agent attempt | {run, step, attempt, step_digest, effect, candidates, rationale}; the top-level thread/started worker is the execution site |
 | A3 | evidence/verdict.job | the run stream, at a step or run gate | step: {run, step, attempt, outcome}; run: {run, outcome, plan_digest, steps, failed_step?, reason?} |
-| A4 | channel/delivered.call_id | the run stream, on a delivery receipt | call_id and attempt, added to the existing receipt fields |
+| A4 | channel/delivered | the run stream, on a delivery receipt | call_id and attempt added to the existing receipt fields; the matching job.deliver tool/call carries delivery_key and the exact shaped content |
+| A5 | control/confirm.action | the run stream when an operator resumes an unknown effect | additive action value `effect-assumption` with the exact §10.3 payload; ordinary confirmation action is unchanged |
+| A6 | control/interrupt | a child stream consuming a terminal parent cancel | additive `terminal:true` and `cause:"job_child_cancel"`; absent terminal means false and cause without terminal is malformed |
 
 A1 is authority for the frozen plan. plan_source and plan_author are optional audit provenance,
 omitted in older rows and read as config/operator when absent; they never override plan or plan_digest.
-A2 is the dispatch record; it is written only for agent steps. A3 is the only outcome record. A4
-correlates a receipt with the attempt that produced it.
+Parent and event occurrences are additive `trigger` values plus `trigger_ref`; they are not new event
+kinds. A2 is the dispatch record; it is written only for agent steps. A3 is the only outcome record.
+A4 correlates a receipt with the attempt that produced it and carries the logical retry identity in
+the committed intent. A5 and A6 are additive actions/keys on existing control kinds.
 
 No session/ended job key is written. No job status column is written. No run table is written.
 
-### 14.2 No new kind, table, route or crate
+### 14.2 No new kind, table or crate
 
 This contract introduces:
 
-* no new event kind: A1-A4 are additive keys/fields on existing kinds;
+* no new event kind: A1-A6 are additive keys, values or actions on existing kinds;
 * no new authoritative table: the run index (section 15.2) is a rebuildable read projection, not
   truth;
-* no new HTTP route: the CLI reads the store;
-* no new JSON-RPC method, SSE frame or environment variable;
 * no new crate: the conductor is a driver decorator in the existing bundle.
 
-It does add two metric names and one CLI verb group.
+The additive status surfaces `GET /jobs/{run}`, JSON-RPC `job_status` and the one-snapshot
+`GET /jobs/{run}/events` stream serve the same RunView. Their wire shapes are owned by
+[API-CONTRACT](API-CONTRACT.md); this contract owns the view. No environment variable is added.
+Status also adds the resume command and the job CLI verb group.
 
 ### 14.3 Metrics
 
@@ -1759,6 +2038,7 @@ RunView:
 | plan_digest | the frozen plan digest |
 | plan_source, plan_author | audit provenance from A1; absent when the row predates the field |
 | status_basis | `runtime` when the read-only runtime input was supplied, else `stream_only` |
+| cost | the run-scoped estimate object below |
 | steps | StepView[] |
 
 StepView:
@@ -1770,6 +2050,7 @@ StepView:
 | attempts | AttemptView[] |
 | next_due_ms | retry backoff or the section 9.4 defer budget, if waiting |
 | gate, checks | the latest settled attempt's verdict, if any |
+| cost | the sum over this step's attempts |
 
 AttemptView:
 
@@ -1780,6 +2061,46 @@ AttemptView:
 | started_ms, ended_ms | first dispatch event for agent, delivery intent tool/call for deliver; absent when the attempt settled before writing either; ended_ms is the step verdict event |
 | outcome | the step outcome |
 | gate, checks | the verdict's gate and check results |
+| cost | the estimate for this attempt |
+
+RunView, StepView and AttemptView carry the same additive cost object:
+
+~~~text
+cost := {
+  basis: "estimate",
+  state: "open" | "settled",
+  as_of_ms: <u64>,
+  tokens: {input_tokens, output_tokens, cache_read_input_tokens, cache_miss_input_tokens,
+           cache_creation_input_tokens},
+  requests: {total, with_usage, usage_unknown, unpriced, priced},
+  coverage: {usage: "complete"|"partial"|"unknown", pricing: "complete"|"partial"|"unavailable"},
+  priced_subtotal_micros: <u64>,
+  estimated_cost_micros: <u64>|null,
+  currency: <str>|null,
+  price_book_available: <bool>
+}
+~~~
+
+The projection starts from committed `thread/started.job` dispatch records, follows only those child
+sessions, and reads committed `turn/end.usage`, the `step/request`/`slot/fallback` attribution and
+the attempt's first committed step verdict. Usage at or before that verdict belongs to the attempt;
+later abandoned-child usage does not. An open attempt includes currently committed usage and may
+grow. Failed, timed-out, interrupted and needs_operator attempts with child usage remain included.
+A step sums its attempts; a run sums its steps, with skipped steps contributing zero. Deliver and
+retired conductor-only actions have no model turn and contribute zero. Agent-backed publish work is
+ordinary agent usage.
+
+Known token components are positive measurements. Missing usage increments `usage_unknown`, known
+usage without a price increments `unpriced`, and neither contributes an invented zero-valued cost.
+`estimated_cost_micros` is non-null only when every included request has known usage and a matching
+price; otherwise the priced subtotal remains visible but is never labelled total. Pricing applies
+the currently loaded book to the request's committed timestamp and the provider/model that actually
+served the turn, including a fallback. Re-rendering under a changed book intentionally changes the
+estimate. An unreadable child stream makes its usage unknown. No price or cost is written to an
+event or a job/step/run metrics label. A malformed usage object marks only its unavailable fields
+unknown. An absent price book leaves known tokens visible with no total; invalid pricing
+configuration is a fail-closed CLI error rather than a zero estimate
+([ADR-093](decisions/ADR-093-job-scoped-cost-accounting.md)).
 
 Derivation rules:
 
@@ -1789,6 +2110,8 @@ Derivation rules:
   through runtime input -> running; a parked run with no in-flight attempt -> running; a resumable
   interrupted end -> interrupted; no drain and no end -> pending. A consumed cancel row without a
   verdict is running with a cancellation_pending reason; it settles only through the run verdict.
+  A latest needs_operator step verdict with no run verdict is the operator hold and reads as
+  interrupted.
 * without runtime input, an unended `drain/claimed` may be live or dead. It maps to `running` as a
   stream-only approximation with `status_basis:"stream_only"`; status must not present that as
   evidence of a live drain. Event age or timestamps are never used to guess liveness or death.
@@ -1813,15 +2136,16 @@ The index stores run_id, job_id, slot, started_ms and the current status; it is 
 * a run whose A1 key is present but whose index row is stale is corrected by the run verdict on the
   next read.
 
-A manual run is enumerable because its A1 key carries the manual slot. An alert run is enumerable
-because its A1 key carries the alert trigger and slot. There is no hidden run registry.
+A manual run is enumerable because its A1 key carries the manual slot. Alert, parent and event runs
+are enumerable from their A1 trigger and deterministic slots. There is no hidden run registry.
 
 ### 15.3 CLI
 
 ~~~text
 kian job list [--config PATH] [--json]
 kian job status <run-id | job-id> [--json]
-kian job run <job-id> [--slot TOKEN] [--config PATH]
+kian job run <job-id> [--slot TOKEN] [--plan FILE] [--config PATH]
+kian job resume <run-id> --step <id> --assume-no-effect --reason <text> [--requested-by <id>]
 kian job cancel <run-id> [--config PATH]
 ~~~
 
@@ -1829,18 +2153,28 @@ kian job cancel <run-id> [--config PATH]
   run prints no last run, not a fabricated success.
 * status <run-id> derives directly from the run stream. status <job-id> resolves the job's most
   recent run from the index; no run prints no_runs.
-* run admits a manual run with slot manual:<26-character ULID>, or the explicit --slot token. The
-  slot is the idempotency key: running the same slot twice returns the existing run, not a second.
+* run admits a manual run with slot manual:<26-character ULID>, or the explicit --slot token. With
+  `--plan FILE`, exactly one document supplies `{id, limits, steps}` and its id equals the requested
+  job id. The file is parsed once and never consulted after admission. The slot is the idempotency
+  key: running the same slot and plan twice returns the existing run; a different frozen identity is
+  `run_identity_conflict`.
+* resume admits the trusted effect-assumption row exactly as §10.3 defines. An ineligible, settled or
+  duplicate continuation reports its closed refusal; it never appends a second attempt.
 * cancel admits a control row under kian:job:cancel:<run_id>. A duplicate is a no-op. A cancel for
   an already terminal run reports already_terminal and exits 0. A cancel for an unknown run is an
   error.
-* --json emits the RunView/StepView/AttemptView shape above, with stable field names.
+* --json emits the RunView/StepView/AttemptView shape above, including cost, with stable field names.
 
-### 15.4 No HTTP route in v1
+### 15.4 Status serving surfaces
 
-There is no new HTTP or JSON-RPC route in v1. The CLI opens the store directly, the way the
-schedule CLI does. A read-only GET /jobs/<run> and an SSE stream are P2; they would serve the same
-RunView, not a second status model. Adding them does not change any semantic in this document.
+`GET /jobs/{run}`, JSON-RPC `job_status`, and the one-snapshot `GET /jobs/{run}/events` stream use
+this same RunView and the version envelope `{"version":V,"view":RunView}`. `V` is the run stream's
+last committed seq, or 0 for a durably admitted but not yet promoted run. A status read derives
+exactly from events `1..V` plus the durable first input row; it never mixes a newer prefix into the
+view. The serving paths use runtime-free `status_basis:"stream_only"` and therefore omit an
+all-busy `next_due_ms` rather than guessing liveness. The SSE surface emits one `status` frame and
+then `done`; it is not a resumable event tail. Wire details and error codes are owned by
+[API-CONTRACT](API-CONTRACT.md).
 
 ## 16. Failure and crash semantics
 
@@ -1854,25 +2188,31 @@ RunView, not a second status model. Adding them does not change any semantic in 
 | spawn refuses binding_conflict | dispatch record, step verdict failed, check binding_conflict | attempt failed; retry if budget, preferring untried workers |
 | input artifact missing, unreadable or over cap | step verdict failed, check artifact_unavailable, no child | attempt failed; step terminal, no retry |
 | input artifact digest mismatch | step verdict failed, check artifact_digest_mismatch, no child | attempt failed; corrupt stream; step terminal, no retry |
+| binary producer receipt missing, ambiguous or malformed | step verdict failed, check artifact_unavailable, no job artifact pair | step terminal; no fallback producer |
+| binary blob missing or unreadable | step verdict failed, check artifact_unavailable | step terminal before dispatch or delivery intent |
+| keyed delivery adapter unsupported | step verdict failed, check delivery_key_unsupported, no intent | step terminal; no external work |
+| binary delivery adapter unsupported | step verdict failed, check delivery_media_unsupported, no intent | step terminal; no external work |
 | run identity conflict | none; the trigger refuses the admission | no run; never overwrite another session |
 | child identity conflict | run verdict failed, reason invalid_job_input or child_identity_conflict, no child adopted | run failed; no overwrite |
 | dispatch record committed, create fails | dispatch record | re-drive next tick; same ids; no duplicate |
 | child ends failed | child end, step verdict failed | retry per effect gate and budget |
 | child ends completed, checks pass | step verdict passed | succeeded |
 | child ends completed, checks fail | step verdict failed | failed; retry only if the effect gate permits (a non-idempotent write with a result may have landed) |
-| deadline | step verdicts timed_out or needs_operator, run verdict failed deadline_exceeded | run failed; children abandoned |
+| deadline | attempt verdicts, durable child-cancel intents, run verdict failed deadline_exceeded | run failed only after every outstanding child has a cancel intent or is terminal |
 | child ends completed, verify [] accepted | step verdict unverified | unverified |
 | child ends interrupted | child end, step verdict interrupted | retry for read/no effect; needs_operator for write with tool/call; run failed step_interrupted if budget exhausted |
-| no terminal fact by timeout | step verdict timed_out | child abandoned; needs_operator for write with tool/call; retry for read |
-| child stream unreadable | no verdict | status unknown; keep observing; timeout closes; no invented result |
+| no terminal fact by timeout | attempt verdict, durable child-cancel intent | timed_out for read/no-effect; needs_operator for a write with any effect fact; retry only when the effect gate permits |
+| child stream unreadable before timeout | no verdict | status unknown; keep observing; no invented result |
+| child stream unreadable at cutoff | attempt verdict needs_operator for a write, timed_out for read; durable child-cancel intent | uncertainty is preserved; a write is never retried automatically |
 | deliver not_started | error result | failed; retry if budget |
 | deliver may_have_completed or in_flight | error result | needs_operator; never automatic |
 | deliver receipt | receipt, ok result | succeeded if the receipt check passes; failed otherwise |
 | receipt append fails | intent, no receipt | needs_operator; no success claim |
+| exact cross-run dependency pending or unreadable past defer bound | step verdict failed, check dependency_failed, no attempt | terminal for that attempt; no retry |
 | conductor crash before verdict | committed facts | takeover re-derives; same ids |
 | conductor crash after verdict before end | run verdict | next tick ends once; no second verdict |
 | end without run verdict | terminal end | settlement failed ended_without_outcome |
-| cancel consumed | run verdict cancelled, end cancelled | terminal; no further dispatch; outstanding attempts interrupted; children abandoned, not written |
+| cancel consumed | attempt verdicts, child-cancel intents, run verdict cancelled, end cancelled | terminal; no further dispatch; writes with effect facts are needs_operator; each outstanding child ends cancelled on consumption |
 | cancel after run verdict | none | no-op |
 | alert channel down | alert run failed | source run unchanged; no chain |
 | plan edited | frozen plan | no effect on the live run |
@@ -1890,6 +2230,8 @@ RunView, not a second status model. Adding them does not change any semantic in 
 | W4 after create, before admit | child session | admit the task under thread:<child_thread_id> |
 | W5 after admit, before wake | task row | wake is advisory; the inbox rebuild re-derives the wake |
 | W6 mid-child | child events | observe; settle when terminal or timed out |
+| W6a after timeout attempt verdict, before child-cancel intent | attempt verdict | re-drive admits the same child-cancel key; no retry or run settlement first |
+| W6b after child-cancel intent, before child end | attempt verdict + control row | child consumes at next safe boundary; parent may retry or settle; late child facts never rewrite the attempt |
 | W7 after deliver intent, before send | tool/call | intent with no receipt -> needs_operator |
 | W8 after send, before receipt | adapter side effect only | no receipt -> needs_operator; never auto-retry |
 | W9 after receipt, before ok result | receipt | repair the ok result; settle succeeded |
@@ -1897,6 +2239,10 @@ RunView, not a second status model. Adding them does not change any semantic in 
 | W11 after end, before sweep | end + run verdict | sweep reads the verdict; no inference from end |
 | W12 after cancel control, before tick | control row | next tick consumes it; cancel wins |
 | W13 after cancel verdict, before end | run verdict cancelled | next tick ends cancelled; no resume |
+| W14 after some cancel intents, before all intents | prior attempt verdicts + prior intent keys | re-drive admits only missing intents; duplicates converge |
+| W15 after effect-assumption row, before consumption | control row | takeover consumes it and derives the same continuation attempt |
+| W16 after effect-assumption event, before dispatch | control/confirm event | the accepted assumption authorizes the same derived attempt once |
+| W17 after continuation verdict, before run verdict | final step verdict | the conductor writes the one run verdict from that settled outcome |
 
 ### 16.3 Properties
 
@@ -1904,6 +2250,8 @@ RunView, not a second status model. Adding them does not change any semantic in 
   or on a live tail.
 * A child fact that arrives after its attempt settled is never folded back into the run (J12).
 * An unknown effect is never retried automatically (J9, section 10).
+* No run verdict is committed while an outstanding child lacks a durable terminal-cancel intent or
+  a proven terminal state (J17).
 * A terminal end without a verdict is failed, never succeeded (J18).
 * A cancelled run is terminal in both the job and session senses (J17).
 
@@ -1918,27 +2266,46 @@ entirely config and bundle:
 |---|---|
 | config | the superagent.jobs section, triggers lowered into the existing schedule vector, validation |
 | bundle | the conductor decorator, plan/step types, readiness, placement, verdicts, artifacts, delivery, status, CLI |
-| seam | a cancellation seam, channel idempotency and artifact upload are the three deferred seams; v1 does not take them |
+| seam | bundle-owned child cancellation, channel idempotency and binary artifact ports are landed phase seams; the assembly edge supplies their implementations |
 | core primitive | nothing. A job table, a Run entity or a dispatcher daemon would be pre-event state and would contradict J1 |
 
-No core crate gains code. The run is a session; the step child is a session; the verdict is an
-evidence event; the receipt is a channel event. The only new object is the declarative plan.
+No core crate gains a job-shaped primitive. The run is a session; the step child is a session;
+the verdict is an evidence event; the receipt is a channel event. A landed phase seam extends an
+existing surface only: one optional delivery key and one optional exact-byte attachment on
+`ChannelDelivery`, one additive terminal flag/cause on the control interrupt payload, and
+bundle-owned ports. The only new object is the declarative plan.
 
-### 17.2 Deferred seams and designed-not-v1
+### 17.2 Landed phase seams
 
-Designed, not v1:
+Landed beyond v1 (v1 is P0+P1 in §17.4):
 
-* binary artifacts (P3): require an upload seam and a blob root;
-* enforced step timeouts and child cancellation (P3): require a cancellation seam;
-* per-step cost and token accounting (P3);
-* event and parent triggers (P4);
-* max_parallel > 1 and cross-run dependencies (P4);
-* HTTP GET /jobs/<run>, JSON-RPC and SSE status (P2);
-* structured-output validation and report_matches_schema (P2);
-* inline and Router-authored plan admission (P2): the frozen plan remains A1 authority; a template
-  is a declared plan with no trigger and needs no separate admission surface;
-* resume of a needs_operator run with an explicit --assume-no-effect (P2);
-* channel idempotency keys for a retry after an unknown send (P2).
+* structured-output validation and `report_matches_schema` (P2):
+  [ADR-086](decisions/ADR-086-structured-output-validation.md), accepted;
+* job-status serving: HTTP GET /jobs/<run>, JSON-RPC `job_status` and the one-snapshot SSE status
+  stream (P2): [ADR-088](decisions/ADR-088-job-status-serving-surface.md), accepted;
+* enforced step timeouts and terminal child cancellation (P3):
+  [ADR-091](decisions/ADR-091-enforced-step-timeout-and-child-cancellation.md), accepted;
+* per-step and per-run token/cost accounting (P3):
+  [ADR-093](decisions/ADR-093-job-scoped-cost-accounting.md), accepted;
+* binary artifacts selected by a frozen producer receipt and referenced through the disposable
+  content-addressed blob port (P3): [ADR-092](decisions/ADR-092-binary-artifacts.md), accepted;
+* one-shot operator resume of a needs_operator hold under an explicit `--assume-no-effect`
+  assertion (P2): [ADR-087](decisions/ADR-087-resuming-an-unknown-effect.md), accepted;
+* inline and Router-authored plan admission through the shared primitive (P2): the frozen plan remains
+  A1 authority and a template is a declared plan with no trigger
+  ([ADR-090](decisions/ADR-090-inline-and-router-authored-plan-admission.md), accepted);
+* channel idempotency keys for a retry after an unknown send (P2): the keyed send seam, the adapter
+  capabilities and the conductor's job-delivery keying path are landed; the conductor shapes one
+  delivery and the adapter derives the per-part keys
+  ([ADR-089](decisions/ADR-089-channel-delivery-idempotency.md), accepted);
+* parent, channel and session triggers observed over committed verdicts, subscription-service
+  channel events and a bounded session-event tail, with a durable trigger cursor (P4):
+  [ADR-094](decisions/ADR-094-event-and-parent-triggers.md), accepted;
+* read-only parallel fan-out under `max_parallel` 1..=32 with exclusive writes and deliveries
+  (P4): [ADR-095](decisions/ADR-095-parallel-step-execution.md), accepted;
+* exact `(job, slot, step)` cross-run dependencies as a readiness gate only, with a bundle-owned
+  read-only lookup, defer-budget settlement and bounded cycle refusal (P4):
+  [ADR-096](decisions/ADR-096-cross-run-dependencies.md), accepted.
 
 ### 17.3 Test matrix
 
@@ -1948,20 +2315,30 @@ state -> behavior pair.
 | Level | Test | Acceptance |
 |---|---|---|
 | L1 | plan canonicalization and digest | two key orders produce one digest; defaults are in the digest; a changed default changes it |
-| L1 | validation V1-V33 | each rule refuses the whole config with a path-qualified reason; V23 refuses an agent input over the inline cap; V24-V26 refuse oversized plans; V30 refuses a P2 policy in v1; V31 refuses a colliding or malformed alert; V32 refuses the retired publish action for a new plan; V33 refuses a publish step that is not one agent step with one input and retries 0 |
+| L1 | validation V1-V38 | each rule refuses the whole config or alternate plan admission with a path-qualified reason; V23 refuses an agent input over the inline cap or any binary agent input; V24-V26 refuse oversized plans; V30 refuses a policy whose phase is not implemented; V31 refuses a colliding or malformed alert; V32-V33 refuse invalid publish shapes; V34 enforces structured-output checks; V35 enforces alternate-plan shape; V36 enforces binary selectors; V37 enforces trigger source shapes and cycles; V38 enforces exact run references and cycles |
 | L1 | step and run lattices | every settled combination maps to exactly one outcome; interrupted never becomes succeeded; unverified is never succeeded |
+| L1 | structured output | schema vocabulary and 8 KiB canonically-sized bound match the roster; one valid JSON value passes; empty, multi-value and schema-miss fail invalid_output; the valid artifact bytes preserve the child's whitespace, key order, escaping and number spelling |
+| L1 | effects and resume | an unknown write creates a needs_operator hold with no run verdict; the first eligible assumption authorizes one continuation; duplicate or divergent assumptions converge or refuse; a second unknown effect settles failed effect_unknown |
+| L1 | scheduler invariants | max_parallel is 1..=32; read attempts fan out; write and deliver attempts are exclusive; reservations, live abandoned children and deliver intents occupy work slots once; one tick advances each step at most once |
+| L1 | cost cutoff | an attempt includes child usage at or before its first verdict and excludes later usage; missing usage is unknown, missing price is unpriced, and a partial estimate has null total |
 | L1 | status fold | a run with no verdict and a live drain is running; an end without a verdict is failed ended_without_outcome; a verdict wins over the end reason |
+| L1 | run dependencies | exact references freeze in the digest; success excludes an unaccepted unverified run; pending consumes no slot; failure, unreadable-at-bound, identity conflict and cycle map to closed dependency_failed details |
+| L1 | trigger identity | parent/channel/session occurrence ids are canonical and stable; dedupe converges; differing source fields for one run identity are refused; a parent/event cycle admits no run |
 | L1 | identity | all ids are uuid5-stable; a second derivation produces the same child, task and key |
 | L1 | driver boundary | a job-marked stream selects only the conductor; a Router session and a thread child are not claimed; a Router submit creates a run whose only driver is the conductor |
 | L2 | dispatch and settlement | a fake child completes; one thread/started before create; one step verdict; no duplicate on re-drive |
 | L2 | placement | busy defers with no verdict; after budget it fails no_candidate; a single worker can be retried only after the abandoned child releases, and while it is live the retry defers rather than creating a second binding; a stale busy view yields binding_conflict and a retry |
-| L2 | artifacts | final message becomes a ref with sha256; over-cap fails; a crash between pair appends repairs without a duplicate; a digest mismatch fails |
-| L2 | delivery | receipt then result; not_started retries; may_have_completed is needs_operator; receipt append failure is not success; crash after receipt repairs |
-| L2 | cancel | cancel writes one run verdict cancelled, one end cancelled; no further dispatch; a late child fact does not change the run; duplicate cancel is a no-op |
+| L2 | artifacts | text final message becomes a ref with exact bytes and sha256; binary selector yields one event-carried blob ref; missing, ambiguous or malformed receipt is artifact_unavailable; missing blob and digest mismatch cannot become empty bytes or success; crash between pair appends repairs without a duplicate |
+| L2 | delivery | receipt then result; keyed retries reuse committed bytes and delivery_key; unsupported capability or unsupported media creates no intent or send; not_started retries; may_have_completed is needs_operator; receipt append failure is not success; crash after receipt repairs |
+| L2 | cancel and timeout | attempt verdict precedes durable child-cancel intent, and run settlement follows every intent; a write with an effect fact is needs_operator; child consumption ends cancelled; duplicate cancel is a no-op |
+| L2 | status surfaces | HTTP, JSON-RPC and SSE return the same versioned RunView; version 0 uses the pending marker; the status SSE emits one status then done; unknown and malformed run ids are distinct |
+| L2 | triggers | parent admission retries after conductor death; channel occurrence dedupe is stable; session cursor advances only after every batch event is evaluated; disabled triggers observe nothing |
 | L2 | alerts | a failed run admits one alert under the key; the sweep admits it if the conductor dies; a second admission is a duplicate; no chain |
 | L3 | end-to-end digest | a real server, worker and channel: gather -> compose -> deliver; status shows the verdict and the receipt; no duplicate delivery |
 | L3 | no available worker | a plan requiring an absent capability fails with no child within the refusal, not a 300 s timeout |
-| L3 | deadline | two sequential steps whose first consumes the deadline leave the second undispatched; outstanding attempts settle timed_out (or needs_operator for a write), the run fails deadline_exceeded, and no success is invented |
+| L3 | deadline | two sequential steps whose first consumes the deadline leave the second undispatched; outstanding attempts settle, each child gets a durable terminal-cancel intent, the run fails deadline_exceeded, and no success is invented |
+| L3 | parallel run | independent read steps overlap within max_parallel while writes and deliveries remain exclusive; worker reservations never alias; the verdict fold remains deterministic |
+| L3 | cross-run run | a consumer waits for the exact upstream run-step, then dispatches only after the target run verdict satisfies the closed success set; a newer target run changes nothing |
 | L3 | rollback | deleting jobs stops triggers; an in-flight run finishes from its frozen plan; older readers ignore the additive keys |
 
 A test that cannot run at L2/L3 is reported as unverified in the delivery report; it is not replaced
@@ -2002,19 +2379,19 @@ rebuilds it.
 |---|---|---|
 | Is a capability an enum or an open string? | An open, validated, namespaced string. | An enum needs a recompile per capability and makes a new machine a release event. The grammar is lowercase start, then [a-z0-9._-], at most 64 bytes, at most 16 per worker. Governance is three rules: capabilities are properties of a machine, never of a person or a task; a dotted prefix names the domain; a plan may ship before the worker that satisfies it, with a load-time notice and a dispatch-time no_candidate. |
 | Can the runtime verify that a worker honours a capability? | No. | Capability is eligibility, never authority. The runtime verifies effects after the fact, not privileges before. A lying worker fails its checks. |
-| What is the artifact retention? | Text artifacts live as long as the event stream; no TTL. Binary artifacts are P3 with a digest and a TTL. | A text ref is a pointer into immutable bytes. A TTL on a ref would make a replay non-deterministic. |
+| What is the artifact retention? | Text artifacts live as long as the event stream; no TTL. Binary artifacts are event-carried digest references to a disposable blob cache with no per-blob TTL; the global artifact GC owns retention. | A ref points into immutable event bytes. The binary events retain identity and lineage even when the cache blob is gone; loss is artifact_unavailable. |
 | Timezone and DST? | The trigger clock owns them. The job inherits them by lowering into the schedule vector. A run's deadline is measured from the run input's event timestamp, so a wall-clock jump stretches a deadline instead of expiring a run. | The job contract should not have a second clock. |
-| max_concurrent versus max_parallel? | max_concurrent is runs per trigger (schedule policy); max_parallel is steps in one run (plan policy). v1 has one run at a time per trigger and one step at a time per run. | They bound different resources; conflating them is the original config bug. |
+| max_concurrent versus max_parallel? | max_concurrent is runs per trigger (schedule policy); max_parallel is the 1..=32 work-slot ceiling in one run. Only read agent attempts overlap; writes and deliveries are exclusive. | They bound different resources; conflating them is the original config bug, while read-only fan-out preserves the write effect boundary. |
 | Can a capability forbid privilege escalation? | No. Selection can only choose a worker that already has the privilege. Deliver is not placed, so it cannot be used to escalate. | The selector is not a security boundary. |
 | Are secrets allowed in a plan? | No. V18 refuses secret-shaped literals. A step that needs a secret uses the runtime's tool credential, not prompt text. | Plans are persisted and model-visible; a secret in a plan is a leak. |
 | What does retries mean? | Extra attempts: total = retries + 1, at most 5, and bounded by the run deadline. | This makes retries: 0 mean "do not retry", which is what an operator expects. |
 | Same-day idempotence? | The slot is the idempotency key. A manual run is a different slot. | (job, slot) names at most one run; a double tick, a restart and a catch-up converge. A person asking twice is two requests. |
 | What happens to an in-flight run when its job is deleted? | The trigger stops; the run finishes from its frozen plan. | The plan is in the stream; deleting config cannot unmake a committed run. |
 | Is the tick configurable? | No. 100 ms floor, 5 s ceiling, adaptive between. | A configurable tick invites a 1 ms busy loop and a 1 h cancellation latency. |
-| Does a job need a second scheduler? | No. Triggers are lowered into the existing schedule vector. | A second cursor and a second sweep would be a second source of truth. |
+| Does a job need a second scheduler? | No. Cron triggers use the existing schedule vector; parent, channel and session triggers only observe durable facts and admit runs through the shared primitive. | Separate admission coordinators converge on the run inbox key; none drives execution or creates a second run truth. |
 | Must every request become a job plan? | No. Only a job run carries a plan; a chat, agent or harness session and a control/observation call do not. A Router may submit a run, but it does not drive it. | A plan is an execution fact for the job path, not the runtime's universal input form. |
 | Can a Router drive a job run? | No. It may submit, observe and cancel; the conductor is the only driver. | One run, one driver (J19, J20); a second driver would be a second writer and a second authority. |
-| Does a job need a Router? | No. A cron, a CLI call or an alert can admit a run with no Router process; later phases add webhook and event triggers. | The Router is an optional intent plane, not a dependency of the job runtime. |
+| Does a job need a Router? | No. Cron, manual, alert, parent, channel and session triggers can admit runs without a Router process. | The Router is an optional intent plane, not a dependency of the job runtime. |
 
 ### 18.2 Change protocol
 
@@ -2032,9 +2409,9 @@ This document owns job and step-placement semantics. A change follows these rule
    status table or a metrics label.
 5. **Cancel stays terminal.** Do not add a resume path to a cancelled run. A resumable run is
    interrupted, not cancelled.
-6. **The honesty boundary stays explicit.** A timeout is observed, not enforced; an abandoned child
-   is not killed; an unknown effect is needs_operator. A change that hides one of these is a
-   regression, even if it makes the happy path smoother.
+6. **The honesty boundary stays explicit.** A timeout is enforced by a parent verdict plus a durable
+   terminal child-cancel intent, never by writing the child stream or claiming physical preemption;
+   an unknown effect is needs_operator. A change that hides one of these is a regression.
 7. **The four axes stay isolated.** A new cross-axis channel must be a named function in section
    2.5, not an implicit read of live state.
 8. **Every new config field is enforced or refused.** A knob the runtime cannot enforce does not

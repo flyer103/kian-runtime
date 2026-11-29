@@ -31,7 +31,7 @@ use kian_store::EventStore;
 
 use crate::api::{
     BudgetWireOutcome, ConfirmWireOutcome, ControlError, ControlPlane, EventStreamMetrics,
-    PendingView,
+    JobStatusError, PendingView,
 };
 use crate::config::{DshHarnessConfig, ServeConfig};
 use crate::cron_engine::EngineTurn;
@@ -78,6 +78,9 @@ pub struct Server {
     /// `session/created` this server creates (ADR-055): the projection's
     /// authoritative base, replayable from the stream alone.
     default_budgets: Budgets,
+    /// The normalized config price book used by the read-only job-status
+    /// projection. Pricing is deployment config, never event state.
+    job_price_book: Option<crate::pricing::PriceBook>,
     sse_poll_ms: u64,
     /// Recovery-sweep period. Equals `drain.heartbeat_interval_ms`;
     /// see [`Server::serve`] for the documented bound.
@@ -143,6 +146,8 @@ pub struct Server {
     /// admits one input row carrying the frozen plan, and the conductor
     /// never consults this config again (§4 J2).
     job_catalog: Option<Arc<crate::job_config::JobCatalog>>,
+    /// The one parent/channel/session trigger coordinator.
+    job_triggers: Option<Arc<crate::job_runtime::JobTriggerAssembly>>,
     /// The child inactivity maintenance plan (MULTIAGENT-MODEL §5.3:587,
     /// plan pin P5): present iff the superagent bundle configures
     /// `superagent.multiagent` limits. [`Server::serve`] spawns its
@@ -1061,6 +1066,22 @@ impl Server {
                 policy: Arc::clone(&policy),
                 rules,
                 classes,
+                job_channels: sa.channels.clone(),
+                job_trigger_channels: sa
+                    .jobs
+                    .triggers
+                    .iter()
+                    .filter_map(|trigger| {
+                        let Some(kian_superagent::job::trigger::EventTriggerDef::Channel {
+                            channel,
+                            ..
+                        }) = trigger.event.as_ref()
+                        else {
+                            return None;
+                        };
+                        (trigger.kind.as_deref() == Some("event")).then(|| channel.clone())
+                    })
+                    .collect(),
                 shaping: sa
                     .shaping
                     .as_ref()
@@ -1090,6 +1111,7 @@ impl Server {
                 recall: sa.recall.clone(),
                 harness_mounts,
                 event_store: store.clone(),
+                artifact_store: artifact_store.as_ref().map(Arc::clone),
                 media_edge,
                 voice_channels,
             });
@@ -1331,6 +1353,14 @@ impl Server {
                 None => {}
             }
         }
+        let job_triggers = ctx
+            .resolve::<crate::job_runtime::JobTriggerAssembly>()
+            .and_then(|triggers| {
+                job_catalog
+                    .as_ref()
+                    .is_some_and(|catalog| triggers.install(Arc::clone(catalog)))
+                    .then_some(triggers)
+            });
         let cron_max_concurrent = superagent_cfg
             .as_ref()
             .map_or(crate::config::DEFAULT_CRON_GLOBAL_MAX_CONCURRENT, |sa| {
@@ -1373,10 +1403,13 @@ impl Server {
             _ => None,
         };
         let default_budgets = config.agent_def().budgets;
+        let job_price_book = config.price_book().map_err(ServeError::Config)?;
+        let job_price_book = job_price_book.has_prices().then_some(job_price_book);
         let server = Self {
             engine,
             store,
             default_budgets,
+            job_price_book,
             sse_poll_ms: config.sse.poll_interval_ms,
             recovery_tick_ms: config.drain.heartbeat_interval_ms,
             pg_pool: pg_pool.clone(),
@@ -1397,6 +1430,7 @@ impl Server {
             cron_schedules,
             cron_max_concurrent,
             job_catalog,
+            job_triggers,
             // The child inactivity plan is armed only when the
             // superagent bundle configures `superagent.multiagent`
             // limits — C5's config surface feeds this via
@@ -1434,6 +1468,13 @@ impl Server {
         let sessions = server.engine.startup_rebuild().await?;
         tracing::info!(sessions, "startup inbox rebuild complete");
         crate::superagent::record_rebuild_done(&startup_order);
+        if let Some(triggers) = server.job_triggers.as_ref() {
+            triggers
+                .coordinator()
+                .initialize()
+                .await
+                .map_err(ServeError::Assembly)?;
+        }
 
         // -- 5.5 sidecars mount (PLUGIN-SPEC §13.1): strictly after the
         //       inbox rebuild, never in a plugin's synchronous apply.
@@ -1742,6 +1783,25 @@ impl Server {
                         Ok(_) => {}
                         Err(e) => tracing::warn!(error = %e, "artifact gc tick failed"),
                     }
+                }
+            });
+        }
+        if let Some(assembly) = self.job_triggers.clone()
+            && assembly.coordinator().mounted()
+        {
+            let coordinator = Arc::clone(assembly.coordinator());
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(std::time::Duration::from_millis(
+                    kian_superagent::job::trigger::JOB_TRIGGER_TICK_MS,
+                ));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    ticker.tick().await;
+                    let report = coordinator.pass().await;
+                    tracing::debug!(
+                        audits = report.audits.len(),
+                        "job trigger coordinator pass complete"
+                    );
                 }
             });
         }
@@ -2658,6 +2718,39 @@ impl ControlPlane for Server {
                 return Err(ControlError::UnknownSession { session });
             }
             Ok(version)
+        })
+    }
+
+    /// READ-MODEL §4.3 (ADR-088): one stream-derived run projection. The
+    /// implementation reuses the CLI's exact view and cost assembly and
+    /// consults neither the catalog nor any lease/drain observation.
+    fn job_status(&self, run: String) -> BoxFuture<'_, Result<serde_json::Value, JobStatusError>> {
+        let store = self.store.clone();
+        let price_book = self.job_price_book.clone();
+        Box::pin(async move {
+            crate::job_cli::job_status::read_status(&store, &run, price_book.as_ref())
+                .await
+                .map(|read| read.envelope_json())
+                .map_err(|error| match error {
+                    crate::job_cli::job_status::JobStatusReadError::InvalidParams => {
+                        JobStatusError::InvalidParams
+                    }
+                    crate::job_cli::job_status::JobStatusReadError::Unknown { run } => {
+                        JobStatusError::Unknown { run }
+                    }
+                    crate::job_cli::job_status::JobStatusReadError::Archived { run } => {
+                        JobStatusError::Archived { run }
+                    }
+                    crate::job_cli::job_status::JobStatusReadError::InvalidMarker {
+                        run,
+                        detail,
+                    } => JobStatusError::Internal(format!(
+                        "run {run}: invalid frozen job marker: {detail}"
+                    )),
+                    crate::job_cli::job_status::JobStatusReadError::Internal(detail) => {
+                        JobStatusError::Internal(detail)
+                    }
+                })
         })
     }
 }

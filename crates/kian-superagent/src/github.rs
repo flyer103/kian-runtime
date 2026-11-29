@@ -68,6 +68,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::warn;
 
+use crate::delivery::refuse_keyed_delivery;
+
 /// The channel `type` spelling that builds a [`GitHubChannel`]
 /// (kian-cli cross-references this constant).
 pub const GITHUB_CHANNEL_TYPE: &str = "github";
@@ -1147,6 +1149,13 @@ fn fan_out(inner: &Inner, event: ChannelEvent) {
 /// Sends one delivery through the REST API. Resolves only on the
 /// API's acceptance (2xx + an id); anything else is an honest error.
 async fn send_delivery(inner: &Inner, out: &ChannelDelivery) -> Result<SendReceipt, ChannelError> {
+    if out.attachment.is_some() {
+        return Err(ChannelError::DeliveryFailed(
+            "github exact-byte artifact attachments are not implemented; refused before send"
+                .into(),
+        ));
+    }
+    refuse_keyed_delivery(&inner.name, out)?;
     let Some(token) = inner
         .config
         .token

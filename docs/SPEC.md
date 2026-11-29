@@ -1035,7 +1035,7 @@ usage/recall (CRON-MODEL §6.1). The tick loop and the durable adapter are exerc
 worktree paths carry unit coverage, and the confirmation plane's crash repair is exercised by the
 `kill -9` chaos suite (L2).
 
-### Declarative jobs (P0–P1 landed)
+### Declarative jobs (P0–P4 landed)
 
 Scope: a unit of work that is a *plan* of steps — fetch on one machine, summarise, then deliver —
 carried as ordinary durable machinery, with honest per-step evidence. No workflow engine, no job
@@ -1047,8 +1047,9 @@ table, no second scheduler, no new event kinds. The normative contract is
 |-------|--------|----------|--------|
 | P0 | kian-superagent, kian-cli | The four axes (trigger / plan / placement / evidence); a run is an ordinary session whose stateless conductor parks (so a run may wait hours without ending); the plan frozen into the admitted row with its digest; capability-only step declarations with placement computed once per attempt; a step attempt is an ordinary child thread; delivery as a conductor action over the channel adapter; one run verdict as the outcome record; alerts as deliver-only runs; `kian job list\|status\|run\|cancel` | landed |
 | P1 | kian-superagent | The kernel: dependency-ordered readiness, per-attempt retries with a bounded backoff, the effect gate (`needs_operator` for an unknown write), text artifacts by reference with a cap breach as a failure, the run deadline, the outcome lattice | landed |
-| P2 | kian-cli | The worker binding view, HTTP/JSON-RPC/SSE status, sweep-side alerting, `resume --assume-no-effect`, schema checks on step output, channel-side dedupe | designed |
-| P3–P4 | — | Binary artifacts (needs a worker upload seam), enforced cancellation (needs a core interrupt that cancels an in-flight tool future), per-step cost, event triggers, `max_parallel > 1` | designed |
+| P2 | kian-superagent, kian-cli, kian-sdk | Worker binding view, versioned HTTP/JSON-RPC/SSE status, sweep-side alerting, one-shot `resume --assume-no-effect`, structured-output checks, keyed channel delivery, and shared config/inline/Router plan admission | landed |
+| P3 | kian-superagent, kian-cli | Binary artifacts by content-addressed reference, parent-enforced step timeouts with terminal child-cancel intent, and per-attempt/step/run token and estimated-cost reporting | landed |
+| P4 | kian-superagent, kian-cli | Parent/channel/session triggers, read-only parallel fan-out with exclusive writes and deliveries, and exact `(job, slot, step)` cross-run dependencies | landed |
 
 A run's trigger is a cron schedule whose runtime target is the job (§7.1 of the contract), so the
 durable cursor, misfire policy and settlement sweep are the ones already tested — a job firing adds
@@ -1056,6 +1057,45 @@ no scheduler and no table. A step's success is never an exit code: it is the dec
 (§11.2) evaluated over the child's own committed facts, and a delivery is the channel's receipt.
 The run's outcome rides one additive `evidence/verdict` with gate `run`, because the engine — not a
 driver — owns the session end.
+
+P2 is governed by [ADR-086](../design/decisions/ADR-086-structured-output-validation.md),
+[ADR-087](../design/decisions/ADR-087-resuming-an-unknown-effect.md),
+[ADR-088](../design/decisions/ADR-088-job-status-serving-surface.md),
+[ADR-089](../design/decisions/ADR-089-channel-delivery-idempotency.md), and
+[ADR-090](../design/decisions/ADR-090-inline-and-router-authored-plan-admission.md), all accepted.
+Job output uses the roster's closed schema vocabulary and 8 KiB bound; a valid artifact preserves
+the child's exact JSON bytes. Status serves the existing `RunView` with an explicit committed
+version through HTTP, JSON-RPC and one-snapshot SSE. An unknown write becomes an unsettled operator
+hold that can continue once after a trusted no-effect assumption. Keyed delivery is refused before
+an external send when the concrete adapter cannot honor logical idempotency. Config, inline and
+Router plans share one admission primitive, one validation set, one provenance minting point and
+one frozen identity. Structured-output checks (ADR-086), the versioned status wire (ADR-088), the
+one-shot effect-assumption resume (ADR-087), the keyed job-delivery path (ADR-089) and the shared
+admission primitive (ADR-090) are landed.
+
+P3 is governed by [ADR-091](../design/decisions/ADR-091-enforced-step-timeout-and-child-cancellation.md),
+[ADR-092](../design/decisions/ADR-092-binary-artifacts.md), and
+[ADR-093](../design/decisions/ADR-093-job-scoped-cost-accounting.md), all accepted. The parent
+conductor enforces a step timeout by committing the attempt verdict, durably admitting a terminal
+child-cancel intent to the child inbox, and only then retrying or settling; the child ends
+`cancelled`, and no run verdict may precede a child that lacks a durable intent or a proven terminal
+state. Binary produces name an explicit child tool receipt and reference a disposable
+content-addressed blob; a missing or ambiguous receipt or missing blob is `artifact_unavailable`,
+never empty bytes or success, and binary artifacts initially feed delivery only. Each attempt,
+step and run reports known token components, unknown/unpriced request counts, coverage, priced
+subtotal and a total estimate only when complete, through `kian job status --json`. The parent-
+enforced timeout and terminal child cancellation (ADR-091), the binary artifact path (ADR-092) and
+the cost projection (ADR-093) are landed.
+
+P4 is landed under [ADR-094](../design/decisions/ADR-094-event-and-parent-triggers.md),
+[ADR-095](../design/decisions/ADR-095-parallel-step-execution.md), and
+[ADR-096](../design/decisions/ADR-096-cross-run-dependencies.md), all accepted. Parent verdicts,
+channel occurrences and bounded session tails only admit runs; canonical occurrence identity makes
+observation at least once and execution at most once, while ancestry prevents trigger cycles. A
+`max_parallel` ceiling in 1..=32 allows read-only agent fan-out, while writes and deliveries remain
+exclusive and committed reservations count as occupied work. `depends_on_runs` names exact upstream
+runs and steps, waits on the run verdict rather than `session/ended`, and turns absence, failure,
+unreadability or cycles into bounded, observable dependency outcomes.
 
 
 ### Self-evolution (S1 landed, S2a landed, S2b landed, S3 landed)

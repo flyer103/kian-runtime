@@ -204,6 +204,16 @@ const V10_CHANNEL_RECEIPTS: Migration = Migration {
     up: "CREATE TABLE IF NOT EXISTS channel_receipts (\n    idempotency_key TEXT PRIMARY KEY,\n    session TEXT NOT NULL,\n    input_id TEXT NOT NULL,\n    payload TEXT NOT NULL,\n    admitted_at INTEGER NOT NULL,\n    eligible_at INTEGER NOT NULL,\n    consumed_by_seq INTEGER NOT NULL,\n    archived_at INTEGER NOT NULL\n);\nCREATE INDEX IF NOT EXISTS idx_channel_receipts_session ON channel_receipts (session)",
 };
 
+/// v11 — durable positioning for parent, channel and session job triggers.
+/// The row is a cursor, never outcome authority: losing or rewinding it can
+/// re-observe a source occurrence, while the run input key still admits it
+/// at most once.
+const V11_JOB_TRIGGER_CURSORS: Migration = Migration {
+    version: 11,
+    name: "v11_job_trigger_cursors",
+    up: "CREATE TABLE IF NOT EXISTS job_trigger_cursors (\n    trigger_id TEXT NOT NULL,\n    position TEXT NOT NULL,\n    declaration_digest TEXT NOT NULL,\n    cursor_ts INTEGER NOT NULL,\n    cursor_session TEXT NOT NULL,\n    cursor_seq INTEGER NOT NULL,\n    updated_at INTEGER NOT NULL,\n    PRIMARY KEY (trigger_id, position)\n)",
+};
+
 /// The registered adjacent chain, ordered v0 → head. Extensible: append
 /// the next [`Migration`]; never edit a committed entry.
 pub fn chain() -> &'static [Migration] {
@@ -219,6 +229,7 @@ pub fn chain() -> &'static [Migration] {
         V8_CRON_FIRING_SESSION,
         V9_CHANNEL_DEDUPE,
         V10_CHANNEL_RECEIPTS,
+        V11_JOB_TRIGGER_CURSORS,
     ]
 }
 
@@ -368,6 +379,12 @@ const PG_V10_CHANNEL_RECEIPTS: Migration = Migration {
     up: "CREATE TABLE IF NOT EXISTS channel_receipts (\n    idempotency_key TEXT PRIMARY KEY,\n    session TEXT NOT NULL,\n    input_id TEXT NOT NULL,\n    payload TEXT NOT NULL,\n    admitted_at BIGINT NOT NULL,\n    eligible_at BIGINT NOT NULL,\n    consumed_by_seq BIGINT NOT NULL,\n    archived_at BIGINT NOT NULL\n);\nCREATE INDEX IF NOT EXISTS idx_channel_receipts_session ON channel_receipts (session)",
 };
 
+const PG_V11_JOB_TRIGGER_CURSORS: Migration = Migration {
+    version: 11,
+    name: "v11_job_trigger_cursors",
+    up: "CREATE TABLE IF NOT EXISTS job_trigger_cursors (\n    trigger_id TEXT NOT NULL,\n    position TEXT NOT NULL,\n    declaration_digest TEXT NOT NULL,\n    cursor_ts BIGINT NOT NULL,\n    cursor_session TEXT NOT NULL,\n    cursor_seq BIGINT NOT NULL,\n    updated_at BIGINT NOT NULL,\n    PRIMARY KEY (trigger_id, position)\n)",
+};
+
 /// The postgres chain: same versions, same names, same ordering as
 /// [`chain`] — the two backends' schemas track each other generation for
 /// generation (DESIGN §3.3), enforced by
@@ -385,6 +402,7 @@ pub fn pg_chain() -> &'static [Migration] {
         PG_V8_CRON_FIRING_SESSION,
         PG_V9_CHANNEL_DEDUPE,
         PG_V10_CHANNEL_RECEIPTS,
+        PG_V11_JOB_TRIGGER_CURSORS,
     ]
 }
 

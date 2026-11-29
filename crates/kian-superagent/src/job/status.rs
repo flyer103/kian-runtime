@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use kian_core::control::EffectAssumptionIntent;
 use kian_core::events::{EndReason, Event, EventKind};
 use kian_core::model::SessionId;
 use serde::Serialize;
@@ -15,17 +16,24 @@ use uuid::Uuid;
 
 use crate::job::outcome::{
     ArtifactFact, AttemptFact, AttemptOutcome, EffectSignals, Retry, RunFacts, RunOutcome,
-    StepFacts, retry_decision, run_outcome,
+    StepFacts, effective_effect, retry_decision, run_outcome,
 };
-use crate::job::plan::{JobPlan, StepAction};
+use crate::job::plan::{Effect, JobPlan, StepAction};
+use crate::job::trigger::{TriggerReference, TriggerSource};
 
 /// The additive `job` key of the run's first `input/admitted` row (§5.2).
 pub const JOB_KEY: &str = "job";
 
-/// The v1 plan source written on newly admitted runs.
+/// The plan source of a run admitted from configured jobs.
 pub const PLAN_SOURCE_CONFIG: &str = "config";
 
-/// The v1 plan author written on newly admitted runs.
+/// The plan source of a run admitted from an operator-supplied inline plan.
+pub const PLAN_SOURCE_INLINE: &str = "inline";
+
+/// The plan source of a run admitted from a Router-authored plan.
+pub const PLAN_SOURCE_ROUTER: &str = "router";
+
+/// The plan author written on configured and inline admissions.
 pub const PLAN_AUTHOR_OPERATOR: &str = "operator";
 
 /// The tool name the conductor uses to record a produced artifact (§12.3).
@@ -51,8 +59,10 @@ pub struct JobMarker {
     pub job_id: String,
     /// The slot that named this run.
     pub slot: String,
-    /// `cron`, `manual` or `alert`.
+    /// `cron`, `manual`, `alert`, `parent` or `event`.
     pub trigger: String,
+    /// The committed source occurrence for parent/event runs.
+    pub trigger_ref: Option<TriggerReference>,
     /// `sha256:…` over the frozen plan.
     pub plan_digest: String,
     /// The frozen plan itself.
@@ -238,24 +248,30 @@ pub fn parse_marker(value: &Value) -> Result<JobMarker, MarkerError> {
     parse_marker_record(value).map(|record| record.marker)
 }
 
+/// Checks the closed plan-provenance vocabulary of §5.2 rule 8.
+///
+/// Returns the offending field and value when the pair is not admitted.
+#[must_use]
+pub fn plan_provenance_refusal(source: &str, author: &str) -> Option<(&'static str, String)> {
+    match source {
+        PLAN_SOURCE_CONFIG | PLAN_SOURCE_INLINE => {
+            (author != PLAN_AUTHOR_OPERATOR).then(|| ("plan_author", author.to_string()))
+        }
+        PLAN_SOURCE_ROUTER if Uuid::parse_str(author).is_err() => {
+            Some(("plan_author", author.to_string()))
+        }
+        PLAN_SOURCE_ROUTER => None,
+        _ => Some(("plan_source", source.to_string())),
+    }
+}
+
 fn parse_marker_record(value: &Value) -> Result<MarkerRecord, MarkerError> {
     let plan_source = optional_text_field(value, "plan_source")?;
-    if let Some(source) = plan_source.as_deref()
-        && source != PLAN_SOURCE_CONFIG
-    {
-        return Err(MarkerError::InvalidProvenance {
-            field: "plan_source",
-            value: source.to_string(),
-        });
-    }
     let plan_author = optional_text_field(value, "plan_author")?;
-    if let Some(author) = plan_author.as_deref()
-        && author != PLAN_AUTHOR_OPERATOR
-    {
-        return Err(MarkerError::InvalidProvenance {
-            field: "plan_author",
-            value: author.to_string(),
-        });
+    let source = plan_source.as_deref().unwrap_or(PLAN_SOURCE_CONFIG);
+    let author = plan_author.as_deref().unwrap_or(PLAN_AUTHOR_OPERATOR);
+    if let Some((field, value)) = plan_provenance_refusal(source, author) {
+        return Err(MarkerError::InvalidProvenance { field, value });
     }
     let plan_value = value
         .get("plan")
@@ -269,12 +285,69 @@ fn parse_marker_record(value: &Value) -> Result<MarkerRecord, MarkerError> {
         return Err(MarkerError::DigestMismatch { declared, computed });
     }
 
+    let trigger = text_field(value, "trigger")?;
+    if !matches!(
+        trigger.as_str(),
+        "cron" | "manual" | "alert" | "parent" | "event"
+    ) {
+        return Err(MarkerError::Malformed(format!(
+            "job.trigger `{trigger}` is not a known trigger"
+        )));
+    }
+    let trigger_ref: Option<TriggerReference> = match value.get("trigger_ref") {
+        Some(raw) => Some(
+            serde_json::from_value(raw.clone())
+                .map_err(|error| MarkerError::Malformed(format!("job.trigger_ref: {error}")))?,
+        ),
+        None => None,
+    };
+    match (trigger.as_str(), trigger_ref.as_ref()) {
+        ("parent", Some(reference)) if reference.source == TriggerSource::Parent => {}
+        ("event", Some(reference)) if reference.source != TriggerSource::Parent => {}
+        ("cron" | "manual" | "alert", None) => {}
+        ("parent" | "event", None) => {
+            return Err(MarkerError::Malformed(
+                "job.trigger_ref is required for parent/event".to_string(),
+            ));
+        }
+        ("cron" | "manual" | "alert", Some(_)) => {
+            return Err(MarkerError::Malformed(
+                "job.trigger_ref is absent for cron/manual/alert".to_string(),
+            ));
+        }
+        _ => {
+            return Err(MarkerError::Malformed(
+                "job.trigger and job.trigger_ref.source disagree".to_string(),
+            ));
+        }
+    }
+    let run_id = text_field(value, "run_id")?;
+    let slot = text_field(value, "slot")?;
+    if let Some(reference) = trigger_ref.as_ref() {
+        if reference.id.trim().is_empty() {
+            return Err(MarkerError::Malformed(
+                "job.trigger_ref.id is non-empty".to_string(),
+            ));
+        }
+        if reference.slot() != slot {
+            return Err(MarkerError::Malformed(
+                "job.slot disagrees with job.trigger_ref occurrence identity".to_string(),
+            ));
+        }
+        if !reference.source_matches_occurrence() {
+            return Err(MarkerError::Malformed(
+                "job.trigger_ref source and occurrence disagree".to_string(),
+            ));
+        }
+    }
+
     Ok(MarkerRecord {
         marker: JobMarker {
-            run_id: text_field(value, "run_id")?,
+            run_id,
             job_id: text_field(value, "job_id")?,
-            slot: text_field(value, "slot")?,
-            trigger: text_field(value, "trigger")?,
+            slot,
+            trigger,
+            trigger_ref,
             plan_digest: declared,
             plan,
             selfdev: value.get("selfdev").cloned(),
@@ -306,6 +379,7 @@ impl JobMarker {
             && self.job_id == other.job_id
             && self.slot == other.slot
             && self.trigger == other.trigger
+            && self.trigger_ref == other.trigger_ref
             && self.plan_digest == other.plan_digest
             && self.plan == other.plan
             && self.selfdev == other.selfdev
@@ -355,6 +429,36 @@ pub fn marker_payload_with_selfdev(
     plan: &JobPlan,
     selfdev: Option<Value>,
 ) -> Value {
+    marker_payload_with_selfdev_and_trigger_ref(job_id, slot, trigger, plan, selfdev, None)
+}
+
+/// The frozen marker for a parent/event-triggered run.
+#[must_use]
+pub fn marker_payload_with_trigger_ref(
+    job_id: &str,
+    slot: &str,
+    trigger: &str,
+    plan: &JobPlan,
+    trigger_ref: &TriggerReference,
+) -> Value {
+    marker_payload_with_selfdev_and_trigger_ref(
+        job_id,
+        slot,
+        trigger,
+        plan,
+        None,
+        Some(trigger_ref),
+    )
+}
+
+fn marker_payload_with_selfdev_and_trigger_ref(
+    job_id: &str,
+    slot: &str,
+    trigger: &str,
+    plan: &JobPlan,
+    selfdev: Option<Value>,
+    trigger_ref: Option<&TriggerReference>,
+) -> Value {
     let mut map = Map::new();
     map.insert(
         "run_id".into(),
@@ -373,6 +477,9 @@ pub fn marker_payload_with_selfdev(
     );
     map.insert("plan_digest".into(), Value::String(plan.digest()));
     map.insert("plan".into(), plan.frozen_json());
+    if let Some(trigger_ref) = trigger_ref {
+        map.insert("trigger_ref".into(), trigger_ref.to_value());
+    }
     if let Some(selfdev) = selfdev {
         map.insert("selfdev".into(), selfdev);
     }
@@ -783,6 +890,253 @@ pub fn cancelled(events: &[Event]) -> bool {
     events
         .iter()
         .any(|event| event.kind == EventKind::ControlInterrupt)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectAssumptionRecord {
+    pub seq: u64,
+    pub intent: EffectAssumptionIntent,
+}
+
+#[must_use]
+pub fn effect_assumptions(events: &[Event]) -> Vec<EffectAssumptionRecord> {
+    events
+        .iter()
+        .filter(|event| event.kind == EventKind::ControlConfirm)
+        .filter_map(|event| {
+            EffectAssumptionIntent::from_event_payload(&event.bytes)
+                .ok()
+                .flatten()
+                .map(|intent| EffectAssumptionRecord {
+                    seq: event.seq,
+                    intent,
+                })
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResumeRefusal {
+    InvalidFrozenMarker,
+    AlreadySettled,
+    UnknownStep,
+    EffectNotWrite,
+    Idempotent,
+    NotNeedsOperator,
+    EffectGateNotUnknown,
+    AlreadyResumed,
+    Cancelled,
+    DeadlinePassed,
+    NotEffectHold,
+    NegativeResult,
+}
+
+impl ResumeRefusal {
+    #[must_use]
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::InvalidFrozenMarker => "invalid_frozen_marker",
+            Self::AlreadySettled => "already_settled",
+            Self::UnknownStep => "unknown_step",
+            Self::EffectNotWrite => "effect_not_write",
+            Self::Idempotent => "idempotent",
+            Self::NotNeedsOperator => "not_needs_operator",
+            Self::EffectGateNotUnknown => "effect_gate_not_unknown",
+            Self::AlreadyResumed => "already_resumed",
+            Self::Cancelled => "cancelled",
+            Self::DeadlinePassed => "deadline_exceeded",
+            Self::NotEffectHold => "not_effect_hold",
+            Self::NegativeResult => "negative_effect_result",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResumableEffectHold {
+    pub prior_attempt: u32,
+    pub continuation_attempt: u32,
+}
+
+pub fn holding_effect_attempt(
+    plan: &JobPlan,
+    events: &[Event],
+    step_id: &str,
+) -> Result<ResumableEffectHold, ResumeRefusal> {
+    let latest = step_verdicts(events)
+        .into_iter()
+        .rfind(|verdict| verdict.step == step_id)
+        .ok_or(ResumeRefusal::NotNeedsOperator)?;
+    if latest.outcome != Some(AttemptOutcome::NeedsOperator) {
+        return Err(ResumeRefusal::NotNeedsOperator);
+    }
+    let _ = plan;
+    Ok(ResumableEffectHold {
+        prior_attempt: latest.attempt,
+        continuation_attempt: latest.attempt.saturating_add(1),
+    })
+}
+
+pub fn validate_effect_assumption(
+    plan: &JobPlan,
+    events: &[Event],
+    step_id: &str,
+    prior_attempt: u32,
+    authorized_at_ms: u64,
+    child_end: Option<EndReason>,
+) -> Result<ResumableEffectHold, ResumeRefusal> {
+    let marker = marker(events).ok_or(ResumeRefusal::InvalidFrozenMarker)?;
+    let marker = marker.map_err(|_| ResumeRefusal::InvalidFrozenMarker)?;
+    if marker.plan != *plan || marker.plan_digest != plan.digest() {
+        return Err(ResumeRefusal::InvalidFrozenMarker);
+    }
+    if run_verdict(events).is_some() {
+        return Err(ResumeRefusal::AlreadySettled);
+    }
+    if cancelled(events) {
+        return Err(ResumeRefusal::Cancelled);
+    }
+    let step = plan.step(step_id).ok_or(ResumeRefusal::UnknownStep)?;
+    if effective_effect(step) != Effect::Write {
+        return Err(ResumeRefusal::EffectNotWrite);
+    }
+    if step.idempotent {
+        return Err(ResumeRefusal::Idempotent);
+    }
+    let settled = step_verdicts(events)
+        .into_iter()
+        .rfind(|verdict| verdict.step == step_id)
+        .ok_or(ResumeRefusal::NotNeedsOperator)?;
+    if settled.attempt != prior_attempt || settled.outcome != Some(AttemptOutcome::NeedsOperator) {
+        return Err(ResumeRefusal::NotNeedsOperator);
+    }
+    if !settled
+        .checks
+        .as_ref()
+        .and_then(Value::as_array)
+        .is_some_and(|checks| checks.iter().any(effect_gate_names_unknown))
+    {
+        return Err(ResumeRefusal::EffectGateNotUnknown);
+    }
+    if max_attempt_for_step(events, step_id).is_some_and(|attempt| attempt > prior_attempt) {
+        return Err(ResumeRefusal::AlreadyResumed);
+    }
+    let run_session = events.first().map(|event| event.session);
+    if run_session.is_some_and(|run| {
+        effect_assumptions(events).iter().any(|record| {
+            record.intent.run == run
+                && record.intent.step == step_id
+                && record.intent.prior_attempt.saturating_add(1) == prior_attempt
+        })
+    }) {
+        return Err(ResumeRefusal::AlreadyResumed);
+    }
+    if matches!(
+        child_end,
+        Some(EndReason::AwaitingInput | EndReason::AwaitingBudget | EndReason::Failed)
+    ) {
+        return Err(ResumeRefusal::NotEffectHold);
+    }
+    if negative_effect_result(events, step, prior_attempt) {
+        return Err(ResumeRefusal::NegativeResult);
+    }
+    let started_ms = scan_marker(events)
+        .first_seq
+        .and_then(|seq| events.iter().find(|event| event.seq == seq))
+        .map_or_else(
+            || events.first().map_or(0, |event| event.ts),
+            |event| event.ts,
+        );
+    if authorized_at_ms >= started_ms.saturating_add(plan.limits.deadline_ms) {
+        return Err(ResumeRefusal::DeadlinePassed);
+    }
+    Ok(ResumableEffectHold {
+        prior_attempt,
+        continuation_attempt: prior_attempt.saturating_add(1),
+    })
+}
+
+fn effect_gate_names_unknown(check: &Value) -> bool {
+    if check.get("name").and_then(Value::as_str) != Some("effect_gate")
+        || check.get("passed").and_then(Value::as_bool) != Some(false)
+    {
+        return false;
+    }
+    let detail = check
+        .get("detail")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    !detail.is_empty()
+        && !matches!(
+            detail,
+            "read" | "idempotent" | "no tool/call" | "not_started"
+        )
+}
+
+fn max_attempt_for_step(events: &[Event], step_id: &str) -> Option<u32> {
+    let dispatched = dispatches(events)
+        .into_iter()
+        .filter(|record| record.step == step_id)
+        .map(|record| record.attempt)
+        .max();
+    let verdict_attempt = step_verdicts(events)
+        .into_iter()
+        .filter(|verdict| verdict.step == step_id)
+        .map(|verdict| verdict.attempt)
+        .max();
+    let action_attempt = events
+        .iter()
+        .filter(|event| event.kind == EventKind::ToolCall)
+        .filter_map(|event| {
+            let call_id = event.bytes.get("call_id").and_then(Value::as_str)?;
+            let rest = call_id
+                .strip_prefix(crate::job::conduct::DELIVER_CALL_PREFIX)
+                .or_else(|| call_id.strip_prefix(crate::job::conduct::PUBLISH_CALL_PREFIX))?;
+            let (step, attempt) = rest.rsplit_once(':')?;
+            (step == step_id)
+                .then(|| attempt.parse::<u32>().ok())
+                .flatten()
+        })
+        .max();
+    [dispatched, verdict_attempt, action_attempt]
+        .into_iter()
+        .flatten()
+        .max()
+}
+
+fn negative_effect_result(
+    events: &[Event],
+    step: &crate::job::plan::StepPlan,
+    attempt: u32,
+) -> bool {
+    let call_id = if step.is_deliver() {
+        format!(
+            "{}{}:{attempt}",
+            crate::job::conduct::DELIVER_CALL_PREFIX,
+            step.id
+        )
+    } else if step.is_publish() {
+        format!(
+            "{}{}:{attempt}",
+            crate::job::conduct::PUBLISH_CALL_PREFIX,
+            step.id
+        )
+    } else {
+        return false;
+    };
+    events
+        .iter()
+        .rev()
+        .find(|event| {
+            event.kind == EventKind::ToolResult
+                && event.bytes.get("call_id").and_then(Value::as_str) == Some(call_id.as_str())
+        })
+        .is_some_and(|event| {
+            matches!(
+                event.bytes.get("disposition").and_then(Value::as_str),
+                Some("not_started" | "unavailable")
+            ) || event.bytes.get("started").and_then(Value::as_bool) == Some(false)
+                || event.bytes.get("external_effect").and_then(Value::as_bool) == Some(false)
+        })
 }
 
 /// The transient reason shown after a cancel row was consumed and before
@@ -1860,17 +2214,70 @@ mod tests {
     }
 
     #[test]
-    fn v1_refuses_other_provenance_values() {
+    fn config_inline_and_router_provenance_are_admitted_pairs() {
         let plan = plan();
-        for (field, value) in [
-            ("plan_source", "inline"),
-            ("plan_source", "router"),
-            ("plan_source", "unknown"),
-            ("plan_author", "router-session"),
-            ("plan_author", "external-planner"),
+        let router_session = "2f1c1f2e-8f7a-4e1b-9a43-3f0c1a2b3c4d";
+        for (source, author) in [
+            (PLAN_SOURCE_CONFIG, Some(PLAN_AUTHOR_OPERATOR)),
+            (PLAN_SOURCE_INLINE, Some(PLAN_AUTHOR_OPERATOR)),
+            (PLAN_SOURCE_INLINE, None),
+            (PLAN_SOURCE_ROUTER, Some(router_session)),
         ] {
             let mut payload = marker_payload("digest", "slot", "cron", &plan);
-            payload[field] = json!(value);
+            payload["plan_source"] = json!(source);
+            match author {
+                Some(author) => payload["plan_author"] = json!(author),
+                None => {
+                    payload
+                        .as_object_mut()
+                        .expect("object")
+                        .remove("plan_author");
+                }
+            }
+            let events = vec![event(
+                1,
+                10,
+                EventKind::InputAdmitted,
+                json!({"role": "user", "content": "x", "job": payload}),
+            )];
+            let record = scan_marker(&events)
+                .first
+                .expect("marker")
+                .expect("an admitted provenance pair");
+            assert_eq!(record.effective_plan_source(), source);
+            assert_eq!(
+                record.effective_plan_author(),
+                author.unwrap_or(PLAN_AUTHOR_OPERATOR)
+            );
+        }
+    }
+
+    #[test]
+    fn provenance_refuses_unknown_sources_and_mismatched_pairs() {
+        let plan = plan();
+        for (source, author, field) in [
+            ("unknown", Some(PLAN_AUTHOR_OPERATOR), "plan_source"),
+            (PLAN_SOURCE_CONFIG, Some("external-planner"), "plan_author"),
+            (PLAN_SOURCE_INLINE, Some("router-session"), "plan_author"),
+            (
+                PLAN_SOURCE_ROUTER,
+                Some(PLAN_AUTHOR_OPERATOR),
+                "plan_author",
+            ),
+            (PLAN_SOURCE_ROUTER, Some("router-session"), "plan_author"),
+            (PLAN_SOURCE_ROUTER, None, "plan_author"),
+        ] {
+            let mut payload = marker_payload("digest", "slot", "cron", &plan);
+            payload["plan_source"] = json!(source);
+            match author {
+                Some(author) => payload["plan_author"] = json!(author),
+                None => {
+                    payload
+                        .as_object_mut()
+                        .expect("object")
+                        .remove("plan_author");
+                }
+            }
             let events = vec![event(
                 1,
                 10,
@@ -1883,7 +2290,7 @@ mod tests {
                     Some(Err(MarkerError::InvalidProvenance { field: refused, .. }))
                         if refused == field
                 ),
-                "{field}={value:?}"
+                "{source}/{author:?} must refuse {field}"
             );
         }
     }
@@ -1999,6 +2406,52 @@ mod tests {
 
         let large = artifacts(&[artifact(3, 30, "fetch", 4096)], &plan);
         assert!(!large[0].within_cap);
+    }
+
+    #[test]
+    fn artifacts_project_binary_blob_refs_without_a_text_ref() {
+        let plan: JobPlan = serde_json::from_value(json!({
+            "id": "digest",
+            "steps": [{
+                "id": "report",
+                "prompt": "make bytes",
+                "produces": {
+                    "name": "report",
+                    "media": "binary",
+                    "selector": {"tool": "artifact_put", "artifact_name": "report"}
+                }
+            }]
+        }))
+        .expect("binary plan");
+        let event = event(
+            3,
+            30,
+            EventKind::ToolCall,
+            json!({
+                "tool": ARTIFACT_TOOL,
+                "call_id": "job:artifact:report:1",
+                "args": {
+                    "artifact": {
+                        "step": "report",
+                        "name": "report",
+                        "media": "binary",
+                        "bytes": 7,
+                        "sha256": format!("sha256:{}", "a".repeat(64)),
+                        "blob": {
+                            "artifact": {
+                                "id": "a".repeat(64),
+                                "size": 7,
+                                "media_type": "application/pdf"
+                            }
+                        }
+                    }
+                }
+            }),
+        );
+        let facts = artifacts(&[event], &plan);
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].bytes, 7);
+        assert!(facts[0].within_cap);
     }
 
     #[test]
@@ -2447,5 +2900,246 @@ mod tests {
             json!("build@manual:01J0000000000000000000000")
         );
         assert_eq!(run[JOB_KEY]["reason"], json!("step_failed"));
+    }
+
+    fn effect_plan(idempotent: bool) -> JobPlan {
+        serde_json::from_value(json!({
+            "id": "digest",
+            "limits": {"deadline_ms": 60_000},
+            "steps": [{
+                "id": "publish",
+                "action": "agent",
+                "prompt": "write once",
+                "effect": "write",
+                "idempotent": idempotent,
+                "verify": [{"check": "final_message_present"}]
+            }]
+        }))
+        .expect("a write plan")
+    }
+
+    fn effect_hold_events(plan: &JobPlan) -> Vec<Event> {
+        let step = &plan.steps[0].id;
+        vec![
+            admitted(1, 10, plan),
+            dispatched(2, 20, step, 1, "worker-a"),
+            event(
+                3,
+                30,
+                EventKind::EvidenceVerdict,
+                step_verdict_payload(
+                    "digest@slot",
+                    step,
+                    &kian_loop::evidence::GateVerdict {
+                        passed: false,
+                        checks: vec![kian_loop::evidence::CheckOutcome {
+                            name: "effect_gate".into(),
+                            passed: false,
+                            detail: Some("tool/call observed".into()),
+                        }],
+                        attempt: 0,
+                    },
+                    AttemptOutcome::NeedsOperator,
+                ),
+            ),
+        ]
+    }
+
+    #[test]
+    fn effect_assumption_eligibility_is_recomputed_from_committed_facts() {
+        let plan = effect_plan(false);
+        let events = effect_hold_events(&plan);
+        assert_eq!(
+            validate_effect_assumption(&plan, &events, "publish", 1, 100, None),
+            Ok(ResumableEffectHold {
+                prior_attempt: 1,
+                continuation_attempt: 2,
+            })
+        );
+
+        assert_eq!(
+            validate_effect_assumption(&plan, &events, "publish", 2, 100, None),
+            Err(ResumeRefusal::NotNeedsOperator)
+        );
+        assert_eq!(
+            validate_effect_assumption(&plan, &events, "publish", 1, 60_010, None),
+            Err(ResumeRefusal::DeadlinePassed)
+        );
+        assert_eq!(
+            validate_effect_assumption(
+                &plan,
+                &events,
+                "publish",
+                1,
+                100,
+                Some(EndReason::AwaitingInput)
+            ),
+            Err(ResumeRefusal::NotEffectHold)
+        );
+        assert_eq!(
+            validate_effect_assumption(
+                &plan,
+                &events,
+                "publish",
+                1,
+                100,
+                Some(EndReason::AwaitingBudget)
+            ),
+            Err(ResumeRefusal::NotEffectHold)
+        );
+        assert_eq!(
+            validate_effect_assumption(&plan, &events, "publish", 1, 100, Some(EndReason::Failed)),
+            Err(ResumeRefusal::NotEffectHold)
+        );
+
+        let mut cancelled = events.clone();
+        cancelled.push(event(4, 40, EventKind::ControlInterrupt, json!({})));
+        assert_eq!(
+            validate_effect_assumption(&plan, &cancelled, "publish", 1, 100, None),
+            Err(ResumeRefusal::Cancelled)
+        );
+    }
+
+    #[test]
+    fn effect_assumption_refuses_non_writes_idempotent_and_settled_runs() {
+        let write = effect_plan(false);
+        let events = effect_hold_events(&write);
+        let idempotent = effect_plan(true);
+        let idempotent_events = effect_hold_events(&idempotent);
+        assert_eq!(
+            validate_effect_assumption(&idempotent, &idempotent_events, "publish", 1, 100, None),
+            Err(ResumeRefusal::Idempotent)
+        );
+
+        let read = plan();
+        let read_events = effect_hold_events(&read);
+        assert_eq!(
+            validate_effect_assumption(&read, &read_events, "fetch", 1, 100, None),
+            Err(ResumeRefusal::EffectNotWrite)
+        );
+
+        let mut settled = events.clone();
+        settled.push(event(
+            4,
+            40,
+            EventKind::EvidenceVerdict,
+            run_verdict_payload(
+                Some("digest@slot"),
+                RunOutcome::Failed,
+                &write.digest(),
+                &[("publish".into(), AttemptOutcome::NeedsOperator)],
+                Some("publish"),
+                Some("effect_unknown"),
+            ),
+        ));
+        assert_eq!(
+            validate_effect_assumption(&write, &settled, "publish", 1, 100, None),
+            Err(ResumeRefusal::AlreadySettled)
+        );
+    }
+
+    #[test]
+    fn effect_assumption_refuses_a_continuation_and_a_negative_result() {
+        let plan = effect_plan(false);
+        let mut events = effect_hold_events(&plan);
+        events.push(dispatched(4, 40, "publish", 2, "worker-b"));
+        assert_eq!(
+            validate_effect_assumption(&plan, &events, "publish", 1, 100, None),
+            Err(ResumeRefusal::AlreadyResumed)
+        );
+        let first = EffectAssumptionIntent {
+            run: events[0].session,
+            step: "publish".into(),
+            prior_attempt: 1,
+            assumed: kian_core::control::EffectAssumption::NoEffect,
+            reason: "checked".into(),
+            requested_by: None,
+            requested_at_ms: 41,
+        };
+        events.push(event(
+            5,
+            41,
+            EventKind::ControlConfirm,
+            first.event_payload(),
+        ));
+        events.push(event(
+            6,
+            50,
+            EventKind::EvidenceVerdict,
+            step_verdict_payload(
+                "digest@slot",
+                "publish",
+                &kian_loop::evidence::GateVerdict {
+                    passed: false,
+                    checks: vec![kian_loop::evidence::CheckOutcome {
+                        name: "effect_gate".into(),
+                        passed: false,
+                        detail: Some("tool/call observed".into()),
+                    }],
+                    attempt: 1,
+                },
+                AttemptOutcome::NeedsOperator,
+            ),
+        ));
+        assert_eq!(
+            validate_effect_assumption(&plan, &events, "publish", 2, 100, None),
+            Err(ResumeRefusal::AlreadyResumed),
+            "the continuation attempt cannot receive a second assumption"
+        );
+
+        let deliver = serde_json::from_value(json!({
+            "id": "digest",
+            "limits": {"deadline_ms": 60_000},
+            "steps": [{
+                "id": "notify",
+                "action": "deliver",
+                "channel": "mock-im",
+                "target": {"handle": "owner"},
+                "content": {"text": "hello"},
+                "verify": [{"check": "delivery_receipt", "channel": "mock-im",
+                            "target": {"handle": "owner"}}]
+            }]
+        }))
+        .expect("a deliver plan");
+        let mut negative = vec![
+            admitted(1, 10, &deliver),
+            event(
+                2,
+                20,
+                EventKind::ToolCall,
+                json!({"tool": "reply", "call_id": "job:deliver:notify:1", "args": {}}),
+            ),
+            event(
+                3,
+                30,
+                EventKind::EvidenceVerdict,
+                step_verdict_payload(
+                    "digest@slot",
+                    "notify",
+                    &kian_loop::evidence::GateVerdict {
+                        passed: false,
+                        checks: vec![kian_loop::evidence::CheckOutcome {
+                            name: "effect_gate".into(),
+                            passed: false,
+                            detail: Some("tool/call observed".into()),
+                        }],
+                        attempt: 0,
+                    },
+                    AttemptOutcome::NeedsOperator,
+                ),
+            ),
+            event(
+                4,
+                40,
+                EventKind::ToolResult,
+                json!({"call_id": "job:deliver:notify:1", "disposition": "not_started"}),
+            ),
+        ];
+        assert_eq!(
+            validate_effect_assumption(&deliver, &negative, "notify", 1, 100, None),
+            Err(ResumeRefusal::NegativeResult)
+        );
+        negative.pop();
+        assert!(validate_effect_assumption(&deliver, &negative, "notify", 1, 100, None).is_ok());
     }
 }

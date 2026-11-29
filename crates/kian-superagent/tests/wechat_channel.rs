@@ -656,6 +656,8 @@ async fn stale_token_pauses_then_resumes_on_credential_change() {
     // …and a send while paused is honestly unavailable, naming the fix.
     let error = channel
         .send(ChannelDelivery {
+            delivery_key: None,
+            attachment: None,
             channel: "wechat".into(),
             target: json!({"user_id": USER}),
             content: json!("held"),
@@ -759,6 +761,8 @@ async fn send_builds_the_exact_sendmessage_payload() {
 
     let receipt = channel
         .send(ChannelDelivery {
+            delivery_key: None,
+            attachment: None,
             channel: "wechat".into(),
             target: json!({"user_id": USER}),
             content: json!("done in 3 words"),
@@ -836,6 +840,32 @@ async fn send_builds_the_exact_sendmessage_payload() {
     std::fs::remove_file(cred).ok();
 }
 
+#[tokio::test]
+async fn a_keyed_delivery_is_refused_before_any_wechat_request() {
+    let mock = IlinkMock::new();
+    let base = mock.clone().serve().await;
+    let cred = temp_credential_path("keyed-refusal");
+    write_credentials(&cred, "fake-bot-token-1");
+    let channel = WechatChannel::new("wechat", wechat_config(&base, &cred)).expect("channel");
+    assert!(!channel.supports_delivery_idempotency());
+
+    let error = channel
+        .send(ChannelDelivery {
+            delivery_key: Some("job:deliver:run-1:notify".into()),
+            attachment: None,
+            channel: "wechat".into(),
+            target: json!({"user_id": USER}),
+            content: json!("must not send"),
+        })
+        .await
+        .expect_err("keyed wechat delivery is unsupported");
+
+    assert!(matches!(error, ChannelError::DeliveryFailed(ref reason)
+            if reason.contains("does not support delivery idempotency")));
+    assert!(mock.requests.lock().unwrap().is_empty());
+    std::fs::remove_file(cred).ok();
+}
+
 /// The model may emit the channel-defined target as a JSON-encoded
 /// string (one tool-argument dialect); the adapter parses the string
 /// form before the allowlist checks, so a well-formed target is never
@@ -851,6 +881,8 @@ async fn a_json_string_target_is_accepted_for_send() {
 
     let receipt = channel
         .send(ChannelDelivery {
+            delivery_key: None,
+            attachment: None,
             channel: "wechat".into(),
             target: json!(format!("{{\"user_id\": \"{USER}\"}}")),
             content: json!("string-shaped target"),
@@ -909,6 +941,8 @@ async fn non_allowlisted_senders_never_become_reachable_send_targets() {
     // though an inbound from them carried a context_token.
     let error = channel
         .send(ChannelDelivery {
+            delivery_key: None,
+            attachment: None,
             channel: "wechat".into(),
             target: json!({"user_id": ATTACKER}),
             content: json!("leak"),
@@ -929,6 +963,8 @@ async fn non_allowlisted_senders_never_become_reachable_send_targets() {
     // refusal.
     let receipt = channel
         .send(ChannelDelivery {
+            delivery_key: None,
+            attachment: None,
             channel: "wechat".into(),
             target: json!({"user_id": USER}),
             content: json!("legitimate reply"),
@@ -984,6 +1020,8 @@ async fn a_rebuilt_channel_uses_the_persisted_context_token() {
     );
     let receipt = revived
         .send(ChannelDelivery {
+            delivery_key: None,
+            attachment: None,
             channel: "wechat".into(),
             target: json!({"user_id": USER}),
             content: json!("reply after restart"),
@@ -1007,6 +1045,8 @@ async fn a_send_without_a_cached_token_is_honestly_unavailable() {
     let channel = WechatChannel::new("wechat", wechat_config(&base, &cred)).expect("channel");
     let error = channel
         .send(ChannelDelivery {
+            delivery_key: None,
+            attachment: None,
             channel: "wechat".into(),
             target: json!({"user_id": USER}),
             content: json!("proactive"),
@@ -1042,6 +1082,8 @@ async fn degenerate_targets_contents_and_channel_names_fail_before_the_wire() {
     ] {
         let error = channel
             .send(ChannelDelivery {
+                delivery_key: None,
+                attachment: None,
                 channel: "wechat".into(),
                 target: bad.clone(),
                 content: json!("x"),
@@ -1061,6 +1103,8 @@ async fn degenerate_targets_contents_and_channel_names_fail_before_the_wire() {
     ] {
         let error = channel
             .send(ChannelDelivery {
+                delivery_key: None,
+                attachment: None,
                 channel: "wechat".into(),
                 target: json!({"user_id": USER}),
                 content: bad,
@@ -1071,6 +1115,8 @@ async fn degenerate_targets_contents_and_channel_names_fail_before_the_wire() {
     }
     let error = channel
         .send(ChannelDelivery {
+            delivery_key: None,
+            attachment: None,
             channel: "lark".into(),
             target: json!({"user_id": USER}),
             content: json!("x"),
@@ -1087,6 +1133,8 @@ async fn degenerate_targets_contents_and_channel_names_fail_before_the_wire() {
     // The object form {"text": …} is accepted content.
     channel
         .send(ChannelDelivery {
+            delivery_key: None,
+            attachment: None,
             channel: "wechat".into(),
             target: json!({"user_id": USER}),
             content: json!({"text": "object form"}),
@@ -1119,6 +1167,8 @@ async fn long_text_splits_into_ordered_deliveries() {
     );
     let receipt = channel
         .send(ChannelDelivery {
+            delivery_key: None,
+            attachment: None,
             channel: "wechat".into(),
             target: json!({"user_id": USER}),
             content: json!(text),
@@ -1166,6 +1216,8 @@ async fn long_text_splits_into_ordered_deliveries() {
     // A multibyte text splits at char boundaries (never mid-codepoint).
     let receipt = channel
         .send(ChannelDelivery {
+            delivery_key: None,
+            attachment: None,
             channel: "wechat".into(),
             target: json!({"user_id": USER}),
             content: json!("é".repeat(2500)),
@@ -1217,6 +1269,8 @@ async fn send_error_mapping_is_honest_per_the_degradation_table() {
     mock.push_send(json!({"message_id": 0, "ret": 500, "errmsg": "denied"}));
     let error = channel
         .send(ChannelDelivery {
+            delivery_key: None,
+            attachment: None,
             channel: "wechat".into(),
             target: json!({"user_id": USER}),
             content: json!("x"),
@@ -1249,6 +1303,8 @@ async fn a_missing_ret_or_a_failing_errcode_is_never_a_success() {
     mock.push_send(json!({"message_id": 1, "errmsg": "ok"}));
     let receipt = channel
         .send(ChannelDelivery {
+            delivery_key: None,
+            attachment: None,
             channel: "wechat".into(),
             target: json!({"user_id": USER}),
             content: json!("probe missing ret"),
@@ -1261,6 +1317,8 @@ async fn a_missing_ret_or_a_failing_errcode_is_never_a_success() {
     mock.push_send(json!([]));
     let error = channel
         .send(ChannelDelivery {
+            delivery_key: None,
+            attachment: None,
             channel: "wechat".into(),
             target: json!({"user_id": USER}),
             content: json!("probe non-object"),
@@ -1277,6 +1335,8 @@ async fn a_missing_ret_or_a_failing_errcode_is_never_a_success() {
     mock.push_send(json!({"message_id": 2, "ret": 0, "errcode": -1, "errmsg": "denied"}));
     let error = channel
         .send(ChannelDelivery {
+            delivery_key: None,
+            attachment: None,
             channel: "wechat".into(),
             target: json!({"user_id": USER}),
             content: json!("probe errcode"),
@@ -1319,6 +1379,8 @@ async fn send_timeout_maps_to_channel_timeout() {
     mock.hold_sends(Duration::from_millis(600));
     let error = channel
         .send(ChannelDelivery {
+            delivery_key: None,
+            attachment: None,
             channel: "wechat".into(),
             target: json!({"user_id": USER}),
             content: json!("slow"),
@@ -1340,6 +1402,8 @@ async fn send_observing_stale_token_pauses_the_channel() {
     mock.push_send(json!({"message_id": 0, "ret": 0, "errcode": -14, "errmsg": "stale"}));
     let error = channel
         .send(ChannelDelivery {
+            delivery_key: None,
+            attachment: None,
             channel: "wechat".into(),
             target: json!({"user_id": USER}),
             content: json!("x"),

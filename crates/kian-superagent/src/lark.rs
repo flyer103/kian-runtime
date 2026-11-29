@@ -49,6 +49,8 @@ use kian_core::seams::{ChannelAdapter, ChannelDelivery, ChannelError, ChannelEve
 use serde_json::{Value, json};
 use tracing::warn;
 
+use crate::delivery::refuse_keyed_delivery;
+
 /// The channel `type` spellings that build a [`LarkChannel`]
 /// (kian-cli cross-references this constant).
 pub const LARK_CHANNEL_TYPE: &str = "lark";
@@ -515,6 +517,12 @@ pub fn payload_message_cursor(payload: &Value) -> Option<String> {
 /// the API's acceptance (`code == 0` + a message id); anything else is an
 /// honest error.
 async fn send_message(inner: &Inner, out: &ChannelDelivery) -> Result<SendReceipt, ChannelError> {
+    if out.attachment.is_some() {
+        return Err(ChannelError::DeliveryFailed(
+            "lark exact-byte artifact attachments are not implemented; refused before send".into(),
+        ));
+    }
+    refuse_keyed_delivery(&inner.name, out)?;
     let Some(target) = out.target.as_object() else {
         return Err(ChannelError::DeliveryFailed(format!(
             "lark target must be an object with one receive id, got `{}`",

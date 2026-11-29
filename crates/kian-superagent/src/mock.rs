@@ -15,6 +15,7 @@
 //!   exactly what a channel output policy delivered. An honest
 //!   `SendReceipt` is returned only after the delivery is captured.
 
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -24,6 +25,8 @@ use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use kian_core::seams::{ChannelAdapter, ChannelDelivery, ChannelError, ChannelEvent, SendReceipt};
 use tracing::warn;
+
+use crate::delivery::validate_delivery_key;
 
 /// Default per-subscriber queue bound.
 pub const DEFAULT_QUEUE_CAPACITY: usize = 256;
@@ -43,6 +46,7 @@ pub struct MockChannel {
     capacity: usize,
     subscribers: Mutex<Vec<tokio::sync::mpsc::Sender<ChannelEvent>>>,
     deliveries: Mutex<Vec<CapturedDelivery>>,
+    delivery_receipts: Mutex<HashMap<String, SendReceipt>>,
     next_message_id: AtomicU64,
     dropped_full: AtomicU64,
 }
@@ -60,6 +64,7 @@ impl MockChannel {
             capacity: capacity.max(1),
             subscribers: Mutex::new(Vec::new()),
             deliveries: Mutex::new(Vec::new()),
+            delivery_receipts: Mutex::new(HashMap::new()),
             next_message_id: AtomicU64::new(1),
             dropped_full: AtomicU64::new(0),
         }
@@ -147,6 +152,36 @@ impl ChannelAdapter for MockChannel {
     }
 
     fn send(&self, out: ChannelDelivery) -> BoxFuture<'static, Result<SendReceipt, ChannelError>> {
+        if let Some(key) = out.delivery_key.as_deref()
+            && let Err(reason) = validate_delivery_key(key)
+        {
+            let reason = format!("mock channel {reason}");
+            return Box::pin(async move { Err(ChannelError::DeliveryFailed(reason)) });
+        }
+        if let Some(key) = out.delivery_key.as_deref() {
+            let mut receipts = self.delivery_receipts.lock().expect("mock channel lock");
+            if let Some(receipt) = receipts.get(key) {
+                let receipt = receipt.clone();
+                return Box::pin(async move { Ok(receipt) });
+            }
+            let receipt = SendReceipt {
+                message_id: format!(
+                    "mock-{}-{}",
+                    self.channel,
+                    self.next_message_id.fetch_add(1, Ordering::Relaxed)
+                ),
+                ts_ms: now_ms(),
+            };
+            receipts.insert(key.to_string(), receipt.clone());
+            self.deliveries
+                .lock()
+                .expect("mock channel lock")
+                .push(CapturedDelivery {
+                    delivery: out,
+                    receipt: receipt.clone(),
+                });
+            return Box::pin(async move { Ok(receipt) });
+        }
         let receipt = SendReceipt {
             message_id: format!(
                 "mock-{}-{}",
@@ -164,6 +199,14 @@ impl ChannelAdapter for MockChannel {
             });
         Box::pin(async move { Ok(receipt) })
     }
+
+    fn supports_delivery_idempotency(&self) -> bool {
+        true
+    }
+
+    fn supports_media(&self, media_type: &str) -> bool {
+        !media_type.trim().is_empty()
+    }
 }
 
 fn now_ms() -> u64 {
@@ -177,7 +220,7 @@ fn now_ms() -> u64 {
 mod tests {
     use super::{DEFAULT_QUEUE_CAPACITY, MockChannel};
     use futures::StreamExt;
-    use kian_core::seams::{ChannelAdapter, ChannelDelivery};
+    use kian_core::seams::{ChannelAdapter, ChannelAttachment, ChannelDelivery};
     use serde_json::json;
 
     fn event(event_id: &str, topic: Option<&str>) -> kian_core::seams::ChannelEvent {
@@ -208,9 +251,11 @@ mod tests {
 
         // Outbound: send captures the delivery and returns a receipt.
         let delivery = ChannelDelivery {
+            delivery_key: None,
             channel: "mock-im".into(),
             target: json!({"chat_id": 7}),
             content: json!({"text": "done"}),
+            attachment: None,
         };
         let receipt = channel.send(delivery.clone()).await.expect("send ok");
         assert!(!receipt.message_id.is_empty());
@@ -226,6 +271,48 @@ mod tests {
         assert_eq!(channel.deliveries().len(), 2);
         assert_eq!(channel.dropped_full(), 0);
         assert_eq!(DEFAULT_QUEUE_CAPACITY, 256);
+    }
+
+    #[tokio::test]
+    async fn keyed_duplicates_return_the_original_receipt_and_capture_once() {
+        let channel = MockChannel::new("mock-im");
+        assert!(channel.supports_delivery_idempotency());
+        let delivery = ChannelDelivery {
+            delivery_key: Some("job:deliver:run-1:notify".into()),
+            channel: "mock-im".into(),
+            target: json!({"chat_id": 7}),
+            content: json!({"text": "done"}),
+            attachment: None,
+        };
+
+        let first = channel.send(delivery.clone()).await.expect("first send");
+        let second = channel.send(delivery).await.expect("deduplicated send");
+
+        assert_eq!(second, first);
+        assert_eq!(channel.deliveries().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn exact_byte_attachments_are_captured_without_decoding() {
+        let channel = MockChannel::new("mock-im");
+        assert!(channel.supports_media("application/pdf"));
+        assert!(!channel.supports_media(" "));
+        let attachment = ChannelAttachment {
+            media_type: "application/pdf".into(),
+            bytes: vec![0, 255, 1, 2],
+        };
+        channel
+            .send(ChannelDelivery {
+                delivery_key: None,
+                channel: "mock-im".into(),
+                target: json!({"chat_id": 7}),
+                content: json!({"artifact": "report"}),
+                attachment: Some(attachment.clone()),
+            })
+            .await
+            .expect("attachment send");
+        let captured = channel.deliveries();
+        assert_eq!(captured[0].delivery.attachment, Some(attachment));
     }
 
     #[tokio::test]

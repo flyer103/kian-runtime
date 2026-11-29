@@ -52,6 +52,8 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 use tracing::warn;
 
+use crate::delivery::refuse_keyed_delivery;
+
 pub mod context_state;
 pub mod credentials;
 pub mod login;
@@ -668,6 +670,13 @@ async fn cache_context_token(inner: &Inner, message: &Value) {
 /// rules; every failure is an honest [`ChannelError`] with redacted
 /// text (no token, no headers).
 async fn send_delivery(inner: &Inner, out: &ChannelDelivery) -> Result<SendReceipt, ChannelError> {
+    if out.attachment.is_some() {
+        return Err(ChannelError::DeliveryFailed(
+            "wechat exact-byte artifact attachments are not implemented; refused before send"
+                .into(),
+        ));
+    }
+    refuse_keyed_delivery(&inner.name, out)?;
     if out.channel != inner.name {
         return Err(ChannelError::DeliveryFailed(format!(
             "delivery named channel `{}` handed to the wechat channel `{}`",

@@ -687,6 +687,11 @@ pub struct SuperAgentPlugin {
     /// The converted admission-class table (config, fail-closed;
     /// empty = today's behavior).
     pub classes: kian_superagent::AdmissionClassTable,
+    /// Declared channel types and targets used by the shared plan-admission
+    /// primitive for V16 context validation.
+    pub job_channels: BTreeMap<String, crate::config::ChannelConfig>,
+    /// Channels named by configured job event triggers.
+    pub job_trigger_channels: std::collections::BTreeSet<String>,
     /// /ADR-013: the converted thread-key derivations
     /// (`superagent.intake.thread_keys`). The derived key surfaces in
     /// spilled events' Inline `neighbors` block as recall context —
@@ -772,6 +777,9 @@ pub struct SuperAgentPlugin {
     /// projections and resolves invoking sessions from committed
     /// `tool/call` events). Only used when `async_tools` is on.
     pub event_store: kian_store::EventStore,
+    /// The same content-addressed store the spill path uses, adapted for
+    /// the bundle's binary artifact port. Absent when `artifacts:` is off.
+    pub artifact_store: Option<Arc<kian_store::ArtifactStore>>,
     /// ADR-062: the channel-edge media processor, mounted only when
     /// `media:` is configured. `None` = every channel pump keeps its
     /// exact bytes and no media envelope is ever preprocessed.
@@ -946,6 +954,11 @@ impl SuperAgentPlugin {
         let job_alerts = crate::job_runtime::JobAlertPort::new(
             Arc::clone(&self.inbox) as Arc<dyn kian_superagent::InboxWriter>
         );
+        let job_triggers = crate::job_runtime::JobTriggerAssembly::new(
+            self.event_store.clone(),
+            Arc::clone(&self.inbox) as Arc<dyn kian_superagent::InboxWriter>,
+            self.job_channels.clone(),
+        );
         let directory: Arc<dyn kian_superagent::WorkerDirectoryPort> = match &remote {
             Some(remote) => crate::superagent::StoreWorkerDirectory::new(
                 Arc::clone(&remote.backend),
@@ -969,19 +982,32 @@ impl SuperAgentPlugin {
             Some(publish) => Arc::new(crate::selfdev_publish::GitPublishPort::from_config(publish)),
             None => Arc::new(kian_superagent::job::conduct::UnconfiguredPublish),
         };
-        let job_deps = Arc::new(
-            kian_superagent::job::conduct::JobDeps::new(
-                crate::superagent::StoreWorkerStreams::new(self.event_store.clone()),
-                Arc::clone(&spawner),
-                Arc::clone(&directory),
-                crate::job_runtime::deliver_port(&channels),
-                Arc::clone(&job_alerts) as Arc<dyn kian_superagent::job::conduct::AlertPort>,
-                Arc::new(crate::job_runtime::JobClock::new(Arc::new(
-                    kian_orchestrator::SystemClock,
-                ))),
-            )
-            .with_publish(publish),
+        let job_child_cancel = crate::job_runtime::JobChildCancelPort::new(
+            Arc::clone(&self.inbox) as Arc<dyn kian_superagent::job::inbox::InboxWriter>,
+            Arc::clone(&self.inbox) as Arc<dyn kian_superagent::InboxWriter>,
+            crate::superagent::StoreWorkerStreams::new(self.event_store.clone()),
         );
+        let mut job_deps = kian_superagent::job::conduct::JobDeps::new(
+            crate::superagent::StoreWorkerStreams::new(self.event_store.clone()),
+            Arc::clone(&spawner),
+            Arc::clone(&directory),
+            crate::job_runtime::deliver_port(&channels),
+            Arc::clone(&job_alerts) as Arc<dyn kian_superagent::job::conduct::AlertPort>,
+            Arc::new(crate::job_runtime::JobClock::new(Arc::new(
+                kian_orchestrator::SystemClock,
+            ))),
+        )
+        .with_publish(publish)
+        .with_child_cancel(job_child_cancel)
+        .with_run_lookup(Arc::new(crate::job_runtime::StoreRunLookupPort::new(
+            self.event_store.clone(),
+        )));
+        if let Some(store) = self.artifact_store.as_ref() {
+            job_deps = job_deps.with_artifact_blobs(Arc::new(
+                crate::artifacts::StoreArtifactBlobPort::new(Arc::clone(store)),
+            ));
+        }
+        let job_deps = Arc::new(job_deps);
         let mut driver = crate::superagent::SuperAgentDriver::new(
             Arc::clone(&parent),
             self.worker_agent.version,
@@ -1120,7 +1146,10 @@ impl SuperAgentPlugin {
             remote,
             exec_watchdog: std::sync::OnceLock::new(),
         });
-        ctx.provide::<crate::superagent::JobOnlyServices>(services)
+        let trigger_disposer =
+            ctx.provide::<crate::job_runtime::JobTriggerAssembly>(job_triggers)?;
+        let services_disposer = ctx.provide::<crate::superagent::JobOnlyServices>(services)?;
+        Ok(trigger_disposer.extend(services_disposer))
     }
 }
 
@@ -1300,6 +1329,11 @@ impl Plugin for SuperAgentPlugin {
             ),
         );
         install_worker_binding_admission(&spawner, &self.event_store, remote.as_deref());
+        let job_triggers = crate::job_runtime::JobTriggerAssembly::new(
+            self.event_store.clone(),
+            Arc::clone(&self.inbox) as Arc<dyn kian_superagent::InboxWriter>,
+            self.job_channels.clone(),
+        );
         let mut channels = kian_superagent::ChannelRegistry::new();
         let mut adapters = Vec::with_capacity(
             self.mock_channels.len()
@@ -1408,6 +1442,18 @@ impl Plugin for SuperAgentPlugin {
         // keys are written only when it is on.
         .with_board_gating(self.board_gating)
         .with_voice_channels(voice_channels);
+        let wake_inbox = Arc::clone(&self.inbox);
+        let job_store = crate::job_config::StoreJobAdmission::new(
+            self.event_store.clone(),
+            Some(Arc::new(move |session| {
+                let _ = kian_superagent::InboxWriter::wake(wake_inbox.as_ref(), session);
+            })),
+        );
+        let job_admitter = crate::job_config::StoreJobAdmitter::new(
+            job_store,
+            crate::job_config::job_plan_context_check(self.job_channels.clone()),
+        );
+        router_tools = router_tools.with_job_admission(job_admitter);
         if let Some(driver) = &outbox_driver {
             router_tools = router_tools.with_outbox_driver(Arc::clone(driver));
         }
@@ -2274,19 +2320,32 @@ impl Plugin for SuperAgentPlugin {
             Some(publish) => Arc::new(crate::selfdev_publish::GitPublishPort::from_config(publish)),
             None => Arc::new(kian_superagent::job::conduct::UnconfiguredPublish),
         };
-        let job_deps = Arc::new(
-            kian_superagent::job::conduct::JobDeps::new(
-                crate::superagent::StoreWorkerStreams::new(self.event_store.clone()),
-                Arc::clone(&spawner),
-                job_directory,
-                crate::job_runtime::deliver_port(&channels),
-                Arc::clone(&job_alerts) as Arc<dyn kian_superagent::job::conduct::AlertPort>,
-                Arc::new(crate::job_runtime::JobClock::new(Arc::new(
-                    kian_orchestrator::SystemClock,
-                ))),
-            )
-            .with_publish(job_publish),
+        let job_child_cancel = crate::job_runtime::JobChildCancelPort::new(
+            Arc::clone(&self.inbox) as Arc<dyn kian_superagent::job::inbox::InboxWriter>,
+            Arc::clone(&self.inbox) as Arc<dyn kian_superagent::InboxWriter>,
+            crate::superagent::StoreWorkerStreams::new(self.event_store.clone()),
         );
+        let mut job_deps = kian_superagent::job::conduct::JobDeps::new(
+            crate::superagent::StoreWorkerStreams::new(self.event_store.clone()),
+            Arc::clone(&spawner),
+            job_directory,
+            crate::job_runtime::deliver_port(&channels),
+            Arc::clone(&job_alerts) as Arc<dyn kian_superagent::job::conduct::AlertPort>,
+            Arc::new(crate::job_runtime::JobClock::new(Arc::new(
+                kian_orchestrator::SystemClock,
+            ))),
+        )
+        .with_publish(job_publish)
+        .with_child_cancel(job_child_cancel)
+        .with_run_lookup(Arc::new(crate::job_runtime::StoreRunLookupPort::new(
+            self.event_store.clone(),
+        )));
+        if let Some(store) = self.artifact_store.as_ref() {
+            job_deps = job_deps.with_artifact_blobs(Arc::new(
+                crate::artifacts::StoreArtifactBlobPort::new(Arc::clone(store)),
+            ));
+        }
+        let job_deps = Arc::new(job_deps);
         driver = driver.with_job_runs(kian_superagent::job::conduct::JobLoopDriver::new(
             crate::job_runtime::run_port_for_ctx(),
             job_deps,
@@ -2340,6 +2399,14 @@ impl Plugin for SuperAgentPlugin {
         if let Some(surface) = answer_surface {
             subscriptions = subscriptions.with_answers(surface);
         }
+        // (ADR-094) channel-event triggers observe class-admitted events
+        // through the subscription service, independently of the ordinary
+        // route; as a job surface they only need the coordinator.
+        if !self.job_trigger_channels.is_empty() {
+            subscriptions = subscriptions
+                .with_channel_observer(Arc::clone(job_triggers.coordinator())
+                    as Arc<dyn kian_superagent::ChannelEventObserver>);
+        }
         let subscriptions = Arc::new(subscriptions);
         let subscription_metrics = Arc::new(crate::superagent::SubscriptionMetrics::default());
 
@@ -2386,7 +2453,10 @@ impl Plugin for SuperAgentPlugin {
             watchdog: self.watchdog.clone(),
             job_alerts,
         });
-        ctx.provide::<crate::superagent::SuperAgentServices>(services)
+        let trigger_disposer =
+            ctx.provide::<crate::job_runtime::JobTriggerAssembly>(job_triggers)?;
+        let services_disposer = ctx.provide::<crate::superagent::SuperAgentServices>(services)?;
+        Ok(trigger_disposer.extend(services_disposer))
     }
 }
 

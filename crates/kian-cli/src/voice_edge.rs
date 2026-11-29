@@ -242,9 +242,11 @@ mod tests {
 
     fn delivery(content: Value) -> ChannelDelivery {
         ChannelDelivery {
+            delivery_key: None,
             channel: "imessage".to_string(),
             target: json!({"handle": "+15550000001"}),
             content,
+            attachment: None,
         }
     }
 

@@ -9,6 +9,7 @@
 //! without a Mac (401 pause, generation reset, gap, unreachable).
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,6 +19,7 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use futures::StreamExt;
 use kian_core::seams::{ChannelAdapter, ChannelDelivery, ChannelError};
+use kian_superagent::delivery::delivery_part_key;
 use kian_superagent::imessage::IMESSAGE_CHANNEL_TYPE;
 use kian_superagent::imessage::bridge;
 use kian_superagent::imessage::{
@@ -63,6 +65,9 @@ struct BridgeMock {
     sends: Arc<Mutex<VecDeque<(StatusCode, Value)>>>,
     /// Every captured `/v1/send` request body.
     send_requests: Arc<Mutex<Vec<Value>>>,
+    send_results: Arc<Mutex<BTreeMap<String, Value>>>,
+    native_sends: Arc<AtomicU64>,
+    send_lock: Arc<tokio::sync::Mutex<()>>,
     /// Every captured `/v1/updates` query string.
     update_queries: Arc<Mutex<Vec<String>>>,
     /// Hold before answering `/v1/send` (send-timeout tests).
@@ -87,6 +92,9 @@ impl BridgeMock {
             updates: Arc::new(Mutex::new(VecDeque::new())),
             sends: Arc::new(Mutex::new(VecDeque::new())),
             send_requests: Arc::new(Mutex::new(Vec::new())),
+            send_results: Arc::new(Mutex::new(BTreeMap::new())),
+            native_sends: Arc::new(AtomicU64::new(0)),
+            send_lock: Arc::new(tokio::sync::Mutex::new(())),
             update_queries: Arc::new(Mutex::new(Vec::new())),
             send_hold: Arc::new(Mutex::new(Duration::ZERO)),
             token: Arc::new(Mutex::new("test-bridge-token".into())),
@@ -124,6 +132,10 @@ impl BridgeMock {
 
     fn send_requests(&self) -> Vec<Value> {
         self.send_requests.lock().unwrap().clone()
+    }
+
+    fn native_send_count(&self) -> u64 {
+        self.native_sends.load(Ordering::SeqCst)
     }
 
     fn update_queries(&self) -> Vec<String> {
@@ -214,7 +226,16 @@ async fn send_endpoint(
     if !check_auth(&state, &headers) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"ok": false}))).into_response();
     }
+    let _send = state.send_lock.lock().await;
     state.send_requests.lock().unwrap().push(body.clone());
+    let client_id = body
+        .get("client_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if let Some(mut cached) = state.send_results.lock().unwrap().get(client_id).cloned() {
+        cached["deduplicated"] = Value::Bool(true);
+        return (StatusCode::OK, Json(cached)).into_response();
+    }
     let hold = *state.send_hold.lock().unwrap();
     if !hold.is_zero() {
         tokio::time::sleep(hold).await;
@@ -224,6 +245,14 @@ async fn send_endpoint(
         json!({"protocol": 1, "ok": true, "message_id": "G-SENT", "guid": "G-SENT",
                "rowid": 900, "service": "iMessage", "verified": true, "deduplicated": false}),
     ));
+    if scripted.0.is_success() && scripted.1.get("ok") == Some(&Value::Bool(true)) {
+        state.native_sends.fetch_add(1, Ordering::SeqCst);
+        state
+            .send_results
+            .lock()
+            .unwrap()
+            .insert(client_id.to_string(), scripted.1.clone());
+    }
     (scripted.0, Json(scripted.1)).into_response()
 }
 
@@ -352,6 +381,8 @@ async fn assert_no_event(
 
 fn delivery(target: Value, content: Value) -> ChannelDelivery {
     ChannelDelivery {
+        delivery_key: None,
+        attachment: None,
         channel: "imessage".into(),
         target,
         content,
@@ -806,7 +837,44 @@ async fn send_accepts_the_json_encoded_target_and_uses_the_cached_chat_guid() {
     assert_eq!(body["chat_guid"], "iMessage;-;+14155551212");
     assert_eq!(body["service"], "imessage");
     let expected = delivery_client_id("imessage", "+14155551212", 0, 1, "hello");
+    assert_eq!(expected, "185829bd627664755c76d66c36808922");
     assert_eq!(body["client_id"], expected);
+    adapter.shutdown();
+}
+
+#[tokio::test]
+async fn a_keyed_duplicate_returns_the_bridge_result_after_one_native_send() {
+    let mock = BridgeMock::new();
+    let adapter = channel(&mock).await;
+    assert!(adapter.supports_delivery_idempotency());
+    let key = "job:deliver:run-1:notify";
+    let first = adapter
+        .send(ChannelDelivery {
+            delivery_key: Some(key.into()),
+            attachment: None,
+            channel: "imessage".into(),
+            target: json!({"handle": "+14155551212"}),
+            content: json!({"text": "same logical delivery"}),
+        })
+        .await
+        .expect("first send");
+    let second = adapter
+        .send(ChannelDelivery {
+            delivery_key: Some(key.into()),
+            attachment: None,
+            channel: "imessage".into(),
+            target: json!({"handle": "+14155551212"}),
+            content: json!({"text": "same logical delivery"}),
+        })
+        .await
+        .expect("deduplicated send");
+
+    assert_eq!(second.message_id, first.message_id);
+    let requests = mock.send_requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["client_id"], key);
+    assert_eq!(requests[1]["client_id"], key);
+    assert_eq!(mock.native_send_count(), 1);
     adapter.shutdown();
 }
 
@@ -838,6 +906,66 @@ async fn a_long_reply_is_split_into_ordered_parts() {
             requests[0]["text"].as_str().unwrap()
         )
     );
+    adapter.shutdown();
+}
+
+#[tokio::test]
+async fn a_keyed_long_reply_uses_part_count_sensitive_client_ids() {
+    let mock = BridgeMock::new();
+    let adapter = channel(&mock).await;
+    let key = "job:deliver:run-1:notify";
+    let text = format!("{}{}", "a".repeat(2_000), "b".repeat(700));
+    adapter
+        .send(ChannelDelivery {
+            delivery_key: Some(key.into()),
+            attachment: None,
+            channel: "imessage".into(),
+            target: json!({"handle": "+14155551212"}),
+            content: json!({"text": text}),
+        })
+        .await
+        .expect("send");
+
+    let requests = mock.send_requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[0]["client_id"],
+        delivery_part_key(key, 1, 2).unwrap()
+    );
+    assert_eq!(
+        requests[1]["client_id"],
+        delivery_part_key(key, 2, 2).unwrap()
+    );
+    adapter.shutdown();
+}
+
+#[tokio::test]
+async fn a_keyed_voice_send_uses_the_logical_key_directly() {
+    let mock = BridgeMock::new();
+    let adapter = channel(&mock).await;
+    let key = "job:deliver:run-1:voice";
+    adapter
+        .send(ChannelDelivery {
+            delivery_key: Some(key.into()),
+            attachment: None,
+            channel: "imessage".into(),
+            target: json!({"handle": "+14155551212"}),
+            content: json!({
+                "voice": {
+                    "text": "hello",
+                    "base64": "aGk=",
+                    "media_type": "audio/mpeg",
+                    "audio": true
+                }
+            }),
+        })
+        .await
+        .expect("voice send");
+
+    let requests = mock.send_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["client_id"], key);
+    assert_eq!(requests[0]["text"], "");
     adapter.shutdown();
 }
 
