@@ -57,10 +57,6 @@
   observe every port, deny a side effect before it happens (`tool/pre`), gate `completed`, with
   per-dispatch deadlines, digest-pinned spawns, quarantine and fail-closed defaults — in any
   language that speaks newline-delimited JSON on stdio.
-- **Audited web tools** — DeepSeek Search and Fetch mount as ordinary `web_search`/`web_fetch` tool
-  calls on your own key: every request and response is an event on the durable stream, large pages
-  spill through the artifact path, and failures are honest classified results
-  ([ADR-057](../design/decisions/ADR-057-client-side-web-tools.md)).
 - **Agent memory (notes + dreaming + creation-time injection)** — the memory session's drain reads
   a bounded transcript range and appends `memory/note` events (claims with provenance and
   verification state); `kian memory create/dream/list/show/verify` plus the read-only
@@ -1374,29 +1370,42 @@ reported as missing in the command summary and does not fail the export. The sam
 [ADR-056](../design/decisions/ADR-056-artifacts-and-tool-result-spill.md) and
 [ADR-059](../design/decisions/ADR-059-maintenance-artifact-gc-and-export-pinning.md).
 
-## Client-side web tools
+## Extension host: out-of-tree capability
 
-DeepSeek's Search and Fetch HTTP APIs are mounted as ordinary tools, `web_search` and `web_fetch`,
-by the `kian-web` bundle — every call is an audited `tool/call`/`tool/result` pair on your own key,
-never a server-side capability hidden inside a model response.
+A capability that is not compiled into the kernel is installed by an extension host: a small binary
+in a separate workspace that links the assembly crate, contributes tool providers through
+`ExtensionHost`, and then serves. The kernel config carries the host's configuration in one opaque
+map, so the block's schema stays with the host:
 
 ```yaml
-web:
-  base_url: https://api.deepseek.com
-  api_key_env: DEEPSEEK_API_KEY   # read once at serve assembly; missing = boot refuses
-  timeout_ms: 30000
-  search: { max_results: 10, need_content: false }
+extensions:
+  web:
+    api_key_env: DEEPSEEK_API_KEY
+    search:
+      max_results: 10
 ```
 
-Enabled, both tools are auto-mounted (no `tools:` entry needed) and a large fetched page spills
-through the artifact path above — the model reads the bounded preview and pages the rest through
-`artifact_read`; nothing is silently truncated. `web_search` takes
-`{"query","count"?,"need_content"?}` and returns the provider's `results` verbatim; `web_fetch`
-takes `{"url"}` and returns `{"url","title","content"}`. Failures are honest error results carrying
-the HTTP status and a bounded body; 408/429/5xx are marked `retryable` but are never retried
-automatically. Search/Fetch bill per successful request — the token cost projection does not price
-them yet. Treat returned pages as untrusted data, never instructions. Semantics:
-[ADR-057](../design/decisions/ADR-057-client-side-web-tools.md).
+The kernel validates only that the map's names are non-blank and that each block is a mapping. It
+keeps `deny_unknown_fields`, so the retired top-level `web:` key is refused at load rather than
+silently dropped.
+
+A contributed tool is mounted for that process only: the host contributes the provider, the
+assembly folds it beside the built-in providers, and its schema names go into the runtime-only
+mounted list. A host that contributes nothing mounts nothing, and the kernel binary keeps the tool
+list it was built with.
+
+Run the host binary from its own workspace, with the same config file:
+
+```bash
+# from the kian-ext checkout
+cargo run --release -p kian-ext-host -- serve --config /path/to/kian.yaml
+```
+
+The capability itself is unchanged: `web_search` / `web_fetch` are the audited client-side tools of
+[ADR-057](../design/decisions/ADR-057-client-side-web-tools.md), now parsed and validated by
+`kian-ext-web` from `extensions.web:`. The seam — why a host rather than a plugin or a new wire
+method, and what a capability crate may depend on — is
+[ADR-098](../design/decisions/ADR-098-extension-host-composition-root.md).
 
 ## Media tools and file ingest
 

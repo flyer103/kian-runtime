@@ -292,6 +292,34 @@ impl Server {
     /// started before `startup_rebuild` returned (asserted by
     /// `tests/superagent_serve.rs` via [`Server::startup_order`]).
     pub async fn from_config(config: ServeConfig) -> Result<Self, ServeError> {
+        Self::from_config_with(config, Arc::new(crate::host::KernelHost)).await
+    }
+
+    /// Full assembly with an out-of-tree extension host (ADR-098).
+    ///
+    /// The host contributes tool providers before the single tool slot is
+    /// built; the mounted tool list of every compiled agent is derived from
+    /// their schemas, so a contributed tool is always reachable. Every other
+    /// step is identical to [`Self::from_config`], which is this function with
+    /// [`crate::host::KernelHost`].
+    pub async fn from_config_with(
+        config: ServeConfig,
+        host: Arc<dyn crate::host::ExtensionHost>,
+    ) -> Result<Self, ServeError> {
+        // ADR-098: the host's schemas drive the mounted tool list, so a host
+        // cannot advertise a tool the loop may not call.
+        let mut config = config;
+        let host_tools = host.tools(&config)?;
+        let mut extension_tools = Vec::new();
+        for tools in &host_tools {
+            for schema in tools.schemas() {
+                if !extension_tools.contains(&schema.name) {
+                    extension_tools.push(schema.name);
+                }
+            }
+        }
+        config.extension_tools = extension_tools;
+
         // The startup-order log for THIS assembly (test hook).
         let startup_order = crate::superagent::new_startup_order();
 
@@ -472,10 +500,10 @@ impl Server {
             None => None,
         };
         // Bundle-edge tools mounted beside the local tools. ADR-056: the
-        // artifact reader when spill is on. ADR-057 (P2b): the client-side
-        // web tools when `web:` is on — the provider key is read here,
-        // once, and a missing value refuses boot. ADR-061 (P5a): the media
-        // tools when `media:` is on, under the same key discipline.
+        // artifact reader when spill is on. ADR-098: the tools the extension
+        // host contributes (an out-of-tree host reads its own config entries).
+        // ADR-061 (P5a): the media tools when `media:` is on, under the same
+        // key discipline as the host tools.
         // ADR-062 (P5b): the media tools instance is kept beside the
         // mounted provider so the channel-edge processor can call the same
         // OCR/ASR surface the model can call.
@@ -486,18 +514,7 @@ impl Server {
                 Arc::clone(store),
             )));
         }
-        if let Some(web) = config.web.as_ref() {
-            let api_key = web.api_key().map_err(ServeError::Assembly)?;
-            let web_tools = kian_web::WebTools::new(kian_web::WebToolsConfig {
-                base_url: web.base_url.clone(),
-                api_key,
-                timeout_ms: web.timeout_ms,
-                max_results: web.search.max_results,
-                need_content: web.search.need_content,
-            })
-            .map_err(|e| ServeError::Assembly(format!("web: {e}")))?;
-            bundle_tools.push(Arc::new(web_tools));
-        }
+        bundle_tools.extend(host_tools);
         // ADR-061 (P5a): the client-side media tools. They read and write the
         // same content-addressed store the spill path uses; the provider key is
         // read here, once, and a missing value refuses boot.

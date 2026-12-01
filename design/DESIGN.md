@@ -683,22 +683,6 @@ the CLI summary and never fails the export. Neither surface adds an event kind o
 the stream still carries references and previews, and replay is identical with or without pinned
 blobs.
 
-**Client-side web tools (ADR-057, phase 2b)**: the DeepSeek Search and Fetch HTTP APIs are mounted
-as two ordinary `ToolProvider` tools, `web_search` and `web_fetch`, from the bundle crate
-`kian-web` — never from a core crate, and never as a server-side model capability. Every call is a
-normal `tool/call` with the documented request JSON plus a `tool/result` carrying the provider's
-response verbatim, so it rides the same persistence, replay, budget and artifact-spill path as any
-local tool; a large page spills by reference through the ADR-056 path rather than being silently
-truncated. Assembly is presence-locked: a `web:` block mounts the two schemas (fixed order,
-appended to every compiled agent's mounted list) and reads the key from `api_key_env` once — a
-missing value refuses boot; an absent block leaves the tool set and every request byte-identical.
-Failures are honest results (`is_error` carrying the HTTP status and a bounded body), never
-exceptions or zero-result success; 408/429/5xx are marked retryable but nothing retries
-automatically. The tool descriptions state that returned pages are untrusted data, never
-instructions, and no provider-encrypted page signature is stored — a client re-reads a page instead.
-Search/Fetch bill per successful request, which the phase-0 token cost projection does not price
-(ADR-057 limit).
-
 **Client-side media tools (ADR-061, phase 5a)**: OCR, speech-to-text and text-to-speech are
 mounted as three ordinary `ToolProvider` tools — `image_ocr`, `audio_transcribe` and
 `speech_synthesize` — from the bundle crate `kian-media`, never from a core crate and never as a
@@ -706,7 +690,7 @@ server-side capability. The seam stays byte-shaped: a reading tool takes an arti
 bytes through the ADR-056 store and returns `{"text"}`; the speech tool writes its audio into the same
 content-addressed store and returns `{"artifact":{id,size,media_type}}`, so every medium rides the
 existing tool/call, tool/result, retention, GC and export-pin paths and the prompt never carries
-base64. `media:` requires `artifacts:` and is presence-locked like `web:`: the block mounts the three schemas
+base64. `media:` requires `artifacts:` and is presence-locked: the block mounts the three schemas
 (fixed order, appended to every compiled agent's mounted list), reads the key from `api_key_env` once —
 a missing value refuses boot; an absent block leaves the tool set and every request byte-identical.
 `kian artifacts put` is the operator ingest path for a local file. Failures are honest results (a
@@ -2144,7 +2128,6 @@ graph TB
  KS[kian-store<br/>EventStore / Inbox / projection engine]
  KO[kian-orchestrator<br/>Admit→Wake→Drain→Promote<br/>+ recovery subsystem]
  KCR[kian-cron<br/>grammar / next-fire / misfire]
- KW[kian-web<br/>client-side web tools:<br/>Search / Fetch as ToolProvider]
  KL[kian-llm<br/>ModelProvider seam + openai-compat]
  KE[kian-exec<br/>KiandProto server half:<br/>ConnectionManager<br/>+ durable queue]
  KP[kian-plugin<br/>Ctx/Plugin/Disposer/dispatch]
@@ -2164,7 +2147,6 @@ graph TB
  KL & KP & KLD & KM --> KO
  KM --> KLD
  KE --> KC & KS
- KW --> KC
  KSA --> KP & KO & KLD
  KCL --> KO
  KCL --> KCR
@@ -2187,7 +2169,6 @@ graph TB
 | kian-plugin | Ctx registry, Plugin trait, five-mode dispatch, Disposer | `Ctx`, `Plugin`, `Disposer` |
 | kian-superagent | super-agent bundle: Router/Worker templates, the declarative job conductor and trigger coordinator, subscription rules, channel output policies, and the real channel adapters (lark, github, wechat) plus the mock channel. The conductor owns async `ArtifactBlobPort`, `ChildCancelPort`, `EventSourcePort` and `RunLookupPort`. Ports are bundle-local traits; no `kian-store` type or storage path crosses this boundary. | profile assembly; `ArtifactBlobPort`, `ChildCancelPort`, `EventSourcePort`, `RunLookupPort` |
 | kian-cli | CLI and serve assembly: serve/run/inspect/replay/export; job-status HTTP/RPC/SSE and cost rendering; re-exports the SDK client so `commands` speak the same wire. It adapts `kian-store::ArtifactStore` to `ArtifactBlobPort` through `spawn_blocking`, and implements the bundle's committed-stream/event and child-inbox ports at the assembly edge. | `commands`, `client` (re-export of `KianClient`) |
-| kian-web | Client-side web tools bundle (ADR-057): `web_search` / `web_fetch` over the DeepSeek Search/Fetch HTTP APIs as an ordinary `ToolProvider` — no core crate names the provider, the endpoint or the response shape; oversized pages spill through ADR-056 | `WebTools`, `WebToolsConfig` |
 | kian-media | Client-side media tools bundle (ADR-061): `image_ocr` / `audio_transcribe` / `speech_synthesize` over the DeepSeek media HTTP APIs as an ordinary `ToolProvider` — input and output bytes flow through the ADR-056 artifact store, and no core crate names the provider, the endpoint or the response shape | `MediaTools`, `MediaToolsConfig` |
 | kian-sdk | Wire-only embedded SDK: the frozen client surface over HTTP — JSON-RPC transport, typed methods (`create_session`, `submit`, `steer`, `queue`, `interrupt`, `projection`), the `events` SSE helper, ops wrappers (`wake_now`, `recovery_budget_reset`, `mock_channel_send`) and matchable typed errors. Depends on no kian crate (reqwest/serde/serde_json/futures/thiserror only) — embeddable anywhere | `KianClient`, `ClientError`, `SseFrame` |
 | kian-abi | The out-of-tree extension contract: a facade that re-exports the narrow waist (`kian-core`, including the `hook` port contract) and the frozen wire types (`kian-sdk`), so an extension crate depends on this one crate and nothing else. The runtime never depends on an extension; the facade adds no semantics of its own (ADR-097) | `kian_abi::{hook, seams, events, control, model, state, …}`, `kian_abi::wire` |
@@ -2264,6 +2245,18 @@ extension pins a `kian-abi` major and keeps compiling across additive minors. Te
 facade's dependency set is exactly `kian-core` + `kian-sdk` and that an out-of-tree type can
 implement `hook::HookPorts` without any plugin crate
 (`crates/kian-abi/tests/extension_surface.rs`).
+
+**Extension host (composition root).** Going further out of the kernel is a *host*, not a crate
+dependency: `Server::from_config_with(config, Arc<dyn ExtensionHost>)` accepts a host that
+contributes tool providers before the single tool slot is built
+([ADR-098](decisions/ADR-098-extension-host-composition-root.md)). The host's schemas are written
+into the runtime-only mounted list, so a contributed tool is always reachable and a tool the loop
+may not call is never mounted. The kernel keeps exactly one additive config field, `extensions:` —
+an opaque name -> mapping map — and the host owns the mapping: the out-of-tree `kian-ext` workspace
+ships `kian-ext-web`, which parses `extensions.web:` (the retired `web:` section, shape preserved)
+and mounts `web_search` / `web_fetch` again. The kernel binary carries no web tools; the extension
+host does. The one-way rule still holds — capability crates depend on `kian-abi` only, and the host
+binary is the composition root that may depend on the assembly crate.
 
 Dependency direction (the crate form of the layered iron rule): `kian-orchestrator` depends only
 on core + store + seam traits; every provider/channel implementation is assembled through

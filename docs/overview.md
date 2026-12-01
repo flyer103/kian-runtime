@@ -129,7 +129,7 @@ mutates projections directly. After a crash, replay rebuilds every in-memory str
 
 ## 4. Crate map
 
-Twenty-two crates, one responsibility each. Dependency direction is the crate form of the iron rule:
+Twenty-one crates, one responsibility each. Dependency direction is the crate form of the iron rule:
 `kian-orchestrator` depends only on core + store + seam traits, and no provider, channel or harness
 implementation ever enters its dependency tree.
 
@@ -159,11 +159,17 @@ long name list at `v0.1.0` buys.
 | `kian-harness` | Shared external-harness skeleton: driver state machine, approval policy, fixtures and the capability types the three bridges share |
 | `kian-claude` | Claude Code adapter: `stream-json` child, `can_use_tool` approvals, interrupt |
 | `kian-codex` | Codex adapter: `app-server` JSON-RPC child, server-initiated approvals, interrupt |
-| `kian-web` | The client-side web tools bundle: `web_search`/`web_fetch` over the DeepSeek Search/Fetch HTTP APIs as an audited `ToolProvider` (ADR-057) |
 | `kian-media` | The client-side media tools bundle: `image_ocr`/`audio_transcribe`/`speech_synthesize` over the DeepSeek media HTTP APIs as an audited `ToolProvider`, with bytes through the artifact store (ADR-061) |
 | `kian-cli` | The `kian` binary: `serve` assembly, operator CLI (`inspect`/`replay`/`export`/`wake-now`/`usage-stats`/`cost`/`raise-budget`), the GitHub webhook receiver |
 | `kiand` | The endpoint daemon binary (`kian-endpoint` + a thin main) |
 | `kian-imessage-bridge` | The macOS-side iMessage bridge: loopback HTTP over `imsg rpc` for the `type: imessage` channel |
+
+Out-of-tree capabilities live in a separate workspace: a capability crate depends on
+`kian-abi` and on no other kian crate, and an extension host — a binary that links this assembly and
+contributes to it before the tool slot is built — installs it
+([ADR-098](../design/decisions/ADR-098-extension-host-composition-root.md)). The first such
+workspace is `kian-ext`, which hosts the client-side web tools through `extensions: web:`; the
+`kian` binary mounts none of them.
 
 ## 5. What has been demonstrated
 
@@ -178,7 +184,6 @@ Status is recorded here. "Default-green" means it runs in
 | Session token budget: a pre-send gate, a resumable `awaiting_budget` park, durable raises | **done** (phase 1b) — default-green | `crates/kian-loop/src/integration_tests.rs` + `crates/kian-orchestrator/src/engine.rs` tests: a pinned budget below the estimate ends the session `awaiting_budget` with zero provider requests and no `step/request`; a `raise_budget` row resumes it to `completed`; an exact raise replay dedupes to one row; wall-clock raises do not gate; an unconfigured agent keeps the legacy stream (ADR-055) |
 | Context compaction: pressure- or overflow-triggered folds as audited maintenance turns, with a reserved budget share | **done** (phase 3) — default-green | `crates/kian-orchestrator/src/compaction.rs` tests (pure planner, keep-recent-turns fold, minimum reclaim, strictly-past disjoint ranges, pressure gate, overflow trigger) + `crates/kian-loop/src/integration_tests.rs`: a small declared window folds before the request and persists `purpose: "compact"` with `produced_by`, a provider overflow folds and retries the smaller request, the maintenance reserve parks an ordinary turn and a budget raise resumes it + `crates/kian-cli/src/cache_metrics.rs` and `cost.rs` tests: maintenance requests stay out of the turn prefix chain and are priced apart |
 | Off-peak deferred admissions: opt-in `defer: "off_peak"` on batch/cron admissions behind the durable `eligible_at` gate, no second scheduler | **done** (phase 4) — default-green | `crates/kian-cli/src/defer.rs` and `pricing.rs` tests: the planner finds the next off-peak minute, honors holidays and the wait bound; `crates/kian-orchestrator/src/engine.rs` tests: a future `eligible_at` row stays invisible until due and the sweep wakes it for exactly one `input/admitted`, the deferred cron envelope keeps the model context byte-identical; `crates/kian-cli/src/cron_engine.rs` tests: `defer: off_peak` plans through `deliver_at` and records the decision while the immediate payload stays byte-identical; `crates/kian-cli/src/api.rs` tests: the wire parameter/response and the steer refusal; `crates/kian-cli/src/config.rs` tests: defaults, boot refusals (short sweep, zero cap, all-peak calendar, missing section) and per-schedule resolution |
-| Client-side web tools: DeepSeek Search/Fetch as audited tool calls, pages spill by reference | **done** (phase 2b) — default-green | `crates/kian-web/src/lib.rs` tests (wiremock): the documented request bodies, config-derived defaults, honest/retryable provider errors, transport failure, out-of-contract arguments refused without a request, stable schema order; `crates/kian-cli/src/config.rs` tests: an absent `web:` block leaves the mounted tool list byte-identical |
 | Media tools and file ingest: OCR / speech-to-text / text-to-speech over the artifact store | **done** (phase 5a) — default-green | `crates/kian-media/src/lib.rs` (wiremock contract tests: argument validation, missing/oversize artifact refused before any request, 403/429/transport honesty, `speech_synthesize` stores the blob and returns its reference); `crates/kian-cli/src/config.rs` (media boot validation and tool mounting); `crates/kian-cli/src/artifacts.rs` (`artifacts put` ingest) |
 | Channel-edge media: inbound voice notes and photos become durable text context plus artifact references | **done** (phase 5b) — default-green | `crates/kian-cli/src/media_edge.rs` tests (wiremock): the envelope becomes artifact refs and transcripts with no base64 left, an audio item carries its language, a provider 5xx and an undecodable item become honest per-item errors while the event still proceeds, a payload without `media` is byte-identical and issues no request; `crates/kian-cli/src/superagent.rs` pump tests: with no edge every event routes exactly as before, with an edge it is prepared once before `handle_event` |
 | Vision inputs: a vision-profile target receives artifact-backed images as dialect content parts | **done** (phase 5c) — default-green | `crates/kian-llm/src/plan.rs` tests (content parts only with a vision profile and attached images; V1 and image-free V2 bodies byte-identical; base64 vectors); `crates/kian-loop/src/integration_tests.rs` (a scripted provider receives the parts body, a missing blob yields the text envelope); `crates/kian-orchestrator/src/engine.rs` (`DrainCtx::artifact_bytes`) |

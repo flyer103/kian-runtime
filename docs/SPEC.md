@@ -646,35 +646,41 @@ Non-goals recorded with the phase: no per-session quota, no reference counting (
 session enumeration API and compaction rewrites ranges), no server-side fetch in core. Export blob
 pinning and the serve GC ticker were deferred here and landed in P3b under ADR-059.
 
-### Client-side web tools (ADR-057, P2b landed)
+### Out-of-tree extension host (ADR-098, P1 landed)
 
-Scope: give the loop web search and URL reading as ordinary audited tool calls on the operator's own
-provider key — without adding a provider capability to core and without a second truth for page
-content.
+Scope: let a capability live outside the kernel without changing what it means. The kernel binary
+mounts the capabilities it ships; a capability crate it does not ship is installed by an
+**extension host** — an out-of-tree binary that links the assembly crate, contributes tool
+providers before the single tool slot is built (`Server::from_config_with`), and then serves. The
+kernel config carries the host's configuration in one opaque `extensions:` map (name -> host-owned
+block). The kernel validates only that every name is non-blank and that the block is a mapping; it
+keeps `deny_unknown_fields`, so a retired top-level section is refused at load instead of being
+silently ignored.
 
-Semantics: a `web:` block (protocol-only: `base_url`, `api_key_env`, `timeout_ms`,
-`search.max_results`, `search.need_content`) mounts two bundle tools, `web_search` and
-`web_fetch`, assembled from the `kian-web` crate. Every call is a normal `tool/call` +
-`tool/result`: the documented Search/Fetch request JSON is persisted before the request flies, the
-provider's response object is the result content, and a large page spills by reference through the
-ADR-056 path instead of being truncated. Failures are honest `is_error` results carrying the HTTP
-status and a bounded body (408/429/5xx marked retryable, nothing retried automatically);
-out-of-contract arguments are refused without a request. An absent `web:` block leaves the tool set
-and every request byte-identical; present, the key is read once at serve assembly and a missing
-value refuses boot. Returned pages are untrusted data and no provider-encrypted signature is
-retained.
+Semantics: a contributed provider is folded into the same provider assembly as the built-in ones,
+and its schema names are written into that process's runtime-only mounted list — so a contributed
+tool is callable exactly when it is contributed, and a tool the loop may not call is never mounted.
+A host that contributes nothing mounts nothing. No event kind, no wire method and no session byte
+changes: the seam is a library-level composition root, not a distributed execution protocol. The
+runtime never depends on an extension; a capability crate depends on `kian-abi` alone, and the host
+binary is the one place allowed to depend on the assembly crate.
 
-The normative decision record is [ADR-057](../design/decisions/ADR-057-client-side-web-tools.md);
-placement is [design/DESIGN.md](../design/DESIGN.md) §2.2/§7. Search/Fetch bill per successful
-request; the phase-0 cost projection prices model tokens only (request-count pricing is a later
-slice).
+The first capability to leave is the client-side web tools of
+[ADR-057](../design/decisions/ADR-057-client-side-web-tools.md): the `kian` binary no longer mounts
+`web_search` / `web_fetch`, and the separate `kian-ext` workspace (`kian-ext-web` + `kian-ext-host`)
+restores them through `extensions: web:`. The runnable shape is in
+[docs/advanced.md](../docs/advanced.md); the decision record is
+[ADR-098](../design/decisions/ADR-098-extension-host-composition-root.md).
 
 | Phase | Module | Contents | Status |
 |-------|--------|----------|--------|
-| P2b | kian-web, kian-cli | `kian-web` bundle `ToolProvider` (`web_search`/`web_fetch` over the documented Search/Fetch HTTP APIs; honest classified failures; out-of-contract arguments refused without a request); `web:` config with boot validation and fail-closed key read; presence-locked mounting beside the local tools | landed |
+| P1 | kian-cli | `ExtensionHost` composition-root seam (`Server::from_config_with`); a host's tool providers folded into the single provider slot and into the runtime-only mounted list; one opaque `extensions:` config map; `KernelHost` as the default | landed |
+| P1 | kian-ext (separate workspace) | `kian-ext-web` (the web tools as a `kian-abi`-only `ToolProvider`) and `kian-ext-host` (the composition-root binary); the kernel drops the `kian-web` crate | landed |
 
-Non-goals recorded with the phase: no server-side web tools in core, no citation/signature
-retention, no automatic retry loop, no request-count cost in the phase-0 projection.
+Non-goals recorded with the phase: no plugin replacement (a plugin contributes typed `Ctx`
+services, not tool slots or routes), no wire method per capability, no per-extension config schema in
+the kernel, no dynamic-library ABI, and no lifecycle-bound host services, routes or ops wrapping
+until a later phase specifies their shutdown discipline.
 
 ### Context compaction (ADR-058, P3 landed)
 

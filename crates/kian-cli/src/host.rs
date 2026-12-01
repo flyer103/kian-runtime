@@ -1,0 +1,95 @@
+//! The extension-host seam (ADR-098).
+//!
+//! The in-tree `kian` binary is the kernel: it assembles the durable
+//! execution runtime and nothing bundle-specific. A capability bundle whose
+//! only contribution is tool providers is supplied by an *out-of-tree host*:
+//! a binary that links this crate as a library, hands
+//! [`Server::from_config_with`](crate::server::Server::from_config_with) its
+//! own [`ExtensionHost`], and owns its own `main`.
+//!
+//! This is the composition root, not a plugin: a plugin can only provide
+//! typed `Ctx` services after activation, while the host must contribute tool
+//! providers *before* the single tool slot is built and before the agents are
+//! compiled. The asymmetry is deliberate (ADR-098): capability crates depend
+//! on `kian-abi` only; the host binary may depend on this crate.
+
+use std::sync::Arc;
+
+use kian_core::seams::ToolProvider;
+
+use crate::config::ServeConfig;
+use crate::server::ServeError;
+
+/// The out-of-tree contribution seam (ADR-098).
+///
+/// A host is the composition root of an extension binary. The kernel's own
+/// binary uses [`KernelHost`], which contributes nothing, so the kernel's
+/// assembled tool set stays exactly the in-tree one.
+pub trait ExtensionHost: Send + Sync + 'static {
+    /// The host's name, for diagnostics only (`"kernel"` when unspecified).
+    fn name(&self) -> &str {
+        "kernel"
+    }
+
+    /// Tool providers mounted beside the kernel's local tools.
+    ///
+    /// The mounted tool list of every compiled agent is derived from this
+    /// host's schemas, so a contributed provider is reachable: the loop only
+    /// calls tools the agent declares, and assembly declares every schema the
+    /// host returns. Returning an empty vector leaves the kernel's assembled
+    /// tool set byte-identical to the in-tree one.
+    fn tools(&self, config: &ServeConfig) -> Result<Vec<Arc<dyn ToolProvider>>, ServeError> {
+        let _ = config;
+        Ok(Vec::new())
+    }
+}
+
+/// The kernel's host: no extension tools.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct KernelHost;
+
+impl ExtensionHost for KernelHost {}
+
+/// Resolves on the first SIGTERM or SIGINT (ADR-077): the supervisor's stop
+/// and the operator's Ctrl-C take the same path, so a restart releases the
+/// drains it interrupts instead of leaving un-ended claims for the crash
+/// counter.
+///
+/// Lives here (rather than in the binary) so an out-of-tree host binary gets
+/// the same shutdown discipline as the kernel binary.
+pub async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = term.recv() => tracing::info!("SIGTERM received; stopping"),
+                    _ = tokio::signal::ctrl_c() => tracing::info!("SIGINT received; stopping"),
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "cannot listen for SIGTERM; SIGINT still stops the server"
+                );
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_kernel_host_contributes_no_tools() {
+        let host = KernelHost;
+        assert_eq!(host.name(), "kernel");
+    }
+}

@@ -56,6 +56,17 @@ pub struct MockProvider {
     /// deterministic, no sleeps. Existing `gated` semantics unchanged.
     pub gate_at: usize,
     pub released: AtomicBool,
+    /// Raw chat-completions request bodies, in arrival order — the tool
+    /// list a real provider would see (asserted by the extension-host test).
+    pub bodies: std::sync::Mutex<Vec<serde_json::Value>>,
+}
+
+impl MockProvider {
+    /// Every request body received so far (a snapshot copy).
+    #[allow(dead_code)] // each integration test compiles this module separately
+    pub fn bodies(&self) -> Vec<serde_json::Value> {
+        self.bodies.lock().expect("bodies lock").clone()
+    }
 }
 
 pub fn sse_completion_body(text: &str) -> String {
@@ -84,6 +95,9 @@ async fn completions(
     body: axum::body::Bytes,
 ) -> axum::response::Response {
     let n = mock.requests.fetch_add(1, Ordering::SeqCst) + 1;
+    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body) {
+        mock.bodies.lock().expect("bodies lock").push(value);
+    }
     let gated = n <= mock.gated || (mock.gate_at != 0 && n == mock.gate_at);
     if gated && !mock.released.load(Ordering::SeqCst) {
         // Hold (bounded well above any test timeout) until released or
@@ -180,6 +194,7 @@ pub async fn spawn_scripted_provider_gated_at(
         gated,
         gate_at,
         released: AtomicBool::new(false),
+        bodies: std::sync::Mutex::new(Vec::new()),
     });
     // The mock speaks the whole request body: the ADR-074 L2 grows the
     // context past a few MiB on purpose, and axum's default extractor
