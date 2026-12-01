@@ -1145,6 +1145,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "kian-abi"
+version = "0.5.0"
+dependencies = [
+ "kian-core",
+ "kian-sdk",
+]
+
+[[package]]
 name = "kian-claude"
 version = "0.5.0"
 dependencies = [
@@ -1223,6 +1231,7 @@ dependencies = [
  "futures",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "uuid",
 ]
@@ -1408,7 +1417,6 @@ dependencies = [
  "kian-plugin",
  "serde",
  "serde_json",
- "sha2",
  "thiserror",
  "tokio",
  "tracing",

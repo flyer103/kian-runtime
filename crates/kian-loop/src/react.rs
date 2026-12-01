@@ -239,14 +239,14 @@ struct Inner {
     /// The injected hook ports (PLUGIN-SPEC §4 rows (b)–(f)); `None`
     /// mounts no consultation and is byte-identical to the pre-plugin
     /// loop. The loop never builds a bus — assembly injects it.
-    hooks: Option<Arc<dyn kian_plugin::hooks::HookPorts>>,
+    hooks: Option<Arc<dyn kian_core::hook::HookPorts>>,
     /// The §9.2 session-consistency guard, called once per drive (one
     /// drain begin = one claim boundary): record the set digest at
     /// first sight, recompute and compare after. `None` (every legacy
     /// constructor) is a no-op — byte-identical (§13.3). This is not
     /// an eighth interception port (§4's seven are frozen); it is the
     /// guard's own seam.
-    set_guard: Option<Arc<dyn kian_plugin::hooks::SessionSetGuard>>,
+    set_guard: Option<Arc<dyn kian_core::hook::SessionSetGuard>>,
     /// ADR-058 compaction tuning. The default folds old turns only under
     /// context pressure; it never spends a provider call to save money.
     compaction: CompactionSettings,
@@ -325,7 +325,7 @@ impl ReActLoop {
         policy: Arc<dyn RecoveryPolicySource>,
         config: ReActConfig,
         gate: EvidenceGateConfig,
-        hooks: Option<Arc<dyn kian_plugin::hooks::HookPorts>>,
+        hooks: Option<Arc<dyn kian_core::hook::HookPorts>>,
     ) -> Self {
         Self::with_hooks_and_guard(agent, registry, tools, policy, config, gate, hooks, None)
     }
@@ -346,8 +346,8 @@ impl ReActLoop {
         policy: Arc<dyn RecoveryPolicySource>,
         config: ReActConfig,
         gate: EvidenceGateConfig,
-        hooks: Option<Arc<dyn kian_plugin::hooks::HookPorts>>,
-        set_guard: Option<Arc<dyn kian_plugin::hooks::SessionSetGuard>>,
+        hooks: Option<Arc<dyn kian_core::hook::HookPorts>>,
+        set_guard: Option<Arc<dyn kian_core::hook::SessionSetGuard>>,
     ) -> Self {
         Self(Arc::new(Inner {
             registry,
@@ -467,7 +467,7 @@ impl LoopDriver for ReActLoop {
                         st.begun = true;
                         if let Some(guard) = inner.set_guard.as_ref() {
                             let worker = match st.ctx.events().await {
-                                Ok(events) => kian_plugin::hooks::durable_worker_binding(
+                                Ok(events) => kian_core::hook::durable_worker_binding(
                                     &events,
                                     &st.ctx.session(),
                                 )
@@ -477,7 +477,7 @@ impl LoopDriver for ReActLoop {
                                 // empty string, never a guess.
                                 Err(_) => String::new(),
                             };
-                            guard.session_begin(kian_plugin::hooks::FrameInfo {
+                            guard.session_begin(kian_core::hook::FrameInfo {
                                 session: st.ctx.session(),
                                 worker,
                                 seq: 0,
@@ -645,15 +645,16 @@ impl Inner {
     /// floor (§7.3's empty string). The events read is the engine's
     /// cached one, and the model-visible request bytes are untouched —
     /// frame identity is `#[serde(skip)]`d metadata (§12.1).
-    async fn hook_frame(ctx: &DrainCtx, seq: u64) -> Option<kian_plugin::hooks::FrameInfo> {
+    async fn hook_frame(ctx: &DrainCtx, seq: u64) -> Option<kian_core::hook::FrameInfo> {
         let worker = match ctx.events().await {
-            Ok(events) => kian_plugin::hooks::durable_worker_binding(&events, &ctx.session())
-                .unwrap_or_default(),
+            Ok(events) => {
+                kian_core::hook::durable_worker_binding(&events, &ctx.session()).unwrap_or_default()
+            }
             // An unreadable stream cannot prove a binding; the honest
             // floor is §7.3's empty string, never a guess.
             Err(_) => String::new(),
         };
-        Some(kian_plugin::hooks::FrameInfo {
+        Some(kian_core::hook::FrameInfo {
             session: ctx.session(),
             worker,
             seq,
@@ -677,7 +678,7 @@ impl Inner {
         body: &Value,
         step_request_seq: u64,
     ) {
-        use kian_plugin::hooks::{RequestMeta, serialized, sha256_hex};
+        use kian_core::hook::{RequestMeta, serialized, sha256_hex};
         let Some(hooks) = self.hooks.as_ref() else {
             return;
         };
@@ -721,7 +722,7 @@ impl Inner {
         usage: Option<&Value>,
         error_audit: Option<&Value>,
     ) {
-        use kian_plugin::hooks::{ResponseView, TurnErrorAudit};
+        use kian_core::hook::{ResponseView, TurnErrorAudit};
         let Some(hooks) = self.hooks.as_ref() else {
             return;
         };
@@ -757,10 +758,10 @@ impl Inner {
         iteration: usize,
         seq: u64,
         decision: Option<PermissionDecision>,
-    ) -> kian_plugin::hooks::ToolVerdict {
-        use kian_plugin::hooks::{ToolCallView, bounded_value, serialized, sha256_hex};
+    ) -> kian_core::hook::ToolVerdict {
+        use kian_core::hook::{ToolCallView, bounded_value, serialized, sha256_hex};
         let Some(hooks) = self.hooks.as_ref() else {
-            return kian_plugin::hooks::ToolVerdict::Allow;
+            return kian_core::hook::ToolVerdict::Allow;
         };
         let bytes = serialized(&call.arguments);
         let (arguments, arguments_truncated) = bounded_value(&call.arguments);
@@ -783,7 +784,7 @@ impl Inner {
     /// `tool/result` append, on the executed, declared-denied and
     /// hook-denied arms alike (the uniform surface).
     async fn observe_tool_post(&self, ctx: &DrainCtx, result: &ToolResult, name: &str, seq: u64) {
-        use kian_plugin::hooks::{RedactionReport, ToolPostView, serialized, sha256_hex};
+        use kian_core::hook::{RedactionReport, ToolPostView, serialized, sha256_hex};
         let Some(hooks) = self.hooks.as_ref() else {
             return;
         };
@@ -818,7 +819,7 @@ impl Inner {
         let Some(hooks) = self.hooks.as_ref() else {
             return;
         };
-        let view = kian_plugin::hooks::RecoveryView {
+        let view = kian_core::hook::RecoveryView {
             error_class: audit
                 .get("class")
                 .and_then(Value::as_str)
@@ -1650,7 +1651,7 @@ impl Inner {
                 .consult_tool_pre(ctx, &call, iteration, step_request_seq, decision)
                 .await;
             let appended = match hook_verdict {
-                kian_plugin::hooks::ToolVerdict::Deny {
+                kian_core::hook::ToolVerdict::Deny {
                     ref plugin,
                     ref reason,
                 } => {
@@ -1701,7 +1702,7 @@ impl Inner {
             // `tool/call` above (`policy:"hook"`, the plugin's
             // reason) and this `tool/result` name the same denier,
             // never one each.
-            if let kian_plugin::hooks::ToolVerdict::Deny {
+            if let kian_core::hook::ToolVerdict::Deny {
                 ref plugin,
                 ref reason,
             } = hook_verdict
@@ -2531,27 +2532,27 @@ fn tool_call_payload_hook_denied(call: &ToolCall, plugin: &str, reason: &str) ->
 fn permission_view(
     call: &ToolCall,
     decision: Option<PermissionDecision>,
-) -> kian_plugin::hooks::PermissionView {
+) -> kian_core::hook::PermissionView {
     match decision {
-        Some(PermissionDecision::AllowConfigured) => kian_plugin::hooks::PermissionView {
+        Some(PermissionDecision::AllowConfigured) => kian_core::hook::PermissionView {
             evaluated: "allow".to_string(),
             policy: "configured".to_string(),
             matched: call.name.clone(),
             reason: None,
         },
-        Some(PermissionDecision::Deny) => kian_plugin::hooks::PermissionView {
+        Some(PermissionDecision::Deny) => kian_core::hook::PermissionView {
             evaluated: "deny".to_string(),
             policy: "configured".to_string(),
             matched: call.name.clone(),
             reason: Some(PERMISSION_DENY_REASON.to_string()),
         },
-        Some(PermissionDecision::Ask) => kian_plugin::hooks::PermissionView {
+        Some(PermissionDecision::Ask) => kian_core::hook::PermissionView {
             evaluated: "ask".to_string(),
             policy: "configured".to_string(),
             matched: call.name.clone(),
             reason: None,
         },
-        Some(PermissionDecision::AllowDefault) | None => kian_plugin::hooks::PermissionView {
+        Some(PermissionDecision::AllowDefault) | None => kian_core::hook::PermissionView {
             evaluated: "allow".to_string(),
             policy: "default".to_string(),
             matched: call.name.clone(),

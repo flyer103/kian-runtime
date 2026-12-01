@@ -12,6 +12,7 @@ members = [
     "crates/kian-plugin",
     "crates/kian-superagent",
     "crates/kian-sdk",
+    "crates/kian-abi",
     "crates/kian-dsh",
     "crates/kian-harness",
     "crates/kian-claude",

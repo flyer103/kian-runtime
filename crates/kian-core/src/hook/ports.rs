@@ -5,7 +5,7 @@
 //!
 //! Ports are plain-data interfaces: harnesses never see plugin types and
 //! plugins never see harness types. No port receives a `DrainCtx` and no
-//! port may append an event; [`HookBus`](super::bus::HookBus) implements
+//! port may append an event; the concrete bus implements
 //! the trait, and the `admit/post` hook is **not** an eighth method — it
 //! is dispatched by the concrete `HookBus::admit_post` the bundle calls
 //! after each durable row (K3, §4.1 step 4).
@@ -14,8 +14,7 @@ use std::sync::Arc;
 
 use futures::future::BoxFuture;
 
-use super::bus::HookBus;
-use super::views::{
+use crate::hook::views::{
     AdmitDraft, AdmitVerdict, RecoveryView, RequestMeta, ResponseView, SettleVerdict, SettleView,
     ToolCallView, ToolPostView, ToolVerdict,
 };
@@ -67,52 +66,4 @@ pub trait HookPorts: Send + Sync {
         view: &SettleView,
         ctl: Arc<dyn SettleCtl>,
     ) -> BoxFuture<'static, SettleVerdict>;
-}
-
-impl HookPorts for HookBus {
-    fn admit(&self, draft: &AdmitDraft) -> BoxFuture<'static, AdmitVerdict> {
-        let bus = self.clone();
-        let draft = draft.clone();
-        Box::pin(async move { bus.admit(&draft).await })
-    }
-
-    fn request(&self, meta: &RequestMeta) -> BoxFuture<'static, ()> {
-        let bus = self.clone();
-        let meta = meta.clone();
-        Box::pin(async move { bus.request(&meta).await })
-    }
-
-    fn response(&self, view: &ResponseView) -> BoxFuture<'static, ()> {
-        let bus = self.clone();
-        let view = view.clone();
-        Box::pin(async move { bus.response(&view).await })
-    }
-
-    fn tool_pre(&self, call: &ToolCallView) -> BoxFuture<'static, ToolVerdict> {
-        let bus = self.clone();
-        let call = call.clone();
-        Box::pin(async move { bus.tool_pre(&call).await })
-    }
-
-    fn tool_post(&self, view: &ToolPostView) -> BoxFuture<'static, ()> {
-        let bus = self.clone();
-        let view = view.clone();
-        Box::pin(async move { bus.tool_post(&view).await })
-    }
-
-    fn recover(&self, view: &RecoveryView) -> BoxFuture<'static, ()> {
-        let bus = self.clone();
-        let view = view.clone();
-        Box::pin(async move { bus.recover(&view).await })
-    }
-
-    fn settle(
-        &self,
-        view: &SettleView,
-        ctl: Arc<dyn SettleCtl>,
-    ) -> BoxFuture<'static, SettleVerdict> {
-        let bus = self.clone();
-        let view = view.clone();
-        Box::pin(async move { bus.settle(&view, ctl.as_ref()).await })
-    }
 }

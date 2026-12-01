@@ -129,7 +129,7 @@ mutates projections directly. After a crash, replay rebuilds every in-memory str
 
 ## 4. Crate map
 
-Twenty-one crates, one responsibility each. Dependency direction is the crate form of the iron rule:
+Twenty-two crates, one responsibility each. Dependency direction is the crate form of the iron rule:
 `kian-orchestrator` depends only on core + store + seam traits, and no provider, channel or harness
 implementation ever enters its dependency tree.
 
@@ -154,6 +154,7 @@ long name list at `v0.1.0` buys.
 | `kian-exec` | KiandProto **server half**: connection manager, durable command queue with row leases, heartbeat watchdog |
 | `kian-superagent` | The super-agent *bundle*: Router/Worker templates, event subscriptions, channels, output policies, recall, watchdog v2 |
 | `kian-sdk` | Wire-only embedded client (frozen JSON-RPC + SSE surface, typed errors); depends on no kian crate |
+| `kian-abi` | The out-of-tree extension contract: a facade re-exporting the narrow waist (`kian-core`, including the hook ports) and the frozen wire types (`kian-sdk`); an extension depends on this crate and nothing else, and the runtime never depends on an extension (ADR-097) |
 | `kian-dsh` | The dsh bridge: a `LoopDriver` that drives a `dsh` child over stdio and maps its events onto existing kinds; depends on `kian-core` only |
 | `kian-harness` | Shared external-harness skeleton: driver state machine, approval policy, fixtures and the capability types the three bridges share |
 | `kian-claude` | Claude Code adapter: `stream-json` child, `can_use_tool` approvals, interrupt |

@@ -29,7 +29,9 @@
 - **Does not own**: seam trait definitions ([`crates/kian-core/src/seams.rs`](../crates/kian-core/src/seams.rs),
   [DESIGN §6.2](DESIGN.md)); the `Ctx`/`Plugin`/`Disposer` runtime and the five dispatch modes
   ([`crates/kian-plugin/src/ctx.rs`](../crates/kian-plugin/src/ctx.rs),
-  [`crates/kian-plugin/src/dispatch.rs`](../crates/kian-plugin/src/dispatch.rs), ADR-004); event
+  [`crates/kian-plugin/src/dispatch.rs`](../crates/kian-plugin/src/dispatch.rs), ADR-004); the hook contract's type definitions — the port trait, the plain
+  serde views and the wire helpers live in [`crates/kian-core/src/hook/`](../crates/kian-core/src/hook/)
+  (ADR-097), while this file owns their semantics and call sites; event
   envelope, kinds and payload bytes ([EVENT-MODEL](EVENT-MODEL.md) — **unchanged by this contract**);
   wire frames, HTTP routes and metrics keys ([API-CONTRACT](API-CONTRACT.md)); worker identity,
   membership and binding ([WORKER-MODEL](WORKER-MODEL.md)); harness internals (kian-loop, kian-dsh);
@@ -136,8 +138,9 @@ pinned and already compiled**: `sha2 = "0.10"` (`Cargo.toml`, `[workspace.depend
 manifest, payload and set digests of §8.5 — the same crate `kian-store` (view-set digest),
 `kian-orchestrator` (snapshot digest), `kian-llm`, `kian-superagent` and `kian-cli` already use. The
 implementation therefore adds exactly one line to
-[`crates/kian-plugin/Cargo.toml`](../crates/kian-plugin/Cargo.toml) (`sha2.workspace = true`) and the
-lockfile does not grow a package. [`crates/kian-plugin/tests/static_only.rs`](../crates/kian-plugin/tests/static_only.rs)
+[`crates/kian-core/Cargo.toml`](../crates/kian-core/Cargo.toml) (`sha2.workspace = true`) — the port
+contract's digest helpers live in `kian-core::hook` (ADR-097) — and the lockfile does not grow a
+package. [`crates/kian-plugin/tests/static_only.rs`](../crates/kian-plugin/tests/static_only.rs)
 — which greps `cargo tree -p kian-plugin -e normal` for `libloading`, `dylib` and `wasm*` — keeps
 passing **untouched**: `sha2` matches none of its refusal patterns (§13.2). There is no tier 2 (§16).
 
@@ -150,13 +153,11 @@ restate the identity in `ready` (§7.3), answer each `id` once in the hook's leg
 honour the purity rule for verdicts (§8.6) — a dynamic-language plugin's `ready` set equality is
 checked by the protocol but rests on its own honour (§17).
 
-The other two edges the ports require, stated exactly (§4, ADR-028):
+The dependency shape the ports require, stated exactly (§4, ADR-028, ADR-097):
 
-- **`kian-loop` grows a dependency edge on `kian-plugin`.** Its port sites must *construct* the views
-  (`RequestMeta`, `ToolCallView`, `ResponseView`, `RecoveryView`) and name the port trait, so an
-  injected trait object alone would not remove the edge; the edge is acyclic (`kian-plugin` depends on
-  `kian-core` only) and the **instance** is still injected at construction — the loop never builds a
-  bus (§4).
+- **`kian-loop` gains no `kian-plugin` edge.** The port trait and the plain serde views live in
+  `kian-core::hook`, so the loop constructs the views and names the trait over the narrow waist; the
+  **instance** is still injected at construction — the loop never builds a bus (§4).
 - **`kian-dsh` gains no edge.** It stays `kian-core`-only, which
   [`crates/kian-dsh/tests/narrow_waist.rs`](../crates/kian-dsh/tests/narrow_waist.rs) asserts, so its
   one v1 port (`tool/post`) is a **crate-local trait over a locally declared view struct** whose
@@ -598,8 +599,9 @@ attaches at a second site under dsh through a crate-local port (§3.5); the two 
 earlier draft claimed were **removed** because no bridge site can populate their normative payloads
 (§16.17). Each row below is a call the existing control flow already makes, wrapped so the bus is
 consulted once. All are **called from** the owning crate and **implemented in** `kian-plugin::hooks`;
-no harness type crosses the boundary. Shapes are defined in `crates/kian-plugin/src/hooks/ports.rs`
-(implementation) over plain serde structs:
+no harness type crosses the boundary. Shapes are defined in `crates/kian-core/src/hook/ports.rs` (the
+narrow-waist contract, ADR-097) over plain serde structs; the concrete bus that implements the trait
+lives in `kian-plugin::hooks`:
 
 ```rust
 pub trait HookPorts: Send + Sync {
@@ -617,16 +619,11 @@ pub trait HookPorts: Send + Sync {
 one synthetic input, and read the veto count — implemented by the caller (kian-superagent) with the
 `InboxWriter` it already holds. No port receives a `DrainCtx`, no port may append an event.
 
-`kian-orchestrator`, `kian-core` and `kian-store` gain **nothing**: no trait, no trait object, no
-field. Today `kian-superagent` and `kian-cli` depend on `kian-plugin`; after the implementation
-`kian-loop` does too (row (b)) — that is the only new edge, it is acyclic, and `kian-dsh` stays
-`kian-core`-only (§2). No crate gains a dependency on `kian-loop`.
-
 | Port | Owner crate (caller) | Trait method | Today's call site | Dependency edge required |
 |---|---|---|---|---|
 | (a) admission | `kian-superagent` | `admit` | [`subscriptions.rs:477`](../crates/kian-superagent/src/subscriptions.rs) (`shape_channel_input_marked`, before any inbox row) | already present (`kian-superagent → kian-plugin`) |
 | (a′) admission, API-borne | `kian-cli` | `admit` (observe) | [`server.rs:1183`](../crates/kian-cli/src/server.rs) (`ControlPlane::submit` → `engine.admit`) | already present (`kian-cli → kian-plugin`) |
-| (b) request | `kian-loop` | `request` | [`react.rs:537`](../crates/kian-loop/src/react.rs) (the assembled primary body, immediately after `append(StepRequest)`) | **new**: `kian-loop → kian-plugin` (allowed), with the bus instance injected at construction |
+| (b) request | `kian-loop` | `request` | [`react.rs:537`](../crates/kian-loop/src/react.rs) (the assembled primary body, immediately after `append(StepRequest)`) | **none**: the port contract is `kian-core::hook`; the bus instance is injected at construction (ADR-097) |
 | (c) response | `kian-loop` | `response` | [`react.rs:520`](../crates/kian-loop/src/react.rs) (`provider_turn`, the settled `TurnResult`) | as (b) |
 | (d) tool pre | `kian-loop` | `tool_pre` | [`react.rs:676`](../crates/kian-loop/src/react.rs) — **after** `evaluate_permission`, **before** `append(ToolCall)` / `invoke` at `:710` | as (b) |
 | (d′) tool post, ReAct | `kian-loop` | `tool_post` | [`react.rs:710`](../crates/kian-loop/src/react.rs) — after the `tool/result` append, executed and declared-denial arms alike (§4.4) | as (b) |
@@ -634,10 +631,11 @@ field. Today `kian-superagent` and `kian-cli` depend on `kian-plugin`; after the
 | (e) settle | `kian-superagent` | `settle` | [`worker.rs:1276`](../crates/kian-superagent/src/worker.rs) — the `Phase` machine that yields `LoopOutcome` | already present |
 | (f) recovery | `kian-loop` | `recover` | [`react.rs:787`](../crates/kian-loop/src/react.rs) (`recovery_audit` → `consult_policy`) | as (b) |
 
-`kian-orchestrator`, `kian-core` and `kian-store` gain **nothing**: no trait, no trait object,
-no field. Today `kian-superagent` and `kian-cli` depend on `kian-plugin`; after the implementation
-`kian-loop` does too (row (b)) — that is the only new edge, it is acyclic, and `kian-dsh` stays
-`kian-core`-only (§2). No crate gains a dependency on `kian-loop`.
+`kian-orchestrator` and `kian-store` gain **no execution surface**: no trait object, no injected field,
+no store path. `kian-core` hosts the data-only hook contract (`hook` module, ADR-097). Today
+`kian-superagent` and `kian-cli` keep their `kian-plugin` edges (the bus and the registry live there);
+`kian-loop` gains none, and `kian-dsh` stays `kian-core`-only (§2). No crate gains a dependency on
+`kian-loop`.
 
 ### 4.1 Admission port (`admit/pre`, `admit/post`)
 
@@ -1779,8 +1777,8 @@ own review:
 
 | Phase | Deliverable | Owner crate(s) | Depends on |
 |---|---|---|---|
-| P1 | `kian-plugin::hooks`: `HookId`, views, `GrantSet`, `HandlerId`, registry, `Disposer`, tier-0 dispatch, `HookBus` façade with no sidecars | `kian-plugin` | this file §3, §5 |
-| P2 | The seven port methods wired into their nine call sites (observers + `tool_pre` + `tool_post` + settle gate with `SettleCtl`; worker-lineage sessions first, §3.4.4), tier-0 handlers only, plus the `kian-loop → kian-plugin` edge and the crate-local dsh `tool_post` port | `kian-loop`, `kian-superagent`, `kian-dsh` (port trait only), `kian-cli` (assembly) | P1, §4, §9 |
+| P1 | `kian-core::hook` (port trait, plain views, wire helpers — ADR-097) and `kian-plugin::hooks` (`HookId`, `GrantSet`, `HandlerId`, registry, `Disposer`, tier-0 dispatch, `HookBus` façade with no sidecars) | `kian-core`, `kian-plugin` | this file §3, §5 |
+| P2 | The seven port methods wired into their nine call sites (observers + `tool_pre` + `tool_post` + settle gate with `SettleCtl`; worker-lineage sessions first, §3.4.4), tier-0 handlers only, plus the narrow-waist hook contract (`kian-core::hook`, ADR-097) and the crate-local dsh `tool_post` port | `kian-loop`, `kian-superagent`, `kian-dsh` (port trait only), `kian-cli` (assembly) | P1, §4, §9 |
 | P3 | Sidecar runner: spawn hardening, stdio ABI, deadlines, quarantine, per-worker resolution, `sidecars:` config + validation, digest + session quarantine | `kian-plugin`, `kian-cli` | P1, §6–§9 |
 | P4 | The one EVENT-MODEL amendment for `permission.policy:"hook"` (§4.4), plus its goldens | `EVENT-MODEL`, `kian-loop` | P2 |
 | P5 | One in-tree reference sidecar (a `tool/pre` approval gate) + the ABI goldens | a new example crate / `docs` | P3 |

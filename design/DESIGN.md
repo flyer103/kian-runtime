@@ -2126,11 +2126,14 @@ at their nine call sites, capability grants, the manifest and stdio ABI, per-wor
 two-scope v1 grammar, session consistency, failure/quarantine policy and the trust model) is
 [PLUGIN-SPEC.md](PLUGIN-SPEC.md); the rationale, alternatives and the review ledger are
 [ADR-028](decisions/ADR-028-harness-hook-plugins.md). Dependency
-shape: `kian-loop` gains an edge on `kian-plugin` (the port views live there) **and** receives the bus
-by injection; `kian-plugin` gains one **workspace** dependency edge, `sha2` (already pinned, no new
-package); `kian-dsh` gains **none** — its single v1 port is crate-local, keeping its `kian-core`-only
-waist. No crate in this section's crate map changes otherwise: `kian-superagent` and `kian-cli` keep the
-edges they have, and `kian-core`, `kian-store` and `kian-orchestrator` gain nothing.
+shape (ADR-097): the port contract — the `HookPorts` trait, the plain serde views and the wire helpers —
+lives in `kian-core::hook`, not in the plugin runtime. `kian-loop` receives `Arc<dyn HookPorts>` by
+injection and depends on no plugin crate; `kian-plugin` keeps the runtime (registry, bus, sidecar
+supervision) and re-exports the contract, so `kian_plugin::hooks::*` stays the assembly path. `kian-core`
+gains that contract plus one **workspace** dependency edge, `sha2` (already pinned, no new package), for
+the digest helpers; `kian-dsh` gains **none** — its single v1 port is crate-local, keeping its
+`kian-core`-only waist. Out-of-tree extensions reach the same contract through `kian-abi` (§7).
+`kian-orchestrator` and `kian-store` gain nothing.
 
 ## 7. Module layout (crate structure)
 
@@ -2152,9 +2155,11 @@ graph TB
  KIB[kian-imessage-bridge<br/>macOS iMessage bridge: loopback HTTP over imsg rpc]
  KCL[kian-cli<br/>serve/run/inspect/replay/export]
  KSDK[kian-sdk<br/>wire-only embedded SDK]
+ KABI[kian-abi<br/>extension contract facade:<br/>kian-core + kian-sdk re-exports]
  KDD[kiand<br/>endpoint daemon = kian-endpoint + main]
  end
  KC --> KS
+ KABI --> KC & KSDK
  KO --> KC & KS
  KL & KP & KLD & KM --> KO
  KM --> KLD
@@ -2185,6 +2190,7 @@ graph TB
 | kian-web | Client-side web tools bundle (ADR-057): `web_search` / `web_fetch` over the DeepSeek Search/Fetch HTTP APIs as an ordinary `ToolProvider` — no core crate names the provider, the endpoint or the response shape; oversized pages spill through ADR-056 | `WebTools`, `WebToolsConfig` |
 | kian-media | Client-side media tools bundle (ADR-061): `image_ocr` / `audio_transcribe` / `speech_synthesize` over the DeepSeek media HTTP APIs as an ordinary `ToolProvider` — input and output bytes flow through the ADR-056 artifact store, and no core crate names the provider, the endpoint or the response shape | `MediaTools`, `MediaToolsConfig` |
 | kian-sdk | Wire-only embedded SDK: the frozen client surface over HTTP — JSON-RPC transport, typed methods (`create_session`, `submit`, `steer`, `queue`, `interrupt`, `projection`), the `events` SSE helper, ops wrappers (`wake_now`, `recovery_budget_reset`, `mock_channel_send`) and matchable typed errors. Depends on no kian crate (reqwest/serde/serde_json/futures/thiserror only) — embeddable anywhere | `KianClient`, `ClientError`, `SseFrame` |
+| kian-abi | The out-of-tree extension contract: a facade that re-exports the narrow waist (`kian-core`, including the `hook` port contract) and the frozen wire types (`kian-sdk`), so an extension crate depends on this one crate and nothing else. The runtime never depends on an extension; the facade adds no semantics of its own (ADR-097) | `kian_abi::{hook, seams, events, control, model, state, …}`, `kian_abi::wire` |
 | kian-dsh | The dsh bridge (ADR-010 / §16): `DshDriver` implements the `LoopDriver` seam by driving a `dsh --profile sdk` child process over stdio JSON-lines — dsh keeps its interaction model, kian owns durability (every mapped event rides the ordinary fenced append path; the mapping is the only translation; steers arrive as promoted inbox rows). Narrow waist: depends on `kian-core` only (seam types + event vocabulary); the drain surface is the crate-local `DshCtx` port, implemented over the real `DrainCtx` by assembly (`kian-cli`, config-gated `superagent.harness.dsh`, default off) | `DshDriver`, `DshCtx`, `DshDriverConfig` |
 | kian-harness (planned, phase 1) | The shared bridge skeleton ([HARNESS-BRIDGE](HARNESS-BRIDGE.md), [ADR-043](decisions/ADR-043-multi-harness-bridge.md)): the session trait, the driver state machine (episode spawn/park, safe boundaries, takeover dedup, step budget, honesty outcomes), the declarative approval policy, the `tool/post` port shape and the capability declarations. Narrow waist: depends on `kian-core` only; the drain surface is a crate-local ctx port implemented by assembly | `HarnessSession`, `BridgeDriver`, `Capabilities`, `ApprovalPolicy` |
 | kian-claude (planned, phase 1) | Claude Code adapter: spawns `claude --print --input-format stream-json --output-format stream-json --verbose`, decodes the stream-json message set, maps text/tool blocks onto existing kian kinds, translates `can_use_tool` into a kian approval decision and `control_request{interrupt}` into an interrupt. `request_bytes: unavailable` (projection-only) | `ClaudeAdapter`, `ClaudeSession` |
@@ -2248,6 +2254,16 @@ applied to the API). The crate carries its own version (`0.1.1`), decoupled from
 bump cadence; publishing to crates.io happens only when the owner asks. Golden wire fixtures in
 `crates/kian-sdk/tests/fixtures/` pin the request/response bytes of every method (the 
 serialization-freeze discipline applied to the client).
+
+**Extension contract and versioning.** `kian-abi` is the one crate an out-of-tree extension depends
+on ([ADR-097](decisions/ADR-097-extension-contract-in-the-narrow-waist.md)): it re-exports the
+narrow waist (`kian-core` — concept model, seam traits, the `hook` port contract, the event
+vocabulary) and the frozen wire client (`kian-sdk`), and adds nothing of its own. The direction is
+one-way — the runtime never depends on an extension — and the version follows the workspace, so an
+extension pins a `kian-abi` major and keeps compiling across additive minors. Tests pin that the
+facade's dependency set is exactly `kian-core` + `kian-sdk` and that an out-of-tree type can
+implement `hook::HookPorts` without any plugin crate
+(`crates/kian-abi/tests/extension_surface.rs`).
 
 Dependency direction (the crate form of the layered iron rule): `kian-orchestrator` depends only
 on core + store + seam traits; every provider/channel implementation is assembled through

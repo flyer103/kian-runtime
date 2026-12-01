@@ -3,12 +3,10 @@
 //!
 //! The bounds here are the §3.2 byte bounds and §7.6's frame bound,
 //! enforced **before** serialization; the digests are the §3.2
-//! `*_sha256` fields. They live in `kian-plugin` because K10 allows
-//! exactly one new dependency this round (`sha2`, here) — every call
-//! site (`kian-loop`, `kian-cli`) digests through these functions
-//! instead of growing its own `sha2` edge, and `kian-dsh` (which may
-//! not depend on this crate at all, §3.5) ships its own local
-//! implementation over the same constants.
+//! `*_sha256` fields. They live in the narrow waist beside the ports they
+//! serve: one `sha2` edge for every call site (`kian-loop`, `kian-cli`, any
+//! hook implementation) instead of each growing its own, and `kian-dsh`
+//! (§3.5) keeps its local implementation over the same constants.
 //!
 //! Redaction is deliberately absent: tier-0 handlers receive the
 //! **unredacted** view (§3.2 — same process, same authority), and the

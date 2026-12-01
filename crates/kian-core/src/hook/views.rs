@@ -12,7 +12,7 @@
 
 use serde::Serialize;
 
-use kian_core::model::SessionId;
+use crate::model::SessionId;
 
 /// In-process dispatch identity (§1 "Dispatch", §7.3). On the wire these
 /// are frame keys, not payload keys, which is why the view field is
@@ -78,18 +78,18 @@ fn binding_of_value(value: Option<&serde_json::Value>) -> Option<&str> {
 /// relationship — including the malformed-input divergence — is
 /// pinned cross-crate in `kian-superagent`'s tests (n1).
 pub fn durable_worker_binding(
-    events: &[kian_core::events::Event],
+    events: &[crate::events::Event],
     session: &SessionId,
 ) -> Option<String> {
     let started = events.iter().find(|ev| {
-        ev.kind == kian_core::events::EventKind::ThreadStarted
+        ev.kind == crate::events::EventKind::ThreadStarted
             && ev.bytes.get("worker").and_then(serde_json::Value::as_str)
                 == Some(session.0.to_string().as_str())
     });
     let payload = started.and_then(|ev| binding_of_value(ev.bytes.get(EXEC_WORKER_KEY)));
     let wrapper = events
         .iter()
-        .find(|ev| ev.kind == kian_core::events::EventKind::InputAdmitted)
+        .find(|ev| ev.kind == crate::events::EventKind::InputAdmitted)
         .and_then(|ev| ev.bytes.get("content"))
         .and_then(|content| binding_of_value(content.get(EXEC_WORKER_KEY)));
     match (payload, wrapper) {
