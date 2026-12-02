@@ -21,6 +21,7 @@ use kian_cli::bundle::{
 use kian_cli::config::{CronRuntimeSchedule, ServeConfig, cron_worktree_plans};
 use kian_cli::host::HostChannels;
 use kian_cli::job_config::JobCatalog;
+use kian_cli::job_runtime::JobTriggerAssembly;
 use kian_cli::plugins::SuperAgentPlugin;
 use kian_cli::rotation::{BootRotation, RuntimeRotation};
 use kian_cli::server::ServeError;
@@ -608,12 +609,37 @@ impl BundleAssembly for SuperAgentAssembly {
                 services.job_alerts.install(Arc::clone(catalog));
             }
         }
+        if let Some(catalog) = self.job_catalog.as_ref()
+            && let Some(triggers) = ctx.resolve::<JobTriggerAssembly>()
+        {
+            triggers.install(Arc::clone(catalog));
+        }
         BundleServerFields {
             webhook_secret: self.webhook_secret.clone(),
             webhook_limits: self.webhook_limits.clone(),
-            job_catalog: self.job_catalog.clone(),
             child_timeout: self.child_timeout.clone(),
         }
+    }
+
+    fn initialize<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, Result<(), ServeError>> {
+        Box::pin(async move {
+            let Some(triggers) = ctx.resolve::<JobTriggerAssembly>() else {
+                return Ok(());
+            };
+            if !triggers.coordinator().mounted() {
+                return Ok(());
+            }
+            triggers
+                .coordinator()
+                .initialize()
+                .await
+                .map(|_| ())
+                .map_err(ServeError::Assembly)?;
+            // JOB-MODEL 7.4: the ticker starts only after the startup inbox
+            // rebuild has reconciled the cursors; the kernel arms no job ticker.
+            spawn_job_trigger_ticker(ctx);
+            Ok(())
+        })
     }
 
     fn resident_rotation(
@@ -701,6 +727,30 @@ impl BundleAssembly for SuperAgentAssembly {
 /// every declared superagent.cron schedule, under a per-schedule panic guard.
 /// The durable cursor, the firing ledger and the catch-up policy stay kernel
 /// semantics; this loop owns only the cadence and the event emission.
+fn spawn_job_trigger_ticker(ctx: &Ctx) {
+    let Some(assembly) = ctx.resolve::<JobTriggerAssembly>() else {
+        return;
+    };
+    if !assembly.coordinator().mounted() {
+        return;
+    }
+    let coordinator = Arc::clone(assembly.coordinator());
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(
+            kian_superagent::job::trigger::JOB_TRIGGER_TICK_MS,
+        ));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let report = coordinator.pass().await;
+            tracing::debug!(
+                audits = report.audits.len(),
+                "job trigger coordinator pass complete"
+            );
+        }
+    });
+}
+
 fn spawn_cron_ticker(
     config: &ServeConfig,
     schedules: &[CronRuntimeSchedule],

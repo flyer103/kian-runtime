@@ -24,7 +24,6 @@ use kian_superagent::rearm::ResidentStream;
 
 use crate::config::ServeConfig;
 use crate::host::HostChannels;
-use crate::job_config::JobCatalog;
 use crate::media_edge::MediaEdge;
 use crate::superagent::{SharedLoopDriver, StartupOrder};
 use crate::webhook::WebhookLimits;
@@ -115,16 +114,14 @@ pub struct BundleSeamInput<'a> {
 ///
 /// `Server`'s fields are private, so the kernel copies this value while it
 /// builds the server. Every field is the bundle's own derivable state (the
-/// GitHub webhook contract, the cron schedule vector, the job catalog, the
-/// child-inactivity plan); the kernel keeps the tickers that consume them.
+/// GitHub webhook contract and the child-inactivity plan); the kernel keeps
+/// the tickers that consume them.
 #[derive(Default)]
 pub struct BundleServerFields {
     /// The GitHub webhook secret, when a channel supplies one.
     pub webhook_secret: Option<String>,
     /// The GitHub webhook body/rate limits.
     pub webhook_limits: WebhookLimits,
-    /// The job catalog the job ticker resolves runs through.
-    pub job_catalog: Option<Arc<JobCatalog>>,
     /// The child-inactivity plan: the live binding plus its limits.
     pub child_timeout: Option<(
         Arc<kian_superagent::ResidentBinding>,
@@ -174,6 +171,17 @@ pub trait BundleAssembly: Send + Sync + 'static {
     /// The Server fields this bundle supplies (the alert port learns its
     /// catalog here, like the kernel arm always did).
     fn server_fields(&self, ctx: &Ctx) -> BundleServerFields;
+
+    /// Reconcile the bundle's trigger cursors right after the inbox rebuild
+    /// and arm whatever polling that reconciliation gates. The kernel used to
+    /// call the coordinator and spawn its ticker here; both are the bundle's
+    /// (JOB-MODEL 7.4). Default: no coordinator, no polling.
+    fn initialize<'a>(
+        &'a self,
+        _ctx: &'a Ctx,
+    ) -> BoxFuture<'a, Result<(), crate::server::ServeError>> {
+        Box::pin(async { Ok(()) })
+    }
 
     /// The resident rotation ticker's state, when the bundle keeps residents.
     fn resident_rotation(

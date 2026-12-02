@@ -129,13 +129,6 @@ pub struct Server {
     /// cron schedule declaring defer: off_peak at load time, and changes
     /// no admission bytes.
     defer: Option<DeferRuntime>,
-    /// The resolved job catalog (JOB-MODEL §7.1): present iff
-    /// `superagent.jobs` resolved at arm time. The cron ticker mounts it on
-    /// the resident dispatcher, which is the only reader — a job firing
-    /// admits one input row carrying the frozen plan, and the conductor
-    /// never consults this config again (§4 J2).
-    /// The one parent/channel/session trigger coordinator.
-    job_triggers: Option<Arc<crate::job_runtime::JobTriggerAssembly>>,
     /// The child inactivity maintenance plan (MULTIAGENT-MODEL §5.3:587,
     /// plan pin P5): present iff the superagent bundle configures
     /// `superagent.multiagent` limits. [`Server::serve`] spawns its
@@ -865,15 +858,6 @@ impl Server {
             .as_ref()
             .map(|b| b.server_fields(&ctx))
             .unwrap_or_default();
-        let job_catalog = bundle_fields.job_catalog.clone();
-        let job_triggers = ctx
-            .resolve::<crate::job_runtime::JobTriggerAssembly>()
-            .and_then(|triggers| {
-                job_catalog
-                    .as_ref()
-                    .is_some_and(|catalog| triggers.install(Arc::clone(catalog)))
-                    .then_some(triggers)
-            });
 
         let session_bootstrap: Option<Arc<dyn kian_core::seams::SessionBootstrap>> =
             memory.as_ref().map(|memory| {
@@ -922,7 +906,6 @@ impl Server {
             // above; the §8/§9 sidecar runtime mounts on it after the
             // inbox rebuild).
             hooks,
-            job_triggers,
             // The child inactivity plan is armed only when the
             // superagent bundle configures `superagent.multiagent`
             // limits — C5's config surface feeds this via
@@ -960,12 +943,8 @@ impl Server {
         let sessions = server.engine.startup_rebuild().await?;
         tracing::info!(sessions, "startup inbox rebuild complete");
         crate::superagent::record_rebuild_done(&startup_order);
-        if let Some(triggers) = server.job_triggers.as_ref() {
-            triggers
-                .coordinator()
-                .initialize()
-                .await
-                .map_err(ServeError::Assembly)?;
+        if let Some(bundle) = bundle.as_ref() {
+            bundle.initialize(&ctx).await?;
         }
 
         // -- 5.5 sidecars mount (PLUGIN-SPEC §13.1): strictly after the
@@ -1286,25 +1265,6 @@ impl Server {
                         Ok(_) => {}
                         Err(e) => tracing::warn!(error = %e, "artifact gc tick failed"),
                     }
-                }
-            });
-        }
-        if let Some(assembly) = self.job_triggers.clone()
-            && assembly.coordinator().mounted()
-        {
-            let coordinator = Arc::clone(assembly.coordinator());
-            tokio::spawn(async move {
-                let mut ticker = tokio::time::interval(std::time::Duration::from_millis(
-                    kian_superagent::job::trigger::JOB_TRIGGER_TICK_MS,
-                ));
-                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                loop {
-                    ticker.tick().await;
-                    let report = coordinator.pass().await;
-                    tracing::debug!(
-                        audits = report.audits.len(),
-                        "job trigger coordinator pass complete"
-                    );
                 }
             });
         }
