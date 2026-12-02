@@ -41,8 +41,14 @@ pub(crate) fn assemble_harness_mounts(
             Arc<dyn kian_harness::SessionFactory>,
             kian_harness::MapLabels,
         ) = match mount.kind {
-            kian_cli::config::BridgeKind::Claude(mut config) => {
-                config.capture_base = capture_base.clone();
+            kian_cli::config::BridgeKind::Claude(launch) => {
+                let config = kian_claude::ClaudeConfig {
+                    command: launch.command,
+                    args: launch.args,
+                    model: launch.model,
+                    env: launch.env,
+                    capture_base: capture_base.clone(),
+                };
                 let labels = kian_harness::MapLabels {
                     slot: "main".to_owned(),
                     provider: "claude-code".to_owned(),
@@ -57,8 +63,21 @@ pub(crate) fn assemble_harness_mounts(
                     labels,
                 )
             }
-            kian_cli::config::BridgeKind::Codex(mut config) => {
-                config.capture_base = capture_base.clone();
+            kian_cli::config::BridgeKind::Codex(launch) => {
+                let config = kian_codex::CodexConfig {
+                    command: launch.command,
+                    args: launch.args,
+                    model: launch.model,
+                    cwd: launch.cwd,
+                    approval_policy: launch
+                        .approval_policy
+                        .unwrap_or_else(|| "on-request".to_owned()),
+                    env: launch.env,
+                    startup_timeout: std::time::Duration::from_millis(
+                        launch.startup_timeout_ms.unwrap_or(15_000),
+                    ),
+                    capture_base: capture_base.clone(),
+                };
                 let labels = kian_harness::MapLabels {
                     slot: "main".to_owned(),
                     provider: "codex".to_owned(),
@@ -77,7 +96,7 @@ pub(crate) fn assemble_harness_mounts(
         let mut driver = kian_harness::BridgeDriver::new(
             factory,
             kian_harness::BridgeDriverConfig {
-                policy: mount.policy,
+                policy: convert_policy(mount.policy),
                 max_steps: mount.max_steps,
                 labels,
                 step_timeout_ms: mount.step_timeout_ms,
@@ -97,13 +116,25 @@ pub(crate) fn assemble_harness_mounts(
         );
         declared.insert(key.config_key().to_owned(), key);
     }
-    if let Some(config) = sa
+    if let Some(spec) = sa
         .harness
         .dsh
         .as_ref()
         .map(DshHarnessConfig::to_runtime)
         .transpose()?
     {
+        let config = kian_dsh::DshDriverConfig {
+            command: spec.command,
+            args: spec.args,
+            map: kian_dsh::MapCtx {
+                slot: spec.slot,
+                provider: spec.provider,
+                model: spec.model,
+            },
+            max_steps: spec.max_steps,
+            startup_timeout: std::time::Duration::from_millis(spec.startup_timeout_ms),
+            step_timeout_ms: spec.step_timeout_ms,
+        };
         drivers.insert(
             HarnessKey::Dsh.config_key().to_owned(),
             Arc::new(ErasedDshDriver::new(Arc::new(kian_dsh::DshDriver::new(
@@ -151,4 +182,28 @@ pub(crate) fn assemble_harness_mounts(
         markers,
         per_agent,
     })
+}
+
+/// Converts the kernel's adapter-neutral policy into the harness crate's decision policy.
+fn convert_policy(policy: kian_cli::config::BridgeApprovalPolicy) -> kian_harness::ApprovalPolicy {
+    use kian_cli::config::BridgeDecision;
+    fn decision(value: BridgeDecision) -> kian_harness::approval::Decision {
+        match value {
+            BridgeDecision::Allow => kian_harness::approval::Decision::Allow,
+            BridgeDecision::Deny => kian_harness::approval::Decision::Deny,
+            BridgeDecision::Ask => kian_harness::approval::Decision::Ask,
+        }
+    }
+    kian_harness::ApprovalPolicy {
+        default: decision(policy.default),
+        rules: policy
+            .rules
+            .into_iter()
+            .map(|rule| kian_harness::approval::Rule {
+                tool: rule.tool,
+                args_glob: rule.args_glob,
+                decision: decision(rule.decision),
+            })
+            .collect(),
+    }
 }

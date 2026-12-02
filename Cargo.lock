@@ -1206,7 +1206,6 @@ dependencies = [
  "kian-codex",
  "kian-core",
  "kian-cron",
- "kian-dsh",
  "kian-endpoint",
  "kian-exec",
  "kian-harness",

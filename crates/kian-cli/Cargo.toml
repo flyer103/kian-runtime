@@ -33,11 +33,6 @@ kian-superagent.workspace = true
 # the memory bundle (round 8): the dream prompt, parser and DreamDriver
 # the `memory:` section assembles.
 kian-memory.workspace = true
-# the harness bridges (worker template, config-gated; HARNESS-BRIDGE).
-kian-dsh.workspace = true
-kian-harness.workspace = true
-kian-claude.workspace = true
-kian-codex.workspace = true
 kian-exec.workspace = true
 # the cron scheduling core (CRON-MODEL §2): `superagent.cron`
 # declarations parse their expressions and timezones through it.
@@ -58,6 +53,11 @@ hmac.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+# the live bridge suites drive the adapters directly (the kernel production code names
+# none of them: the reference bundle owns the mounts, ADR-121).
+kian-harness.workspace = true
+kian-claude.workspace = true
+kian-codex.workspace = true
 kian-testkit = { path = "../kian-testkit" }
 kian-bundle = { path = "../kian-bundle" }
 uuid.workspace = true

@@ -1187,25 +1187,82 @@ impl HarnessKey {
     }
 }
 
-/// The resolved bridge mount handed to assembly (HARNESS-BRIDGE §7). Assembly builds the
-/// adapter (the capture base URL is only known there, ADR-046).
+/// The resolved bridge mount handed to assembly (HARNESS-BRIDGE §7). Adapter-neutral: the
+/// reference bundle turns the launch plan into the adapter's own config, so the kernel names no
+/// adapter crate (ADR-121).
 pub struct BridgeMountSpec {
     /// The harness name (audit label).
     pub name: &'static str,
-    /// The adapter's resolved config.
+    /// The adapter's launch plan.
     pub kind: BridgeKind,
     /// The allow/deny policy answering the harness's tool gate.
-    pub policy: kian_harness::ApprovalPolicy,
+    pub policy: BridgeApprovalPolicy,
     /// Mapped turns per session.
     pub max_steps: u64,
     /// Open-step inactivity bound in milliseconds (HARNESS-BRIDGE §4.5, ADR-044); `0` disables.
     pub step_timeout_ms: u64,
 }
 
-/// One resolved adapter config.
+/// One resolved adapter launch plan (the bundle maps it to the adapter's config).
 pub enum BridgeKind {
-    Claude(kian_claude::ClaudeConfig),
-    Codex(kian_codex::CodexConfig),
+    Claude(BridgeLaunch),
+    Codex(BridgeLaunch),
+}
+
+/// The adapter-neutral spawn recipe (HARNESS-BRIDGE §6.1). The capture base URL is only known at
+/// assembly (ADR-046), so it is not part of this plan.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BridgeLaunch {
+    /// The harness binary (or a fixture peer).
+    pub command: String,
+    /// Extra argv appended after the adapter's fixed flags.
+    pub args: Vec<String>,
+    /// The model selection passed to the harness (the harness owns the call).
+    pub model: Option<String>,
+    /// The thread's working directory (`codex` only).
+    pub cwd: Option<String>,
+    /// The app-server approval policy (`codex` only).
+    pub approval_policy: Option<String>,
+    /// The handshake deadline in milliseconds (`codex` only).
+    pub startup_timeout_ms: Option<u64>,
+    /// Extra environment (credential names resolved by config; never logged).
+    pub env: Vec<(String, String)>,
+}
+
+/// One decision a rule (or the default) can return (HARNESS-BRIDGE §4.4 / §6.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BridgeDecision {
+    Allow,
+    Deny,
+    /// Defer to a human (durable ask, ADR-050).
+    Ask,
+}
+
+/// One ordered approval rule: a tool name, optionally narrowed by an argument glob.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BridgeRule {
+    pub tool: String,
+    pub args_glob: Option<String>,
+    pub decision: BridgeDecision,
+}
+
+/// The policy: a default plus ordered rules; first match wins (the bundle converts it to the
+/// harness crate's `ApprovalPolicy` before mounting).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BridgeApprovalPolicy {
+    pub default: BridgeDecision,
+    pub rules: Vec<BridgeRule>,
+}
+
+impl BridgeApprovalPolicy {
+    /// Deny-by-default with no rules (the fail-closed baseline).
+    #[must_use]
+    pub fn deny_all() -> Self {
+        Self {
+            default: BridgeDecision::Deny,
+            rules: Vec::new(),
+        }
+    }
 }
 
 impl std::fmt::Debug for BridgeMountSpec {
@@ -1238,16 +1295,14 @@ pub struct ApprovalsConfig {
 }
 
 impl ApprovalsConfig {
-    fn to_policy(&self) -> Result<kian_harness::ApprovalPolicy, ConfigError> {
-        use kian_harness::approval::{Decision, Rule};
+    fn to_policy(&self) -> Result<BridgeApprovalPolicy, ConfigError> {
         let default = match self.default.as_deref().map(str::trim) {
-            None | Some("") | Some("deny") => Decision::Deny,
-            Some("allow") => Decision::Allow,
-            Some("ask") if self.durable_ask => Decision::Ask,
+            None | Some("") | Some("deny") => BridgeDecision::Deny,
+            Some("allow") => BridgeDecision::Allow,
+            Some("ask") if self.durable_ask => BridgeDecision::Ask,
             Some("ask") => {
                 return Err(invalid(
-                    "`approvals.default: ask` requires `approvals.durable_ask: true` \
-                     (HARNESS-BRIDGE §4.4.1, ADR-050)",
+                    "`approvals.default: ask` requires `approvals.durable_ask: true`                      (HARNESS-BRIDGE §4.4.1, ADR-050)",
                 ));
             }
             Some(other) => {
@@ -1257,19 +1312,58 @@ impl ApprovalsConfig {
             }
         };
         let mut rules = Vec::new();
-        for (texts, decision) in [(&self.allow, Decision::Allow), (&self.deny, Decision::Deny)] {
+        for (texts, decision) in [
+            (&self.allow, BridgeDecision::Allow),
+            (&self.deny, BridgeDecision::Deny),
+        ] {
             for text in texts {
                 if text.trim().eq_ignore_ascii_case("ask") {
                     return Err(invalid(
-                        "`ask` rules are not supported: use `approvals.default: ask` with \
-                         `durable_ask: true` (HARNESS-BRIDGE §4.4.1)",
+                        "`ask` rules are not supported: use `approvals.default: ask` with                          `durable_ask: true` (HARNESS-BRIDGE §4.4.1)",
                     ));
                 }
-                rules.push(Rule::parse(text, decision).map_err(invalid)?);
+                rules.push(parse_bridge_rule(text, decision).map_err(invalid)?);
             }
         }
-        Ok(kian_harness::ApprovalPolicy { default, rules })
+        Ok(BridgeApprovalPolicy { default, rules })
     }
+}
+
+/// Parses one approval rule: `Tool` or `Tool(args-glob)`. An unparsable pattern refuses boot,
+/// never a silently ignored rule (HARNESS-BRIDGE §4.4).
+fn parse_bridge_rule(text: &str, decision: BridgeDecision) -> Result<BridgeRule, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("approval rule is empty".to_owned());
+    }
+    let (tool, args_glob) = match (text.find('('), text.ends_with(')')) {
+        (None, _) => (text.to_owned(), None),
+        (Some(open), true) if open > 0 => {
+            let tool = &text[..open];
+            let args = &text[open + 1..text.len() - 1];
+            if tool.trim().is_empty() || args.trim().is_empty() {
+                return Err(format!("approval rule `{text}` has an empty part"));
+            }
+            (tool.trim().to_owned(), Some(args.trim().to_owned()))
+        }
+        _ => {
+            return Err(format!(
+                "approval rule `{text}` is not `Tool` or `Tool(args)`"
+            ));
+        }
+    };
+    if tool.is_empty()
+        || !tool
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_-.:".contains(c))
+    {
+        return Err(format!("approval rule `{text}` has an invalid tool name"));
+    }
+    Ok(BridgeRule {
+        tool,
+        args_glob,
+        decision,
+    })
 }
 
 /// The `superagent.harness.capture:` section (HARNESS-BRIDGE §5.4, ADR-046).
@@ -1370,16 +1464,16 @@ impl ClaudeHarnessConfig {
             "`superagent.harness.claude` needs a `command` or the `KIAN_CLAUDE_BIN` env var              (fail-closed)",
         )?;
         refuse_bypass_flags(&self.args)?;
-        let config = kian_claude::ClaudeConfig {
+        let launch = BridgeLaunch {
             command,
             args: self.args.clone(),
             model: self.model.clone(),
             env: resolve_harness_env(&self.env)?,
-            capture_base: None,
+            ..BridgeLaunch::default()
         };
         Ok(BridgeMountSpec {
             name: "claude-code",
-            kind: BridgeKind::Claude(config),
+            kind: BridgeKind::Claude(launch),
             policy: resolve_bridge_policy(self.approvals.as_ref())?,
             max_steps: self.max_steps.unwrap_or(32),
             step_timeout_ms: resolve_step_timeout_ms(self.step_timeout_ms)?,
@@ -1439,31 +1533,26 @@ impl CodexHarnessConfig {
         const ALLOWED: [&str; 4] = ["untrusted", "on-request", "granular", "never"];
         if !ALLOWED.contains(&approval_policy.as_str()) {
             return Err(invalid(format!(
-                "unknown `superagent.harness.codex.approval_policy` `{approval_policy}` (use \
-                 untrusted|on-request|granular)"
+                "unknown `superagent.harness.codex.approval_policy` `{approval_policy}` (use                  untrusted|on-request|granular)"
             )));
         }
         if approval_policy == "never" {
             return Err(invalid(
-                "`superagent.harness.codex.approval_policy: never` removes the tool gate; phase 1 \
-                 requires a gated policy (default on-request)",
+                "`superagent.harness.codex.approval_policy: never` removes the tool gate; phase 1                  requires a gated policy (default on-request)",
             ));
         }
-        let config = kian_codex::CodexConfig {
+        let launch = BridgeLaunch {
             command,
             args: self.args.clone(),
             model: self.model.clone(),
             cwd: self.cwd.clone(),
-            approval_policy,
+            approval_policy: Some(approval_policy),
+            startup_timeout_ms: Some(self.startup_timeout_ms.unwrap_or(15_000)),
             env: resolve_harness_env(&self.env)?,
-            startup_timeout: std::time::Duration::from_millis(
-                self.startup_timeout_ms.unwrap_or(15_000),
-            ),
-            capture_base: None,
         };
         Ok(BridgeMountSpec {
             name: "codex",
-            kind: BridgeKind::Codex(config),
+            kind: BridgeKind::Codex(launch),
             policy: resolve_bridge_policy(self.approvals.as_ref())?,
             max_steps: self.max_steps.unwrap_or(32),
             step_timeout_ms: resolve_step_timeout_ms(self.step_timeout_ms)?,
@@ -1474,10 +1563,13 @@ impl CodexHarnessConfig {
 /// Resolves the open-step inactivity bound (HARNESS-BRIDGE §4.5, ADR-044): absent = the driver
 /// default (30 min), `0` = disabled, anything below 10 s refuses boot (fail-closed — the knob
 /// exists to end a dead bridge, not to reintroduce a livelock at a smaller scale).
+/// The default open-step inactivity bound (HARNESS-BRIDGE §4.5, ADR-044): 30 minutes.
+pub const DEFAULT_STEP_TIMEOUT_MS: u64 = 1_800_000;
+
 fn resolve_step_timeout_ms(configured: Option<u64>) -> Result<u64, ConfigError> {
     const MIN_STEP_TIMEOUT_MS: u64 = 10_000;
     match configured {
-        None => Ok(kian_harness::driver::DEFAULT_STEP_TIMEOUT_MS),
+        None => Ok(DEFAULT_STEP_TIMEOUT_MS),
         Some(0) => Ok(0),
         Some(value) if value < MIN_STEP_TIMEOUT_MS => Err(invalid(format!(
             "`superagent.harness.<name>.step_timeout_ms` is {value}; it must be 0 (disabled) or \
@@ -1544,10 +1636,10 @@ fn refuse_bypass_flags(args: &[String]) -> Result<(), ConfigError> {
 
 fn resolve_bridge_policy(
     approvals: Option<&ApprovalsConfig>,
-) -> Result<kian_harness::ApprovalPolicy, ConfigError> {
+) -> Result<BridgeApprovalPolicy, ConfigError> {
     match approvals {
         Some(config) => config.to_policy(),
-        None => Ok(kian_harness::ApprovalPolicy::deny_all()),
+        None => Ok(BridgeApprovalPolicy::deny_all()),
     }
 }
 
@@ -1581,11 +1673,17 @@ pub struct DshHarnessConfig {
 }
 
 fn default_dsh_args() -> Vec<String> {
-    kian_dsh::driver::DEFAULT_DSH_ARGS
-        .iter()
-        .map(|s| (*s).to_owned())
-        .collect()
+    DEFAULT_DSH_ARGS.iter().map(|s| (*s).to_owned()).collect()
 }
+
+/// The default dsh child argv (DESIGN §16).
+pub const DEFAULT_DSH_ARGS: [&str; 2] = ["--profile", "sdk"];
+
+/// The default mapped-step budget for a dsh session.
+pub const DEFAULT_DSH_MAX_STEPS: u64 = 32;
+
+/// The default dsh handshake deadline.
+pub const DEFAULT_DSH_STARTUP_TIMEOUT_MS: u64 = 10_000;
 
 fn default_dsh_slot() -> String {
     "main".to_owned()
@@ -1600,13 +1698,27 @@ fn default_dsh_model() -> String {
 }
 
 fn default_dsh_max_steps() -> u64 {
-    kian_dsh::driver::DEFAULT_MAX_STEPS
+    DEFAULT_DSH_MAX_STEPS
+}
+
+/// The resolved dsh launch plan (adapter-neutral; the reference bundle builds the driver config
+/// from it, ADR-121).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DshMountSpec {
+    pub command: String,
+    pub args: Vec<String>,
+    pub slot: String,
+    pub provider: String,
+    pub model: String,
+    pub max_steps: u64,
+    pub startup_timeout_ms: u64,
+    pub step_timeout_ms: u64,
 }
 
 impl DshHarnessConfig {
-    /// Resolves the runtime driver config, fail-closed: the command
+    /// Resolves the launch plan, fail-closed: the command
     /// comes from config or `KIAN_DSH_BIN` and nothing else.
-    pub fn to_runtime(&self) -> Result<kian_dsh::DshDriverConfig, ConfigError> {
+    pub fn to_runtime(&self) -> Result<DshMountSpec, ConfigError> {
         let command = self
             .command
             .clone()
@@ -1614,23 +1726,20 @@ impl DshHarnessConfig {
             .filter(|c| !c.trim().is_empty())
             .ok_or_else(|| {
                 invalid(
-                    "`superagent.harness.dsh` needs a `command` or the \
-                     `KIAN_DSH_BIN` env var (fail-closed)",
+                    "`superagent.harness.dsh` needs a `command` or the                      `KIAN_DSH_BIN` env var (fail-closed)",
                 )
             })?;
         if self.args.is_empty() {
             return Err(invalid("`superagent.harness.dsh.args` must not be empty"));
         }
-        Ok(kian_dsh::DshDriverConfig {
+        Ok(DshMountSpec {
             command,
             args: self.args.clone(),
-            map: kian_dsh::MapCtx {
-                slot: self.slot.clone(),
-                provider: self.provider.clone(),
-                model: self.model.clone(),
-            },
+            slot: self.slot.clone(),
+            provider: self.provider.clone(),
+            model: self.model.clone(),
             max_steps: self.max_steps,
-            startup_timeout: kian_dsh::driver::DEFAULT_STARTUP_TIMEOUT,
+            startup_timeout_ms: DEFAULT_DSH_STARTUP_TIMEOUT_MS,
             step_timeout_ms: resolve_step_timeout_ms(self.step_timeout_ms)?,
         })
     }
@@ -10075,13 +10184,8 @@ schedules:
             .expect("claude mount");
         assert_eq!(mount.name, "claude-code");
         assert_eq!(mount.max_steps, 32);
-        assert_eq!(
-            mount
-                .policy
-                .decide("Bash", &serde_json::json!({"command": "rm -rf /"}))
-                .0,
-            kian_harness::approval::Decision::Deny
-        );
+        assert_eq!(mount.policy.default, BridgeDecision::Deny);
+        assert!(mount.policy.rules.is_empty());
     }
 
     #[test]
@@ -10165,10 +10269,7 @@ schedules:
             .expect("dsh section")
             .to_runtime()
             .expect("dsh runtime");
-        assert_eq!(
-            runtime.step_timeout_ms,
-            kian_dsh::driver::DEFAULT_STEP_TIMEOUT_MS
-        );
+        assert_eq!(runtime.step_timeout_ms, DEFAULT_STEP_TIMEOUT_MS);
         assert_eq!(runtime.step_timeout_ms, 1_800_000);
 
         let yaml =
@@ -10391,10 +10492,8 @@ schedules:
             .expect("mount")
             .expect("a mounted harness")
             .policy;
-        assert_eq!(
-            policy.decide("Bash", &serde_json::json!({"command": "ls"})),
-            (kian_harness::approval::Decision::Ask, "default".to_owned())
-        );
+        assert_eq!(policy.default, BridgeDecision::Ask);
+        assert!(policy.rules.is_empty());
 
         let bypass = with_harness(
             "    claude:\n      command: /usr/bin/true\n      args: [\"--permission-mode=bypassPermissions\"]\n",
@@ -10423,18 +10522,24 @@ schedules:
         let sa = cfg.superagent.as_ref().expect("superagent");
         let mount = sa.harness.bridge_mount().expect("mount").expect("claude");
         assert_eq!(
-            mount
-                .policy
-                .decide("Bash", &serde_json::json!({"command": "git status"}))
-                .0,
-            kian_harness::approval::Decision::Allow
-        );
-        assert_eq!(
-            mount
-                .policy
-                .decide("Bash", &serde_json::json!({"command": "rm -rf /"}))
-                .0,
-            kian_harness::approval::Decision::Deny
+            mount.policy.rules,
+            vec![
+                BridgeRule {
+                    tool: "Read".to_owned(),
+                    args_glob: None,
+                    decision: BridgeDecision::Allow,
+                },
+                BridgeRule {
+                    tool: "Bash".to_owned(),
+                    args_glob: Some("*git status*".to_owned()),
+                    decision: BridgeDecision::Allow,
+                },
+                BridgeRule {
+                    tool: "Bash".to_owned(),
+                    args_glob: None,
+                    decision: BridgeDecision::Deny,
+                },
+            ]
         );
     }
 
