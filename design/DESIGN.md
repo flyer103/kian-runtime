@@ -683,16 +683,22 @@ the CLI summary and never fails the export. Neither surface adds an event kind o
 the stream still carries references and previews, and replay is identical with or without pinned
 blobs.
 
-**Client-side media tools (ADR-061, phase 5a)**: OCR, speech-to-text and text-to-speech are
-mounted as three ordinary `ToolProvider` tools — `image_ocr`, `audio_transcribe` and
-`speech_synthesize` — from the bundle crate `kian-media`, never from a core crate and never as a
-server-side capability. The seam stays byte-shaped: a reading tool takes an artifact id, loads the
-bytes through the ADR-056 store and returns `{"text"}`; the speech tool writes its audio into the same
-content-addressed store and returns `{"artifact":{id,size,media_type}}`, so every medium rides the
-existing tool/call, tool/result, retention, GC and export-pin paths and the prompt never carries
-base64. `media:` requires `artifacts:` and is presence-locked: the block mounts the three schemas
-(fixed order, appended to every compiled agent's mounted list), reads the key from `api_key_env` once —
-a missing value refuses boot; an absent block leaves the tool set and every request byte-identical.
+**Client-side media tools (ADR-061, phase 5a; provider out of tree since ADR-104)**: OCR,
+speech-to-text and text-to-speech are three ordinary `ToolProvider` tools — `image_ocr`,
+`audio_transcribe` and `speech_synthesize` — contributed by the extension host from
+`kian-ext-media`, never from a core crate and never as a server-side capability. The kernel keeps the
+media *edge* and the tool shapes only: `media:` is an opaque host-owned block whose presence still
+gates shaping and the channel edge, and `ExtensionHost::media` receives the assembled artifact store
+(built after the tool slot) and returns the provider, so the schemas are mounted only for a host that
+supplies them and a contributed schema name joins that process's runtime-only mounted list. A
+malformed or incomplete `media:` block refuses startup inside the host; a `media:` block in a
+process that contributes no provider (the kernel binary) refuses assembly rather than silently
+serving without the edge, as does one without the `artifacts:` store the provider writes to; an
+absent block leaves the tool set and every request byte-identical. The seam stays byte-shaped: a reading tool takes an
+artifact id, loads the bytes through the ADR-056 store and returns `{"text"}`; the speech tool writes
+its audio into the same content-addressed store and returns `{"artifact":{id,size,media_type}}`, so
+every medium rides the existing tool/call, tool/result, retention, GC and export-pin paths and the
+prompt never carries base64.
 `kian artifacts put` is the operator ingest path for a local file. Failures are honest results (a
 missing or oversize artifact is refused before any request; otherwise the HTTP status plus a bounded
 body); 408/429/5xx are marked retryable but nothing retries automatically. The tool descriptions state
@@ -1055,7 +1061,7 @@ not inside `kian-superagent`: an adapter event whose payload carries the additiv
 (`{kind, media_type, base64[, language]}` items; absent from every text event, so old payload bytes are
 unchanged) is rewritten before `SubscriptionService::handle_event` — each item's bytes go into the
 content-addressed artifact store (ADR-056, ADR-061), the matching `image_ocr` / `audio_transcribe` tool
-produces the transcript, and the item becomes `{kind, media_type, artifact, size, transcript|error}`
+(host-contributed when the extension host supplies the media provider, ADR-104) produces the transcript, and the item becomes `{kind, media_type, artifact, size, transcript|error}`
 while the payload's text gains a fixed `[image transcript]` / `[voice message transcript]` line in item
 order. Base64 never re-enters the payload, no message is ever dropped (a failed item is an honest
 `error` string and the event still admits), and the edge exists only when `media:` is configured.
@@ -2170,7 +2176,6 @@ graph TB
 | kian-plugin | Ctx registry, Plugin trait, five-mode dispatch, Disposer | `Ctx`, `Plugin`, `Disposer` |
 | kian-superagent | super-agent bundle: Router/Worker templates, the declarative job conductor and trigger coordinator, subscription rules, channel output policies, and the real in-tree channel adapter (github) plus the mock channel; the lark, wechat and imessage transports live in the extension host ([ADR-101](decisions/ADR-101-lark-transport-out-of-tree.md), [ADR-102](decisions/ADR-102-wechat-transport-out-of-tree.md), [ADR-103](decisions/ADR-103-imessage-transport-out-of-tree.md)). The conductor owns async `ArtifactBlobPort`, `ChildCancelPort`, `EventSourcePort` and `RunLookupPort`. Ports are bundle-local traits; no `kian-store` type or storage path crosses this boundary. | profile assembly; `ArtifactBlobPort`, `ChildCancelPort`, `EventSourcePort`, `RunLookupPort` |
 | kian-cli | CLI and serve assembly: serve/run/inspect/replay/export; job-status HTTP/RPC/SSE and cost rendering; re-exports the SDK client so `commands` speak the same wire. It adapts `kian-store::ArtifactStore` to `ArtifactBlobPort` through `spawn_blocking`, and implements the bundle's committed-stream/event and child-inbox ports at the assembly edge. | `commands`, `client` (re-export of `KianClient`) |
-| kian-media | Client-side media tools bundle (ADR-061): `image_ocr` / `audio_transcribe` / `speech_synthesize` over the DeepSeek media HTTP APIs as an ordinary `ToolProvider` — input and output bytes flow through the ADR-056 artifact store, and no core crate names the provider, the endpoint or the response shape | `MediaTools`, `MediaToolsConfig` |
 | kian-sdk | Wire-only embedded SDK: the frozen client surface over HTTP — JSON-RPC transport, typed methods (`create_session`, `submit`, `steer`, `queue`, `interrupt`, `projection`), the `events` SSE helper, ops wrappers (`wake_now`, `recovery_budget_reset`, `mock_channel_send`) and matchable typed errors. Depends on no kian crate (reqwest/serde/serde_json/futures/thiserror only) — embeddable anywhere | `KianClient`, `ClientError`, `SseFrame` |
 | kian-abi | The out-of-tree extension contract: a facade that re-exports the narrow waist (`kian-core`, including the `hook` port contract) and the frozen wire types (`kian-sdk`), so an extension crate depends on this one crate and nothing else. The runtime never depends on an extension; the facade adds no semantics of its own (ADR-097) | `kian_abi::{hook, seams, events, control, model, state, …}`, `kian_abi::wire` |
 | kian-dsh | The dsh bridge (ADR-010 / §16): `DshDriver` implements the `LoopDriver` seam by driving a `dsh --profile sdk` child process over stdio JSON-lines — dsh keeps its interaction model, kian owns durability (every mapped event rides the ordinary fenced append path; the mapping is the only translation; steers arrive as promoted inbox rows). Narrow waist: depends on `kian-core` only (seam types + event vocabulary); the drain surface is the crate-local `DshCtx` port, implemented over the real `DrainCtx` by assembly (`kian-cli`, config-gated `superagent.harness.dsh`, default off) | `DshDriver`, `DshCtx`, `DshDriverConfig` |
@@ -2259,7 +2264,11 @@ may not call is never mounted. The kernel keeps exactly one additive config fiel
 an opaque name -> mapping map — and the host owns the mapping: the out-of-tree `kian-ext` workspace
 ships `kian-ext-web`, which parses `extensions.web:` (the retired `web:` section, shape preserved)
 and mounts `web_search` / `web_fetch` again. The kernel binary carries no web tools; the extension
-host does. The one-way rule still holds — capability crates depend on `kian-abi` only, and the host
+host does. A capability that needs a resource the kernel builds *later* has its own contribution
+point: `ExtensionHost::media` receives the assembled artifact store (which exists only after the tool
+slot is built) and returns the media provider, so `kian-ext-media` mounts its three tools only in a
+host process and the kernel binary mounts none
+([ADR-104](decisions/ADR-104-media-tools-out-of-tree.md)). The one-way rule still holds — capability crates depend on `kian-abi` only, and the host
 binary is the composition root that may depend on the assembly crate.
 
 **Extension-contributed channels.** A host can also contribute channel *transports*:

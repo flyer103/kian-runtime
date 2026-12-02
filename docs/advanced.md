@@ -1470,25 +1470,41 @@ examples: `kian-ext-lark` (env-only credentials) and `kian-ext-wechat`, whose QR
 `kian-ext-host wechat login` ([ADR-101](../design/decisions/ADR-101-lark-transport-out-of-tree.md),
 [ADR-102](../design/decisions/ADR-102-wechat-transport-out-of-tree.md)).
 
+### Contributing a media provider
+
+The media tools need the artifact store, which the kernel builds after the tool slot, so they use
+their own contribution point rather than `tools()`: `ExtensionHost::media` receives the assembled
+store and returns the provider
+([ADR-104](../design/decisions/ADR-104-media-tools-out-of-tree.md)). `kian-ext-media` parses the now
+host-owned `media:` block, requires `artifacts:`, reads the key named by `api_key_env`, and refuses
+startup when it is missing or the block is malformed. An absent block contributes nothing.
+
+`kian-ext-host serve` mounts `image_ocr` / `audio_transcribe` / `speech_synthesize`; the `kian`
+binary mounts none of them, and a `media:` block it cannot honor (or one without `artifacts:`)
+refuses its assembly instead of serving without the edge.
+
 ## Media tools and file ingest
 
 OCR, speech-to-text and text-to-speech are client-side tools over DeepSeek's media HTTP APIs, and
-their bytes live in the artifact store — the model sees a reference, never base64. The `media:`
-section requires `artifacts:`.
+their bytes live in the artifact store — the model sees a reference, never base64. The tools are
+contributed by the extension host (`kian-ext-media`), so they are mounted only under
+`kian-ext-host serve`: the `kian` binary mounts none of them and refuses a `media:` block (and a
+`media:` block without `artifacts:`). The host parses the `media:` section, and it still requires
+`artifacts:`.
 
 ```yaml
 artifacts:
   dir: .kian/artifacts
 media:
   base_url: https://api.deepseek.com
-  api_key_env: DEEPSEEK_API_KEY   # read once at serve assembly; missing = boot refuses
+  api_key_env: DEEPSEEK_API_KEY   # read once by the extension host; missing = boot refuses
   timeout_ms: 60000
   max_input_bytes: 26214400
   default_format: mp3
   default_voice: alloy
 ```
 
-Enabled, three tools are auto-mounted (no `tools:` entry needed): `image_ocr` takes
+Enabled in a host process, three tools are auto-mounted (no `tools:` entry needed): `image_ocr` takes
 `{"artifact","media_type"?,"prompt"?}` and returns `{"text"}`; `audio_transcribe` takes
 `{"artifact","media_type"?,"language"?}` and returns `{"text"}`; `speech_synthesize` takes
 `{"text","format"?,"voice"?}` and returns `{"artifact":{"id","size","media_type"}}` after writing the
@@ -1506,11 +1522,12 @@ kian artifacts put ./invoice.png
 ```
 
 `--media-type` overrides the extension guess and `--json` emits the reference as JSON. Semantics:
-[ADR-061](../design/decisions/ADR-061-client-side-media-tools.md).
+[ADR-061](../design/decisions/ADR-061-client-side-media-tools.md); the out-of-tree placement is
+[ADR-104](../design/decisions/ADR-104-media-tools-out-of-tree.md).
 
 ### Channel media (inbound transcription)
 
-When `media:` is configured, `kian serve` runs a media edge in the channel pump: an adapter event
+When `media:` is configured, the assembled server runs a media edge in the channel pump: an adapter event
 whose payload carries the additive `media` array has its items stored as artifacts and transcribed
 before admission, so a voice note or a photo becomes durable text context plus a referenced blob. The
 envelope an adapter sends is:
@@ -1525,7 +1542,7 @@ transcript, and the text gains a marker line (`[image transcript] ...`, `[voice 
 ...`). An item that fails (bad base64, provider error, oversize input) carries an `error` string and the
 message is still admitted; a payload without `media` passes through untouched. The iMessage channel
 emits this envelope when `attachments: bytes` and a `media:` section are configured, fetching each
-image/audio item through the bridge
+image/audio item through the bridge (the iMessage transport is the out-of-tree `kian-ext-imessage`)
 ([ADR-064](../design/decisions/ADR-064-imessage-attachment-bytes.md)); WeChat media lives on a separate
 CDN and stays that channel's phase 2, so for it this remains only the contract (a mock channel can
 carry it today). Outbound audio is wired for the iMessage channel only — see
@@ -1534,7 +1551,7 @@ Semantics: [ADR-062](../design/decisions/ADR-062-channel-edge-media.md).
 
 ### Voice replies (outbound)
 
-A channel that says `voice: true` — today only `imessage` — speaks. It needs `media:` **and**
+A channel that says `voice: true` — today only the out-of-tree `imessage` transport — speaks. It needs `media:` **and**
 `artifacts:`, since a reply is synthesized, stored, then sent as bytes; either one missing refuses
 startup rather than degrading quietly.
 

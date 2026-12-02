@@ -3,15 +3,16 @@
 //! The assembly channel pump runs one optional edge before
 //! `SubscriptionService::handle_event`. An adapter event whose payload
 //! carries the additive `media` envelope has each item written into the
-//! content-addressed artifact store, transcribed by the ADR-061 tools and
+//! content-addressed artifact store, transcribed by the ADR-061 tools (a
+//! host-contributed provider since ADR-104) and
 //! rewritten to an artifact reference plus transcript; the payload text
 //! gains the transcript under a fixed marker. Base64 never re-enters the
 //! payload and no message is dropped on a media failure.
 
 use std::sync::Arc;
 
+use crate::media_wire::{DEFAULT_AUDIO_MEDIA_TYPE, DEFAULT_IMAGE_MEDIA_TYPE, base64_decode};
 use kian_core::seams::{ChannelEvent, ToolCall, ToolProvider};
-use kian_media::{DEFAULT_AUDIO_MEDIA_TYPE, DEFAULT_IMAGE_MEDIA_TYPE, MediaTools, base64_decode};
 use kian_store::{ArtifactRef, ArtifactStore};
 use serde_json::{Map, Value, json};
 
@@ -29,19 +30,19 @@ const KIND_AUDIO: &str = "audio";
 /// references and transcripts out.
 #[derive(Clone)]
 pub struct MediaEdge {
-    tools: Arc<MediaTools>,
+    tools: Arc<dyn ToolProvider>,
     store: Arc<ArtifactStore>,
 }
 
 impl MediaEdge {
-    pub fn new(tools: Arc<MediaTools>, store: Arc<ArtifactStore>) -> Self {
+    pub fn new(tools: Arc<dyn ToolProvider>, store: Arc<ArtifactStore>) -> Self {
         Self { tools, store }
     }
 
     /// ADR-067: the outbound voice edge shares this assembly's tools and
     /// store, so a channel gains `reply_voice` only where inbound media
     /// already has an edge.
-    pub fn tools(&self) -> &Arc<MediaTools> {
+    pub fn tools(&self) -> &Arc<dyn ToolProvider> {
         &self.tools
     }
 
@@ -277,29 +278,64 @@ fn append_text(object: &mut Map<String, Value>, line: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kian_media::MediaToolsConfig;
-    use wiremock::matchers::{method, path};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
+    use futures::future::BoxFuture;
+    use kian_core::seams::{ToolError, ToolResult, ToolSchema};
+    use std::sync::Mutex;
+
+    /// A provider stub: records every call and answers with one outcome.
+    struct StubTools {
+        calls: Mutex<Vec<ToolCall>>,
+        outcome: Outcome,
+    }
+
+    enum Outcome {
+        Text(&'static str),
+        Failure(&'static str),
+    }
+
+    impl ToolProvider for StubTools {
+        fn schemas(&self) -> Vec<ToolSchema> {
+            Vec::new()
+        }
+
+        fn invoke(&self, call: ToolCall) -> BoxFuture<'static, Result<ToolResult, ToolError>> {
+            let call_id = call.id.clone();
+            self.calls.lock().expect("calls").push(call);
+            let result = match self.outcome {
+                Outcome::Text(text) => Ok(ToolResult {
+                    call_id,
+                    output: json!({"text": text}),
+                    is_error: false,
+                    redactions: Vec::new(),
+                }),
+                Outcome::Failure(message) => Err(ToolError::Execution(message.to_string())),
+            };
+            Box::pin(async move { result })
+        }
+    }
 
     fn temp_dir() -> std::path::PathBuf {
         std::env::temp_dir().join(format!("kian-media-edge-{}", uuid::Uuid::new_v4()))
     }
 
-    fn tools(server: &MockServer, store: &Arc<ArtifactStore>) -> Arc<MediaTools> {
-        Arc::new(
-            MediaTools::new(
-                MediaToolsConfig {
-                    base_url: server.uri(),
-                    api_key: "test-key".to_string(),
-                    timeout_ms: 5_000,
-                    max_input_bytes: 1_048_576,
-                    default_voice: None,
-                    default_format: "mp3".to_string(),
-                },
-                Arc::clone(store),
-            )
-            .expect("media tools"),
+    fn edge_with(outcome: Outcome) -> (MediaEdge, Arc<ArtifactStore>, Arc<StubTools>) {
+        let store = Arc::new(ArtifactStore::open(temp_dir()).expect("store"));
+        let tools = Arc::new(StubTools {
+            calls: Mutex::new(Vec::new()),
+            outcome,
+        });
+        (
+            MediaEdge::new(
+                Arc::clone(&tools) as Arc<dyn ToolProvider>,
+                Arc::clone(&store),
+            ),
+            store,
+            tools,
         )
+    }
+
+    fn calls(tools: &StubTools) -> Vec<ToolCall> {
+        tools.calls.lock().expect("calls").clone()
     }
 
     fn event(payload: Value) -> ChannelEvent {
@@ -314,23 +350,9 @@ mod tests {
         }
     }
 
-    async fn edge(server: &MockServer) -> (MediaEdge, Arc<ArtifactStore>) {
-        let store = Arc::new(ArtifactStore::open(temp_dir()).expect("store"));
-        (
-            MediaEdge::new(tools(server, &store), Arc::clone(&store)),
-            store,
-        )
-    }
-
     #[tokio::test]
     async fn media_items_become_artifact_references_and_transcripts() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/tools/ocr"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"text": "Total 42"})))
-            .mount(&server)
-            .await;
-        let (edge, store) = edge(&server).await;
+        let (edge, store, tools) = edge_with(Outcome::Text("Total 42"));
         let prepared = edge
             .prepare(event(json!({
                 "text": "what is on this invoice?",
@@ -353,22 +375,16 @@ mod tests {
             !prepared.payload.to_string().contains("aGk="),
             "base64 must not survive the edge"
         );
-        let requests = server.received_requests().await.expect("requests");
-        assert_eq!(requests.len(), 1);
-        let body: Value = serde_json::from_slice(&requests[0].body).expect("json body");
-        assert_eq!(body["image"]["base64"], json!("aGk="));
-        assert_eq!(body["image"]["media_type"], json!("image/png"));
+        let recorded = calls(&tools);
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].name, "image_ocr");
+        assert_eq!(recorded[0].arguments["artifact"], json!(id));
+        assert_eq!(recorded[0].arguments["media_type"], json!("image/png"));
     }
 
     #[tokio::test]
     async fn an_audio_item_carries_its_language_and_gets_the_voice_marker() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/tools/transcribe"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"text": "buy milk"})))
-            .mount(&server)
-            .await;
-        let (edge, store) = edge(&server).await;
+        let (edge, store, tools) = edge_with(Outcome::Text("buy milk"));
         let prepared = edge
             .prepare(event(json!({
                 "media": [{
@@ -388,22 +404,15 @@ mod tests {
             .as_str()
             .expect("artifact id");
         assert!(store.get(id).expect("store get").is_some());
-        let requests = server.received_requests().await.expect("requests");
-        let body: Value = serde_json::from_slice(&requests[0].body).expect("json body");
-        assert_eq!(body["audio"]["base64"], json!("aGk="));
-        assert_eq!(body["audio"]["media_type"], json!("audio/ogg"));
-        assert_eq!(body["language"], json!("zh"));
+        let recorded = calls(&tools);
+        assert_eq!(recorded[0].name, "audio_transcribe");
+        assert_eq!(recorded[0].arguments["language"], json!("zh"));
+        assert_eq!(recorded[0].arguments["media_type"], json!("audio/ogg"));
     }
 
     #[tokio::test]
     async fn a_provider_failure_becomes_an_honest_error_item_and_the_event_proceeds() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/tools/ocr"))
-            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
-            .mount(&server)
-            .await;
-        let (edge, store) = edge(&server).await;
+        let (edge, store, _tools) = edge_with(Outcome::Failure("HTTP 500"));
         let prepared = edge
             .prepare(event(json!({
                 "text": "look at this",
@@ -429,10 +438,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_store_failure_has_no_reference_to_offer() {
-        let server = MockServer::start().await;
         let dir = temp_dir();
         let store = Arc::new(ArtifactStore::open(dir.clone()).expect("store"));
-        let edge = MediaEdge::new(tools(&server, &store), Arc::clone(&store));
+        let tools = Arc::new(StubTools {
+            calls: Mutex::new(Vec::new()),
+            outcome: Outcome::Text("unused"),
+        });
+        let edge = MediaEdge::new(
+            Arc::clone(&tools) as Arc<dyn ToolProvider>,
+            Arc::clone(&store),
+        );
         // A store that can no longer write: the root is now a file.
         std::fs::remove_dir_all(&dir).expect("remove the root");
         std::fs::write(&dir, b"in the way").expect("file in the way");
@@ -447,13 +462,16 @@ mod tests {
         assert!(error.contains("could not store"), "{error}");
         assert!(item.get("artifact").is_none(), "{item}");
         assert!(item.get("size").is_none(), "{item}");
+        assert!(
+            calls(&tools).is_empty(),
+            "a failed store never reaches the tool"
+        );
         std::fs::remove_file(&dir).ok();
     }
 
     #[tokio::test]
     async fn an_undecodable_item_is_reported_not_dropped() {
-        let server = MockServer::start().await;
-        let (edge, _store) = edge(&server).await;
+        let (edge, _store, tools) = edge_with(Outcome::Text("unused"));
         let prepared = edge
             .prepare(event(json!({
                 "text": "voice note follows",
@@ -471,19 +489,12 @@ mod tests {
                 .expect("error item")
                 .contains("malformed")
         );
-        assert!(
-            server
-                .received_requests()
-                .await
-                .expect("requests")
-                .is_empty()
-        );
+        assert!(calls(&tools).is_empty());
     }
 
     #[tokio::test]
     async fn an_unsupported_kind_is_reported_and_its_bytes_dropped() {
-        let server = MockServer::start().await;
-        let (edge, _store) = edge(&server).await;
+        let (edge, _store, tools) = edge_with(Outcome::Text("unused"));
         let prepared = edge
             .prepare(event(json!({
                 "media": [{"kind": "video", "media_type": "video/mp4", "base64": "aGk="}],
@@ -497,47 +508,27 @@ mod tests {
                 .contains("unsupported media kind")
         );
         assert!(!prepared.payload.to_string().contains("aGk="));
-        assert!(
-            server
-                .received_requests()
-                .await
-                .expect("requests")
-                .is_empty()
-        );
+        assert!(calls(&tools).is_empty());
     }
 
     #[tokio::test]
     async fn a_payload_without_media_is_byte_identical() {
-        let server = MockServer::start().await;
-        let (edge, _store) = edge(&server).await;
+        let (edge, _store, tools) = edge_with(Outcome::Text("unused"));
         let original = event(json!({"text": "plain message", "create_time_ms": 12}));
         let prepared = edge.prepare(original.clone()).await;
         assert_eq!(prepared, original);
-        assert!(
-            server
-                .received_requests()
-                .await
-                .expect("requests")
-                .is_empty()
-        );
         let opaque = event(json!(["not", "an", "object"]));
         assert_eq!(edge.prepare(opaque.clone()).await, opaque);
+        assert!(calls(&tools).is_empty());
     }
 
     #[tokio::test]
     async fn a_malformed_envelope_is_reported_not_forwarded() {
-        let server = MockServer::start().await;
-        let (edge, _store) = edge(&server).await;
+        let (edge, _store, tools) = edge_with(Outcome::Text("unused"));
         let prepared = edge.prepare(event(json!({"media": "nope"}))).await;
         assert_eq!(prepared.payload["media"], json!([]));
         let text = prepared.payload["text"].as_str().expect("marker text");
         assert!(text.contains("media must be an array"));
-        assert!(
-            server
-                .received_requests()
-                .await
-                .expect("requests")
-                .is_empty()
-        );
+        assert!(calls(&tools).is_empty());
     }
 }

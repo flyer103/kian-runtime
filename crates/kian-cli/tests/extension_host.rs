@@ -389,3 +389,63 @@ async fn a_host_channel_must_be_declared_in_the_config() {
         "unexpected assembly error: {text}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_media_block_needs_the_host_and_its_artifact_store() {
+    force_no_proxy();
+    let dir = temp_dir("ext-media");
+    let (provider_base, _mock) = spawn_mock_provider(0).await;
+    let sqlite = dir.join("kian.sqlite");
+
+    // A `media:` block without `artifacts:` is refused before any provider is
+    // consulted: the media tools store their blobs in the artifact store.
+    let bare = write_config_with(
+        &dir,
+        "kian-no-artifacts.yaml",
+        &sqlite,
+        &provider_base,
+        "127.0.0.1:0",
+        &ConfigTuning::default(),
+    );
+    let mut yaml = std::fs::read_to_string(&bare).expect("read config");
+    yaml.push_str(&format!(
+        "media:\n  base_url: \"http://127.0.0.1:9\"\n  api_key_env: {}\n",
+        common::KEY_ENV
+    ));
+    std::fs::write(&bare, yaml).expect("write config");
+    let err = match Server::from_config_file(&bare).await {
+        Ok(_) => panic!("a media block without artifacts must be refused"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("no `artifacts:` section"),
+        "unexpected assembly error: {err}"
+    );
+
+    // With the store configured, the kernel binary still ships no provider:
+    // the block is a claim it cannot honor, so assembly refuses instead of
+    // silently serving without the media edge.
+    let path = write_config(&dir, &sqlite, &provider_base, "127.0.0.1:0");
+    let mut yaml = std::fs::read_to_string(&path).expect("read config");
+    yaml.push_str(&format!(
+        "artifacts:\n  dir: \"{}\"\nmedia:\n  base_url: \"http://127.0.0.1:9\"\n  api_key_env: {}\n",
+        dir.join("artifacts").display(),
+        common::KEY_ENV
+    ));
+    std::fs::write(&path, yaml).expect("write config");
+    let err = match Server::from_config_file(&path).await {
+        Ok(_) => panic!("the kernel binary must refuse a media block"),
+        Err(err) => err,
+    };
+    let text = err.to_string();
+    assert!(
+        text.contains("media:") && text.contains("ExtensionHost::media"),
+        "unexpected assembly error: {text}"
+    );
+
+    // A host that contributes the provider honors the same block.
+    let config = ServeConfig::load(&path).expect("config loads");
+    Server::from_config_with(config, Arc::new(common::MediaProbeHost))
+        .await
+        .expect("the probe host supplies the media provider");
+}

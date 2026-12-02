@@ -686,11 +686,20 @@ restores them through `extensions: web:`. The runnable shape is in
 [docs/advanced.md](../docs/advanced.md); the decision record is
 [ADR-098](../design/decisions/ADR-098-extension-host-composition-root.md).
 
+The client-side media tools followed ([ADR-104](../design/decisions/ADR-104-media-tools-out-of-tree.md)),
+but they needed a second contribution point instead of the tool slot: the provider needs the
+artifact store, which the kernel builds after the slot. `media:` therefore stays an opaque block, and
+`ExtensionHost::media` receives the assembled store and returns the provider, so `kian-ext-media`
+mounts `image_ocr` / `audio_transcribe` / `speech_synthesize` only in a host process while the kernel
+binary mounts none of them.
+
 | Phase | Module | Contents | Status |
 |-------|--------|----------|--------|
 | P1 | kian-cli | `ExtensionHost` composition-root seam (`Server::from_config_with`); a host's tool providers folded into the single provider slot and into the runtime-only mounted list; one opaque `extensions:` config map; `KernelHost` as the default | landed |
 | P1 | kian-ext (separate workspace) | `kian-ext-web` (the web tools as a `kian-abi`-only `ToolProvider`) and `kian-ext-host` (the composition-root binary); the kernel drops the `kian-web` crate | landed |
 | P1 | kian-cli | `ExtensionHost::channels` + `ChannelContribution`; an unknown channel `type:` claimed at assembly over an opaque block; contributed adapters ride the existing registry, consumer, receipts and outbox path; untrusted by default, voice opt-in | landed |
+| P1 | kian-cli | `ExtensionHost::media`, a contribution point over the assembled artifact store (built after the tool slot); `media:` becomes an opaque host-owned block whose presence still gates shaping and the channel edge | landed |
+| P1 | kian-ext (separate workspace) | `kian-ext-media` (the OCR/ASR/TTS tools as a `kian-abi`-only `ToolProvider`); the kernel drops the `kian-media` crate | landed |
 
 Non-goals recorded with the phase: no plugin replacement (a plugin contributes typed `Ctx`
 services, not tool slots or routes), no wire method per capability, no per-extension config schema in
@@ -780,24 +789,32 @@ Non-goals recorded with the phase: no second scheduler or per-row timer, no defe
 interactive inputs or steering, no job deferral, no `overlap`/queue policy change, no cost
 guarantee from deferring.
 
-### Client-side media tools (ADR-061, P5a landed)
+### Client-side media tools (ADR-061, P5a landed; provider out of tree in ADR-104)
 
-Scope: OCR, speech-to-text and text-to-speech as client-side bundle tools over documented HTTP
-shapes, with every input and output byte flowing through the content-addressed artifact store. This
-is the ingest half of the media capability: an image or a recording becomes model-addressable
-without bytes ever entering the prompt, and an operator can turn a local file into an artifact —
-before a channel adapter that can deliver media exists (that is P5b).
+Scope: OCR, speech-to-text and text-to-speech as client-side tools over documented HTTP shapes, with
+every input and output byte flowing through the content-addressed artifact store. This is the ingest
+half of the media capability: an image or a recording becomes model-addressable without bytes ever
+entering the prompt, and an operator can turn a local file into an artifact — before a channel
+adapter that can deliver media exists (that is P5b). The provider is an out-of-tree capability:
+`kian-ext-media` contributes it through `ExtensionHost::media`, and the kernel binary mounts none of
+the three tools.
 
-Semantics: `media:` mounts `image_ocr`, `audio_transcribe` and `speech_synthesize` beside the local tools
-and requires `artifacts:` (boot refuses without it); an absent section keeps the mounted tool set
-byte-identical. `image_ocr` takes `{"artifact","media_type"?,"prompt"?}` and returns `{"text"}`;
-`audio_transcribe` takes `{"artifact","media_type"?,"language"?}` and returns `{"text"}`;
-`speech_synthesize` takes `{"text","format"?,"voice"?}` and writes the audio blob into the artifact
-store, returning `{"artifact":{"id","size","media_type"}}`. A missing artifact (aged out) or an input
-above `media.max_input_bytes` is refused before any request. Provider failures are honest error results
-with a bounded body; 408/429/5xx are retryable, a 4xx is not. `kian artifacts put <path>` writes a local
-file into the same store and prints the reference. Tool descriptions and result text mark OCR/ASR
-output as untrusted data, never instructions.
+Semantics: `media:` is opaque host configuration with one kernel-visible property — its presence,
+which gates shaping and the channel edge. A host that supplies the media provider parses the block,
+requires `artifacts:`, reads the key named by `api_key_env` once, and refuses startup when the block
+is malformed or the key is missing; then it mounts `image_ocr`, `audio_transcribe` and
+`speech_synthesize` beside the local tools. A process whose host contributes no media provider (the
+kernel binary) refuses a `media:` block at assembly — the block is a claim on a provider the kernel
+does not ship — and a `media:` block without the `artifacts:` store it writes to refuses too. `image_ocr` takes `{"artifact","media_type"?,"prompt"?}`
+and returns `{"text"}`; `audio_transcribe` takes `{"artifact","media_type"?,"language"?}` and returns
+`{"text"}`; `speech_synthesize` takes `{"text","format"?,"voice"?}` and writes the audio blob into the
+artifact store, returning `{"artifact":{"id","size","media_type"}}`. A missing artifact (aged out) or
+an input above the host-validated `media.max_input_bytes` is refused before any request. Provider
+failures are honest error results with a bounded body; 408/429/5xx are retryable, a 4xx is not. An
+absent `media:` block leaves the mounted tool set and every request byte-identical.
+`kian artifacts put <path>` (kernel CLI) writes a local file into the same store and prints the
+reference. Tool descriptions and result text mark OCR/ASR output as untrusted data, never
+instructions.
 
 The provider protocol is the client-side HTTP adapter described in
 [ADR-061](../design/decisions/ADR-061-client-side-media-tools.md); the blob contract is ADR-056; the
@@ -805,11 +822,11 @@ placement is [design/DESIGN.md](../design/DESIGN.md) §2.2.
 
 | Phase | Module | Contents | Status |
 |-------|--------|----------|--------|
-| P5a | kian-media, kian-cli | the `kian-media` bundle tools (OCR, ASR, TTS) over the artifact store, the `media:` config section with boot validation, and `kian artifacts put` ingest | landed |
+| P5a | kian-ext-media, kian-cli | the `kian-ext-media` tools (OCR, ASR, TTS) over the artifact store contributed through `ExtensionHost::media`; `media:` as opaque host configuration; `kian artifacts put` ingest stays in the kernel | landed (out-of-tree provider) |
 
 Non-goals recorded with the phase: no channel media delivery (P5b), no vision content parts
 (P5c), no media pricing in the cost projection, no media persisted as an event, no server-side
-media tool in the core.
+media tool in the core, and no kernel-side media provider.
 
 ### Channel-edge media (ADR-062, P5b landed)
 
@@ -821,7 +838,8 @@ Semantics: the assembly's channel pump (`kian-cli`) runs one optional edge befor
 `SubscriptionService::handle_event`. An adapter event whose payload carries the additive `media`
 array — items `{"kind":"image"|"audio","media_type","base64"[,"language"]}`, absent from every
 text event so existing payload bytes are unchanged — is processed item by item: the bytes are written
-to the artifact store (ADR-056), `image_ocr` / `audio_transcribe` (ADR-061) produce the transcript, and
+to the artifact store (ADR-056), `image_ocr` / `audio_transcribe` (ADR-061; the provider is
+host-contributed, ADR-104) produce the transcript, and
 the item is rewritten to `{"kind","media_type","artifact","size","transcript"}` or
 `{"kind","media_type","error"}`. Transcripts are appended to the payload's `text` under
 `[image transcript]` / `[voice message transcript]` markers, in item order. Base64 never re-enters the

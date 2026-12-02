@@ -504,7 +504,7 @@ impl Server {
             .collect();
         secret_env_names.push("KIAN_GITHUB_TOKEN".into());
         secret_env_names.push("KIAN_GITHUB_WEBHOOK_SECRET".into());
-        secret_env_names.extend(host.secret_env_names());
+        secret_env_names.extend(host.secret_env_names(&config));
         if let Some(pg) = config.storage.postgres.as_ref() {
             secret_env_names.push(pg.url_env.clone());
         }
@@ -576,12 +576,13 @@ impl Server {
         // Bundle-edge tools mounted beside the local tools. ADR-056: the
         // artifact reader when spill is on. ADR-098: the tools the extension
         // host contributes (an out-of-tree host reads its own config entries).
-        // ADR-061 (P5a): the media tools when `media:` is on, under the same
-        // key discipline as the host tools.
-        // ADR-062 (P5b): the media tools instance is kept beside the
-        // mounted provider so the channel-edge processor can call the same
-        // OCR/ASR surface the model can call.
-        let mut media_tools_ref: Option<Arc<kian_media::MediaTools>> = None;
+        // ADR-104: the media tools are host-contributed too. They need the
+        // content-addressed store the spill path built, so they arrive through
+        // the dedicated `media` contribution rather than `tools`. ADR-062
+        // (P5b): the provider is kept beside the mounted one so the
+        // channel-edge processor can call the same OCR/ASR surface the model
+        // can call.
+        let mut media_tools_ref: Option<Arc<dyn kian_core::seams::ToolProvider>> = None;
         let mut bundle_tools: Vec<Arc<dyn kian_core::seams::ToolProvider>> = Vec::new();
         if let Some(store) = artifact_store.as_ref() {
             bundle_tools.push(Arc::new(crate::artifacts::ArtifactReadTool::new(
@@ -589,26 +590,36 @@ impl Server {
             )));
         }
         bundle_tools.extend(host_tools);
-        // ADR-061 (P5a): the client-side media tools. They read and write the
-        // same content-addressed store the spill path uses; the provider key is
-        // read here, once, and a missing value refuses boot.
-        if let (Some(media), Some(store)) = (config.media.as_ref(), artifact_store.as_ref()) {
-            let api_key = media.api_key().map_err(ServeError::Assembly)?;
-            let media_tools = kian_media::MediaTools::new(
-                kian_media::MediaToolsConfig {
-                    base_url: media.base_url.clone(),
-                    api_key,
-                    timeout_ms: media.timeout_ms,
-                    max_input_bytes: media.max_input_bytes,
-                    default_voice: media.default_voice.clone(),
-                    default_format: media.default_format.clone(),
-                },
-                Arc::clone(store),
-            )
-            .map_err(|e| ServeError::Assembly(format!("media: {e}")))?;
-            let media_tools = Arc::new(media_tools);
-            let mounted: Arc<dyn kian_core::seams::ToolProvider> = media_tools.clone();
-            bundle_tools.push(mounted);
+        // ADR-104: the host mounts its media tools provider against the store
+        // assembled above; the provider's schemas join the agent tool list
+        // exactly like the kernel's own `media:` mount did.
+        let host_media = match artifact_store.as_ref() {
+            Some(store) => host.media(&config, Arc::clone(store))?,
+            None => None,
+        };
+        // ADR-104: `media:` is a claim on a provider the kernel does not ship.
+        // A process whose host supplies none (the kernel binary) cannot honor
+        // it, so assembly refuses rather than silently serving without the
+        // media edge the block promised.
+        if config.media.is_some() {
+            if artifact_store.is_none() {
+                return Err(ServeError::Assembly(
+                    "media: is configured but the config has no `artifacts:` section: the media provider stores its blobs in the artifact store".into(),
+                ));
+            }
+            if host_media.is_none() {
+                return Err(ServeError::Assembly(
+                    "media: is configured but no media tools provider was contributed — the kernel binary ships none; serve through an extension host that implements ExtensionHost::media, or remove the block".into(),
+                ));
+            }
+        }
+        if let Some(media_tools) = host_media {
+            for schema in media_tools.schemas() {
+                if !config.extension_tools.contains(&schema.name) {
+                    config.extension_tools.push(schema.name);
+                }
+            }
+            bundle_tools.push(Arc::clone(&media_tools));
             media_tools_ref = Some(media_tools);
         }
         let mut plugins = kian_plugin::kian_plugins![

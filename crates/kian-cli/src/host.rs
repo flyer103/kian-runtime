@@ -89,12 +89,31 @@ pub trait ExtensionHost: Send + Sync + 'static {
         Ok(ChannelContribution::default())
     }
 
+    /// The media tools provider when the host owns the `media:` section (ADR-104).
+    ///
+    /// This is separate from [`Self::tools`] because the provider needs the
+    /// content-addressed artifact store, which exists only after the host's
+    /// plain tools have been built. The kernel keeps the store and the
+    /// bundle-edge media/voice processors (ADR-062); the host owns the
+    /// OCR/ASR/TTS endpoints and reads its own section shape. A contributed
+    /// provider joins the mounted tool list and the channel-edge processor
+    /// exactly like the in-tree provider did.
+    fn media(
+        &self,
+        config: &ServeConfig,
+        artifacts: Arc<kian_store::ArtifactStore>,
+    ) -> Result<Option<Arc<dyn ToolProvider>>, ServeError> {
+        let _ = (config, artifacts);
+        Ok(None)
+    }
+
     /// Environment variable names the host's adapters read as secrets.
     ///
-    /// They join the assembly's redactor known-value list, so a contributed
+    /// They join the assembly's redactor known-value list; the config is passed so a, so a contributed
     /// transport's credential never leaks through exec output. Returning an
     /// empty vector keeps the kernel's own list byte-identical.
-    fn secret_env_names(&self) -> Vec<String> {
+    fn secret_env_names(&self, config: &ServeConfig) -> Vec<String> {
+        let _ = config;
         Vec::new()
     }
 }

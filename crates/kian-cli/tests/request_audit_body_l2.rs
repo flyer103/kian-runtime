@@ -114,11 +114,16 @@ recovery:
 }
 
 async fn spawn_server(config: &std::path::Path) -> (String, Arc<Server>) {
+    // ADR-104: the media tools provider is host-contributed, so the media edge
+    // this suite exercises needs the probe host (the kernel binary refuses a
+    // `media:` block).
     let server = Arc::new(
-        Server::from_config_file(config)
-            .await
-            .expect("assemble server")
-            .0,
+        Server::from_config_with(
+            kian_cli::config::ServeConfig::load(config).expect("load config"),
+            Arc::new(common::MediaProbeHost),
+        )
+        .await
+        .expect("assemble server"),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await

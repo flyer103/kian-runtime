@@ -3269,32 +3269,40 @@ mod tests {
             }
         }
 
-        let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::method("POST"))
-            .and(wiremock::matchers::path("/v1/tools/ocr"))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"text": "Total 42"})),
-            )
-            .mount(&server)
-            .await;
+        /// Answers every OCR call with the canned transcript; the HTTP
+        /// transport itself is covered by the `kian-ext-media` crate.
+        struct OcrStub;
+
+        impl kian_core::seams::ToolProvider for OcrStub {
+            fn schemas(&self) -> Vec<kian_core::seams::ToolSchema> {
+                Vec::new()
+            }
+
+            fn invoke(
+                &self,
+                call: kian_core::seams::ToolCall,
+            ) -> futures::future::BoxFuture<
+                'static,
+                Result<kian_core::seams::ToolResult, kian_core::seams::ToolError>,
+            > {
+                let call_id = call.id;
+                Box::pin(async move {
+                    Ok(kian_core::seams::ToolResult {
+                        call_id,
+                        output: serde_json::json!({"text": "Total 42"}),
+                        is_error: false,
+                        redactions: Vec::new(),
+                    })
+                })
+            }
+        }
+
         let dir = std::env::temp_dir().join(format!("kian-pump-media-{}", uuid::Uuid::new_v4()));
         let store = Arc::new(kian_store::ArtifactStore::open(dir).unwrap());
-        let tools = Arc::new(
-            kian_media::MediaTools::new(
-                kian_media::MediaToolsConfig {
-                    base_url: server.uri(),
-                    api_key: "test-key".into(),
-                    timeout_ms: 5_000,
-                    max_input_bytes: 1_048_576,
-                    default_voice: None,
-                    default_format: "mp3".into(),
-                },
-                Arc::clone(&store),
-            )
-            .unwrap(),
-        );
-        let edge = Arc::new(crate::media_edge::MediaEdge::new(tools, store));
+        let edge = Arc::new(crate::media_edge::MediaEdge::new(
+            Arc::new(OcrStub) as Arc<dyn kian_core::seams::ToolProvider>,
+            store,
+        ));
 
         let channel = Arc::new(kian_superagent::MockChannel::new("mock-im"));
         let rules = SubscriptionRuleSet::new(vec![SubscriptionRule {

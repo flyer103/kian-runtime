@@ -352,3 +352,64 @@ where
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
+
+/// ADR-104: a host that contributes the media tools provider — enough for the
+/// channel-edge and request-body suites, where the observable is the converted
+/// artifact reference, not the transcript text. `image_ocr` answers with a
+/// fixed transcript; the kernel binary contributes none, so a `media:` block
+/// under [`kian_cli::host::KernelHost`] refuses assembly.
+#[allow(dead_code)] // each integration test compiles this module separately
+pub struct MediaProbeHost;
+
+#[allow(dead_code)]
+impl MediaProbeHost {
+    /// The transcript every probe `image_ocr` call returns.
+    pub const TRANSCRIPT: &str = "Total 42";
+}
+
+#[allow(dead_code)]
+impl kian_cli::host::ExtensionHost for MediaProbeHost {
+    fn name(&self) -> &str {
+        "media-probe-host"
+    }
+
+    fn media(
+        &self,
+        config: &kian_cli::config::ServeConfig,
+        _artifacts: Arc<kian_store::ArtifactStore>,
+    ) -> Result<Option<Arc<dyn kian_core::seams::ToolProvider>>, kian_cli::server::ServeError> {
+        if config.media.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(MediaProbeTools)))
+    }
+}
+
+struct MediaProbeTools;
+
+impl kian_core::seams::ToolProvider for MediaProbeTools {
+    fn schemas(&self) -> Vec<kian_core::seams::ToolSchema> {
+        vec![kian_core::seams::ToolSchema {
+            name: "image_ocr".into(),
+            description: "A probe OCR tool contributed by the extension host.".into(),
+            parameters: serde_json::json!({"type": "object", "properties": {}}),
+        }]
+    }
+
+    fn invoke(
+        &self,
+        call: kian_core::seams::ToolCall,
+    ) -> futures::future::BoxFuture<
+        'static,
+        Result<kian_core::seams::ToolResult, kian_core::seams::ToolError>,
+    > {
+        Box::pin(async move {
+            Ok(kian_core::seams::ToolResult {
+                call_id: call.id,
+                output: serde_json::json!({"text": MediaProbeHost::TRANSCRIPT}),
+                is_error: false,
+                redactions: Vec::new(),
+            })
+        })
+    }
+}
