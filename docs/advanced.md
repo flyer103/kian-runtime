@@ -1407,6 +1407,45 @@ The capability itself is unchanged: `web_search` / `web_fetch` are the audited c
 method, and what a capability crate may depend on — is
 [ADR-098](../design/decisions/ADR-098-extension-host-composition-root.md).
 
+### Contributing a channel transport
+
+The same host can contribute a channel transport. A channel whose `type:` the kernel does not know
+is declared in `superagent.channels` with an opaque block named after the type; the host returns the
+matching `ChannelAdapter` from `channels()`
+([ADR-100](../design/decisions/ADR-100-extension-channels.md)):
+
+```yaml
+superagent:
+  channels:
+    lark-ops:
+      type: lark-pro          # not a kernel type
+      lark-pro:
+        app_id_env: LARK_APP_ID
+```
+
+```rust
+struct MyHost;
+
+impl ExtensionHost for MyHost {
+    fn channels(&self, config: &ServeConfig) -> Result<ChannelContribution, ServeError> {
+        let mut contribution = ChannelContribution::default();
+        contribution.adapters.insert(
+            "lark-ops".into(),
+            Arc::new(LarkProAdapter::from_config(config)?),
+        );
+        contribution.trusted.insert("lark-ops".into());
+        Ok(contribution)
+    }
+}
+```
+
+Startup is fail-closed: the kernel refuses the config unless the host claims every extension type,
+the host may not shadow a built-in type, and a contributed adapter must be declared in
+`superagent.channels`. A contributed channel is untrusted unless the host lists it in `trusted`;
+listing it in `voice` wraps it behind the kernel's voice edge when a media edge is assembled.
+Delivery semantics do not change — same subscription consumer, same `channel/delivered` +
+`tool/result` receipts, same outbox redrive and routing.
+
 ## Media tools and file ingest
 
 OCR, speech-to-text and text-to-speech are client-side tools over DeepSeek's media HTTP APIs, and

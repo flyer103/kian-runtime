@@ -665,6 +665,17 @@ changes: the seam is a library-level composition root, not a distributed executi
 runtime never depends on an extension; a capability crate depends on `kian-abi` alone, and the host
 binary is the one place allowed to depend on the assembly crate.
 
+Channels follow the same seam ([ADR-100](../design/decisions/ADR-100-extension-channels.md)):
+`ExtensionHost::channels` contributes named `ChannelAdapter`s plus the trusted and voice sets, and a
+`superagent.channels.<name>.type` the kernel does not know is a host-claimed channel whose block
+stays opaque to the kernel. Every channel semantic stays in the kernel — admission, the
+`chan:<channel>:<event_id>` dedupe identity, inbox rows, `channel/delivered` + `tool/result`
+receipts, outbox redrive and routing — so a contributed transport behaves byte-identically to an
+in-tree one. Assembly is fail-closed: an unclaimed extension type, an undeclared adapter, a shadowed
+built-in type, or contributed adapters without a `superagent:` section all refuse startup, so the
+kernel binary still rejects every unknown channel type. A contributed channel is untrusted unless
+the host asserts trust, and voice is an opt-in wrapper over the assembled media edge.
+
 The first capability to leave is the client-side web tools of
 [ADR-057](../design/decisions/ADR-057-client-side-web-tools.md): the `kian` binary no longer mounts
 `web_search` / `web_fetch`, and the separate `kian-ext` workspace (`kian-ext-web` + `kian-ext-host`)
@@ -676,11 +687,12 @@ restores them through `extensions: web:`. The runnable shape is in
 |-------|--------|----------|--------|
 | P1 | kian-cli | `ExtensionHost` composition-root seam (`Server::from_config_with`); a host's tool providers folded into the single provider slot and into the runtime-only mounted list; one opaque `extensions:` config map; `KernelHost` as the default | landed |
 | P1 | kian-ext (separate workspace) | `kian-ext-web` (the web tools as a `kian-abi`-only `ToolProvider`) and `kian-ext-host` (the composition-root binary); the kernel drops the `kian-web` crate | landed |
+| P1 | kian-cli | `ExtensionHost::channels` + `ChannelContribution`; an unknown channel `type:` claimed at assembly over an opaque block; contributed adapters ride the existing registry, consumer, receipts and outbox path; untrusted by default, voice opt-in | landed |
 
 Non-goals recorded with the phase: no plugin replacement (a plugin contributes typed `Ctx`
 services, not tool slots or routes), no wire method per capability, no per-extension config schema in
-the kernel, no dynamic-library ABI, and no lifecycle-bound host services, routes or ops wrapping
-until a later phase specifies their shutdown discipline.
+the kernel, no dynamic-library ABI, and no lifecycle-bound host services, routes or ops wrapping, and no contributed channel CLI verb or
+HTTP route, until a later phase specifies their shutdown discipline.
 
 ### Context compaction (ADR-058, P3 landed)
 

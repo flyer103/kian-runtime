@@ -2864,8 +2864,13 @@ pub struct SuperAgentWorkerConfig {
 
 /// One channel entry. The map key is the channel name (`mock-im` in
 /// the DESIGN §4.1 examples); `type` selects the adapter.
+///
+/// The kernel assembles the in-tree adapter types ([`KNOWN_CHANNEL_TYPES`]);
+/// any other `type` is an extension channel (ADR-100). Its typed section is
+/// captured by `extension` and handed to the out-of-tree host, which claims
+/// the type at assembly. An unclaimed type refuses startup — fail-closed one
+/// step later than an in-tree typo, never silently accepted.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ChannelConfig {
     #[serde(rename = "type")]
     pub channel_type: String,
@@ -2897,6 +2902,13 @@ pub struct ChannelConfig {
     /// (`KIAN_IMESSAGE_BRIDGE_TOKEN`), checked at assembly — never here.
     #[serde(default)]
     pub imessage: Option<ImessageChannelSection>,
+    /// The extension channel's opaque section (ADR-100): every key the kernel
+    /// does not know. The keys are parsed by the out-of-tree host that claims
+    /// the `type`; the kernel never interprets them, so an extension channel
+    /// can evolve its own grammar without a kernel release. An in-tree type
+    /// leaves this map empty.
+    #[serde(flatten)]
+    pub extension: BTreeMap<String, serde_yaml::Value>,
 }
 
 /// The `superagent.channels.<name>.imessage:` section
@@ -4798,11 +4810,18 @@ impl ServeConfig {
                 ));
             }
             for (name, channel) in &sa.channels {
-                if !KNOWN_CHANNEL_TYPES.contains(&channel.channel_type.as_str()) {
+                // an in-tree adapter type owns its exact grammar: any other
+                // key is a typo (the pre-flatten `deny_unknown_fields`
+                // behavior). An extension type (`KNOWN_CHANNEL_TYPES` does
+                // not name it) is claimed by the out-of-tree host at assembly
+                // (ADR-100); its section lives in `channel.extension`.
+                if KNOWN_CHANNEL_TYPES.contains(&channel.channel_type.as_str())
+                    && !channel.extension.is_empty()
+                {
+                    let keys: Vec<&str> = channel.extension.keys().map(String::as_str).collect();
                     return Err(invalid(format!(
-                        "superagent.channels `{name}` has unknown type `{}` (known: {})",
-                        channel.channel_type,
-                        KNOWN_CHANNEL_TYPES.join(", ")
+                        "superagent.channels `{name}` (type {}) has unknown keys {keys:?}; a                          known channel type accepts only its documented section",
+                        channel.channel_type
                     )));
                 }
                 // the `lark:` section is presence-locked to
@@ -8518,19 +8537,38 @@ jobs:
     }
 
     #[test]
-    fn superagent_unknown_channel_type_is_rejected() {
-        // note: the fixture originally used `lark` as the unknown
-        // type; lark is a real adapter now. note: same story for
-        // `github` — the probe rides a still-unknown spelling so the
-        // unknown-type arm keeps its subject.
-        let err =
-            ServeConfig::parse(&superagent_yaml().replace("type: mock-im", "type: carrier-pigeon"))
-                .unwrap_err();
-        assert!(
-            err.to_string().contains("unknown type `carrier-pigeon`"),
-            "{}",
-            err
+    fn superagent_unknown_channel_type_parses_as_an_extension_channel() {
+        // ADR-100: a type the kernel does not know is an out-of-tree
+        // channel; its own section is opaque, captured for the host that
+        // claims the type at assembly.
+        let yaml = superagent_yaml().replacen(
+            "    mock-im:\n      type: mock-im",
+            "    mock-im:\n      type: carrier-pigeon\n      carrier-pigeon:\n        coops: 2",
+            1,
         );
+        let cfg = ServeConfig::parse(&yaml).expect("extension channel parses");
+        cfg.validate().expect("extension channel validates");
+        let sa = cfg.superagent.as_ref().expect("superagent section");
+        assert_eq!(sa.channels["mock-im"].channel_type, "carrier-pigeon");
+        assert_eq!(
+            sa.channels["mock-im"].extension["carrier-pigeon"]["coops"].as_i64(),
+            Some(2),
+            "the opaque section is captured for the host"
+        );
+    }
+
+    #[test]
+    fn a_known_channel_type_rejects_unknown_keys() {
+        // the flatten map must not turn a typo in an in-tree channel into a
+        // silently ignored key: a known type accepts only its documented
+        // section.
+        let yaml = superagent_yaml().replacen(
+            "    mock-im:\n      type: mock-im",
+            "    mock-im:\n      type: mock-im\n      bogus_section:\n        x: 1",
+            1,
+        );
+        let err = ServeConfig::parse(&yaml).unwrap_err();
+        assert!(err.to_string().contains("has unknown keys"), "{err}");
     }
 
     // -------------------------------------------------------------------
@@ -10663,6 +10701,7 @@ jobs:
                 timer: None,
                 github: None,
                 wechat: None,
+                extension: Default::default(),
             },
         );
         channels

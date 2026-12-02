@@ -743,6 +743,12 @@ pub struct SuperAgentPlugin {
     /// at assembly). Their receive driver self-starts with the
     /// subscription consumers; nothing here knows iMessage exists.
     pub imessage_channels: BTreeMap<String, Arc<kian_superagent::ImessageChannel>>,
+    /// Channels contributed by an out-of-tree extension host (ADR-100),
+    /// already typed as the seam trait: the plugin registers them into the
+    /// same registry, consumer spawn and outbox as its own adapters, so the
+    /// kernel keeps admission, dedupe, receipts and routing — only the
+    /// transport moved.
+    pub external_channels: BTreeMap<String, Arc<dyn ChannelAdapter>>,
     /// The worker's evidence gate (mounts on the worker wrapper).
     pub worker_gate: EvidenceGateConfig,
     /// The default agent's evidence gate (mounts on the plain loop).
@@ -839,6 +845,9 @@ impl SuperAgentPlugin {
                 name.clone(),
                 Arc::clone(imessage) as Arc<dyn ChannelAdapter>,
             );
+        }
+        for (name, adapter) in &self.external_channels {
+            channels.register(name.clone(), Arc::clone(adapter));
         }
 
         let mut worker_mounted = Vec::new();
@@ -1341,6 +1350,7 @@ impl Plugin for SuperAgentPlugin {
                 + self.github_channels.len()
                 + self.wechat_channels.len()
                 + self.imessage_channels.len()
+                + self.external_channels.len()
                 + self.timer_channels.len(),
         );
         for (name, mock) in &self.mock_channels {
@@ -1397,6 +1407,32 @@ impl Plugin for SuperAgentPlugin {
                         target: "kian::channels",
                         channel = %name,
                         "voice: true without an assembled media edge — reply_voice is not mounted"
+                    );
+                }
+            }
+            channels.register(name.clone(), Arc::clone(&adapter));
+            adapters.push(adapter);
+        }
+        // extension channels ride the same registry + consumer spawn
+        // (ADR-100): the kernel keeps admission, dedupe, receipts, outbox and
+        // routing — only the transport lives out of tree. A channel that opted
+        // into voice is wrapped behind the voice edge exactly like an in-tree
+        // adapter, so an out-of-tree transport gets reply_voice for free.
+        for (name, adapter) in &self.external_channels {
+            let mut adapter = Arc::clone(adapter);
+            if self.voice_channels.contains(name) {
+                if let Some(edge) = self.media_edge.as_ref() {
+                    adapter = crate::voice_edge::VoiceEdge::wrap(
+                        adapter,
+                        Arc::clone(edge.tools()),
+                        Arc::clone(edge.store()),
+                    );
+                    voice_channels.insert(name.clone());
+                } else {
+                    tracing::warn!(
+                        target: "kian::channels",
+                        channel = %name,
+                        "extension channel opted into voice without an assembled media edge — reply_voice is not mounted"
                     );
                 }
             }

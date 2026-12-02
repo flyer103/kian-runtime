@@ -2257,6 +2257,22 @@ and mounts `web_search` / `web_fetch` again. The kernel binary carries no web to
 host does. The one-way rule still holds — capability crates depend on `kian-abi` only, and the host
 binary is the composition root that may depend on the assembly crate.
 
+**Extension-contributed channels.** A host can also contribute channel *transports*:
+`ExtensionHost::channels` returns a `ChannelContribution` — named `ChannelAdapter`s, the subset it
+declares trusted, and the subset that opts into voice
+([ADR-100](decisions/ADR-100-extension-channels.md)). A channel name whose `type:` the kernel does
+not know is a host-claimed channel: its block is opaque to the kernel (`ChannelConfig.extension`,
+a flattened map), while a known type keeps its presence-lock, capability and unknown-key checks.
+Assembly is fail-closed — a declared extension type with no contributed adapter refuses startup (so
+the kernel binary still refuses every unknown type), a contributed adapter must be declared in
+`superagent.channels`, a host may not shadow an in-tree type, and contributing without a
+`superagent:` section refuses. A contributed adapter is not a second channel implementation: it is
+registered into the same registry, consumed by the same subscription consumer, acknowledged by the
+same `channel/delivered` + `tool/result` appends and redriven by the same outbox projection, so
+admission, dedupe, receipts and routing do not move. Contributed channels default to untrusted;
+voice is opt-in behind the assembled media edge. No wire method, event kind or session byte
+changes.
+
 **Process isolation without a kian dependency.** A component can also leave the workspace while
 keeping its contract here: the macOS iMessage bridge is a standalone daemon whose only surface is a
 loopback HTTP ABI, so it links no kian crate at all. It now lives in the `kian-ext` workspace as

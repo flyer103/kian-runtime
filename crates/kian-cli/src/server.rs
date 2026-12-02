@@ -273,6 +273,65 @@ fn env_credential(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.trim().is_empty())
 }
 
+/// The validated channel contribution of an extension host (ADR-100).
+#[derive(Default)]
+struct HostChannels {
+    adapters: std::collections::BTreeMap<String, Arc<dyn kian_core::seams::ChannelAdapter>>,
+    trusted: std::collections::BTreeSet<String>,
+    voice: std::collections::BTreeSet<String>,
+}
+
+/// ADR-100: reconcile the host's channel contribution with the declared
+/// channels, fail-closed in every direction.
+///
+/// * every declared extension type must be claimed (the kernel host claims
+///   none, so the kernel binary refuses an extension type at startup);
+/// * a host may not shadow an in-tree adapter type;
+/// * every contributed adapter must be declared, so routing, consumers and the
+///   untrusted set have a configured name to hang on.
+fn claim_host_channels(
+    superagent: Option<&crate::config::SuperAgentConfig>,
+    contribution: crate::host::ChannelContribution,
+) -> Result<HostChannels, ServeError> {
+    let Some(sa) = superagent else {
+        if contribution.adapters.is_empty() {
+            return Ok(HostChannels::default());
+        }
+        return Err(ServeError::Assembly(
+            "the extension host contributes channels but the config has no `superagent:` section (channels are a super-agent bundle capability)".into(),
+        ));
+    };
+    for (name, channel) in &sa.channels {
+        let extension_type =
+            !crate::config::KNOWN_CHANNEL_TYPES.contains(&channel.channel_type.as_str());
+        if contribution.adapters.contains_key(name) {
+            if !extension_type {
+                return Err(ServeError::Assembly(format!(
+                    "the extension host contributes channel `{name}`, which the config declares as in-tree type `{}` (a host may not shadow an in-tree adapter)",
+                    channel.channel_type
+                )));
+            }
+        } else if extension_type {
+            return Err(ServeError::Assembly(format!(
+                "superagent.channels `{name}` declares extension type `{}` but the extension host does not provide it (the kernel binary claims no extension channel types)",
+                channel.channel_type
+            )));
+        }
+    }
+    for name in contribution.adapters.keys() {
+        if !sa.channels.contains_key(name) {
+            return Err(ServeError::Assembly(format!(
+                "the extension host contributes channel `{name}` but `superagent.channels` does not declare it (a channel is configured before it is mounted)"
+            )));
+        }
+    }
+    Ok(HostChannels {
+        adapters: contribution.adapters,
+        trusted: contribution.trusted,
+        voice: contribution.voice,
+    })
+}
+
 impl Server {
     /// Full assembly from a config file (fail-closed on every step).
     pub async fn from_config_file(
@@ -319,6 +378,10 @@ impl Server {
             }
         }
         config.extension_tools = extension_tools;
+        // ADR-100: the host's channel adapters are claimed below, once the
+        // super-agent section is in hand (every contributed name must be
+        // declared there).
+        let host_channels = host.channels(&config)?;
 
         // The startup-order log for THIS assembly (test hook).
         let startup_order = crate::superagent::new_startup_order();
@@ -348,6 +411,7 @@ impl Server {
         // -- 2. plugin activation (ADR-004: static, compile-time) --------
         let policy = Arc::new(config.policy()?.table());
         let superagent_cfg = config.superagent.as_ref();
+        let host_channels = claim_host_channels(superagent_cfg, host_channels)?;
         let has_remote = !config.endpoints.is_empty() || config.workers.is_some();
 
         // the webhook receiver's env-only secret + limits (filled
@@ -823,7 +887,15 @@ impl Server {
             }
             // +: the configured list plus every lark-typed
             // channel (real channels are untrusted by default).
-            let untrusted_channels = sa.runtime_untrusted_set().map_err(ServeError::Config)?;
+            let mut untrusted_channels = sa.runtime_untrusted_set().map_err(ServeError::Config)?;
+            // ADR-100: an extension channel is untrusted unless the host
+            // asserts it trusted — inbound text from an out-of-tree transport
+            // is untrusted by default (prompt-injection hygiene).
+            for name in host_channels.adapters.keys() {
+                if !host_channels.trusted.contains(name) {
+                    untrusted_channels.insert(name.clone());
+                }
+            }
             let inbox = crate::superagent::EngineInbox::new();
             // (ADR-049) the class marker is per spawn: the default worker template's harness plus
             // each roster entry's own choice (a kian-loop child writes the historical `{}`).
@@ -961,10 +1033,22 @@ impl Server {
                         }
                         imessage_channels.insert(name.clone(), Arc::new(adapter));
                     }
-                    // Unknown types were rejected at parse time.
+                    // Extension types are claimed by the host at assembly
+                    // (ADR-100); config validation already refused a known
+                    // type's unknown keys.
                     _ => {}
                 }
             }
+            // ADR-100: contributed channels that opted into voice ride the
+            // same edge as the in-tree ones (ADR-067); a name without an
+            // assembled media edge keeps its exact bytes (the plugin warns).
+            voice_channels.extend(
+                host_channels
+                    .voice
+                    .iter()
+                    .filter(|name| host_channels.adapters.contains_key(*name))
+                    .cloned(),
+            );
 
             // a webhook-**receiving** github channel configures the
             // webhook receiver route — and a configured route without
@@ -1118,6 +1202,7 @@ impl Server {
                 github_channels,
                 wechat_channels,
                 imessage_channels,
+                external_channels: host_channels.adapters,
                 timer_channels,
                 watchdog,
                 worker_gate,

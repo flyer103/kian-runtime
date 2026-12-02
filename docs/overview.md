@@ -170,6 +170,12 @@ contributes to it before the tool slot is built — installs it
 workspace is `kian-ext`, which hosts the client-side web tools through `extensions: web:`; the
 `kian` binary mounts none of them.
 
+An extension host can also contribute channel *transports*: a channel whose `type:` the kernel does
+not know is claimed at assembly over an opaque block, and the contributed adapter rides the same
+registry, subscription consumer, receipts and outbox as a built-in one, so transport code leaves
+the kernel while every channel semantic stays
+([ADR-100](../design/decisions/ADR-100-extension-channels.md)).
+
 A component can also leave while linking nothing kian: the macOS iMessage bridge is a standalone
 daemon behind a loopback HTTP ABI, so it moved to the same workspace as
 `kian-ext-imessage-bridge` without a seam or a wire change; the ABI contract stays in this repo

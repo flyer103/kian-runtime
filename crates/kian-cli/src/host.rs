@@ -13,12 +13,37 @@
 //! compiled. The asymmetry is deliberate (ADR-098): capability crates depend
 //! on `kian-abi` only; the host binary may depend on this crate.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use kian_core::seams::ToolProvider;
+use kian_core::seams::{ChannelAdapter, ToolProvider};
 
 use crate::config::ServeConfig;
 use crate::server::ServeError;
+
+/// The channels an out-of-tree host contributes to one assembly (ADR-100).
+///
+/// A contributed channel is registered into the same registry, consumer spawn
+/// and outbox the kernel's own adapters use: the adapter seam does not care
+/// whether the transport lives in this workspace. The kernel keeps every
+/// semantic that surrounds the adapter — admission, dedupe, inbox rows,
+/// receipts, routing, outbound shaping — because those are event-stream facts,
+/// not transport facts.
+#[derive(Default)]
+pub struct ChannelContribution {
+    /// Adapter by configured channel name. Every supplied name must be declared
+    /// in `superagent.channels` (fail-closed at assembly), and an in-tree
+    /// adapter type may not be shadowed.
+    pub adapters: BTreeMap<String, Arc<dyn ChannelAdapter>>,
+    /// Names the host asserts are trusted. Every contributed channel that is
+    /// not listed here is admitted with the untrusted provenance bit: an
+    /// extension's inbound text is untrusted by default.
+    pub trusted: BTreeSet<String>,
+    /// Names that opted into outbound voice (ADR-067). The kernel wraps the
+    /// contributed adapter behind the voice edge when a media edge is
+    /// assembled; a name without one keeps the adapter's exact bytes.
+    pub voice: BTreeSet<String>,
+}
 
 /// The out-of-tree contribution seam (ADR-098).
 ///
@@ -41,6 +66,18 @@ pub trait ExtensionHost: Send + Sync + 'static {
     fn tools(&self, config: &ServeConfig) -> Result<Vec<Arc<dyn ToolProvider>>, ServeError> {
         let _ = config;
         Ok(Vec::new())
+    }
+
+    /// Channel adapters mounted beside the kernel's local transports.
+    ///
+    /// The host reads each external channel's opaque section from
+    /// `superagent.channels.<name>.extension` (the map the kernel's config
+    /// parser captures for channel types it does not know) and builds the
+    /// adapter itself. Returning an empty contribution leaves the kernel's
+    /// assembled channel set byte-identical to the in-tree one.
+    fn channels(&self, config: &ServeConfig) -> Result<ChannelContribution, ServeError> {
+        let _ = config;
+        Ok(ChannelContribution::default())
     }
 }
 

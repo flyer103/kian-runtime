@@ -9,8 +9,9 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::{
     ConfigTuning, force_no_proxy, spawn_mock_provider, temp_dir, wait_for, write_config,
@@ -18,9 +19,12 @@ use common::{
 };
 use futures::future::BoxFuture;
 use kian_cli::config::ServeConfig;
-use kian_cli::host::ExtensionHost;
+use kian_cli::host::{ChannelContribution, ExtensionHost};
 use kian_cli::server::{ServeError, Server};
-use kian_core::seams::{ToolCall, ToolError, ToolProvider, ToolResult, ToolSchema};
+use kian_core::seams::{
+    ChannelAdapter, ChannelDelivery, ChannelError, ChannelEvent, SendReceipt, ToolCall, ToolError,
+    ToolProvider, ToolResult, ToolSchema,
+};
 
 const PROBE_TOOL: &str = "extension_probe_tool";
 
@@ -34,6 +38,34 @@ impl ExtensionHost for ProbeHost {
 
     fn tools(&self, _config: &ServeConfig) -> Result<Vec<Arc<dyn ToolProvider>>, ServeError> {
         Ok(vec![Arc::new(ProbeTools)])
+    }
+}
+
+/// A host that contributes one channel adapter of an unknown type (ADR-100).
+/// It contributes no tools, so a config with no `superagent:` section cannot
+/// honor it at all — assembly refuses rather than silently dropping the
+/// adapter.
+struct ProbeChannelHost {
+    subscribes: Arc<AtomicUsize>,
+}
+
+impl ExtensionHost for ProbeChannelHost {
+    fn name(&self) -> &str {
+        "probe-channel-host"
+    }
+
+    fn channels(&self, _config: &ServeConfig) -> Result<ChannelContribution, ServeError> {
+        let mut adapters: BTreeMap<String, Arc<dyn ChannelAdapter>> = BTreeMap::new();
+        adapters.insert(
+            PROBE_CHANNEL.into(),
+            Arc::new(ProbeChannel {
+                subscribes: Arc::clone(&self.subscribes),
+            }),
+        );
+        Ok(ChannelContribution {
+            adapters,
+            ..ChannelContribution::default()
+        })
     }
 }
 
@@ -175,5 +207,185 @@ async fn the_kernel_host_mounts_no_extension_tool() {
     assert!(
         !names.iter().any(|n| n == PROBE_TOOL),
         "the kernel host must not mount extension tools: {names:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// ADR-100: host-contributed channel adapters
+// ---------------------------------------------------------------------------
+
+const PROBE_CHANNEL: &str = "probe-channel";
+const PROBE_CHANNEL_TYPE: &str = "probe-transport";
+
+/// A channel adapter the host contributes. It never yields an event and
+/// acknowledges every delivery, so what these tests exercise is the
+/// assembly: the registry, the consumer spawn and the outbox plumbing.
+struct ProbeChannel {
+    subscribes: Arc<AtomicUsize>,
+}
+
+impl ChannelAdapter for ProbeChannel {
+    fn subscribe(&self) -> futures::stream::BoxStream<'static, ChannelEvent> {
+        // The kernel's consumer spawn subscribes to every mounted adapter; the
+        // counter is the observable that the host's adapter was mounted.
+        self.subscribes.fetch_add(1, Ordering::SeqCst);
+        Box::pin(futures::stream::empty())
+    }
+
+    fn send(&self, _out: ChannelDelivery) -> BoxFuture<'static, Result<SendReceipt, ChannelError>> {
+        Box::pin(async move {
+            Ok(SendReceipt {
+                message_id: "probe-receipt".into(),
+                ts_ms: 0,
+            })
+        })
+    }
+}
+
+/// A super-agent config with one in-tree channel, plus (when asked) one
+/// extension channel of a type the kernel does not know.
+fn write_channel_config(
+    dir: &std::path::Path,
+    provider_base: &str,
+    with_extension_channel: bool,
+) -> std::path::PathBuf {
+    let sqlite = dir.join("kian.sqlite");
+    let extension = if with_extension_channel {
+        "    probe-channel:\n      type: probe-transport\n      probe-transport:\n        coops: 2\n"
+    } else {
+        ""
+    };
+    let yaml = format!(
+        r#"listen: "127.0.0.1:7344"
+storage:
+  sqlite: "{sqlite}"
+agent:
+  id: default
+  model_slots:
+    main:
+      provider: mock
+      model: mock-model
+  tools: ["fs_read"]
+agents:
+  router:
+    id: router
+    version: 3
+    model_slots:
+      router:
+        provider: mock
+        model: mock-router
+    tools: ["spawn_worker", "reply", "deliver_structured"]
+  worker:
+    id: worker
+    version: 7
+    model_slots:
+      main:
+        provider: mock
+        model: mock-worker
+    tools: ["fs_read", "fs_write", "exec"]
+superagent:
+  router:
+    session_id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    agent: router
+    slot: router
+  worker:
+    agent: worker
+  subscriptions:
+    - channel: mock-im
+      match: always
+      route: router
+  channels:
+    mock-im:
+      type: mock-im
+{extension}providers:
+  mock:
+    base_url: "{provider_base}"
+    api_key_env: KIAN_E2E_API_KEY
+plugins: ["openai-compat", "local-tools", "superagent"]
+drain:
+  max_iterations: 8
+tools:
+  root: "{dir}"
+  exec_timeout_ms: 5000
+recovery:
+  budget:
+    tokens: 16
+    wall_clock_ms: 300000
+    retry_cost_tokens: 1
+  rules:
+    - class: unknown
+      action: fail
+"#,
+        sqlite = sqlite.display(),
+        dir = dir.display(),
+    );
+    let path = dir.join("kian.yaml");
+    std::fs::write(&path, yaml).expect("write channel config");
+    path
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_channel_adapter_claims_an_unknown_channel_type() {
+    force_no_proxy();
+    let dir = temp_dir("ext-host-channels");
+    let (provider_base, _mock) = spawn_mock_provider(0).await;
+    let path = write_channel_config(&dir, &provider_base, true);
+    let config = ServeConfig::load(&path).expect("config loads");
+    let channel = &config
+        .superagent
+        .as_ref()
+        .expect("superagent section")
+        .channels[PROBE_CHANNEL];
+    assert_eq!(channel.channel_type, PROBE_CHANNEL_TYPE);
+    let subscribes = Arc::new(AtomicUsize::new(0));
+    Server::from_config_with(
+        config,
+        Arc::new(ProbeChannelHost {
+            subscribes: Arc::clone(&subscribes),
+        }),
+    )
+    .await
+    .expect("assemble with a host that claims the extension channel");
+    assert!(
+        subscribes.load(Ordering::SeqCst) >= 1,
+        "the kernel never subscribed to the host's channel adapter"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_kernel_host_refuses_an_extension_channel_type() {
+    force_no_proxy();
+    let dir = temp_dir("ext-kernel-channels");
+    let (provider_base, _mock) = spawn_mock_provider(0).await;
+    let path = write_channel_config(&dir, &provider_base, true);
+    let err = match Server::from_config_file(&path).await {
+        Ok(_) => panic!("the kernel host must refuse an extension channel type"),
+        Err(err) => err,
+    };
+    let text = err.to_string();
+    assert!(
+        text.contains(PROBE_CHANNEL) && text.contains("does not provide"),
+        "unexpected assembly error: {text}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_channel_must_be_declared_in_the_config() {
+    force_no_proxy();
+    let dir = temp_dir("ext-undeclared-channel");
+    let (provider_base, _mock) = spawn_mock_provider(0).await;
+    let path = write_channel_config(&dir, &provider_base, false);
+    let config = ServeConfig::load(&path).expect("config loads");
+    let host = ProbeChannelHost {
+        subscribes: Arc::new(AtomicUsize::new(0)),
+    };
+    let err = match Server::from_config_with(config, Arc::new(host)).await {
+        Ok(_) => panic!("an undeclared host channel must be refused"),
+        Err(err) => err,
+    };
+    let text = err.to_string();
+    assert!(
+        text.contains(PROBE_CHANNEL) && text.contains("does not declare it"),
+        "unexpected assembly error: {text}"
     );
 }
