@@ -2196,10 +2196,18 @@ conductor adapters, the publish tool and the bundle operator verbs) and its boot
 fixtures (`kian-testkit`) live in the `kian-ext` workspace
 ([ADR-123](decisions/ADR-123-reference-bundle-leaves-the-kernel-repo.md)). `kian-ext-host` links
 them and serves the bundle; the in-tree `kian` binary links no bundle and refuses a
-`superagent:` config, so the kernel workspace compiles no bundle policy. The kernel keeps every
+`superagent:` config, so the kernel workspace compiles no bundle assembly. The kernel keeps every
 durable semantic and every seam: the schedule/firing tables and cursor, the inbox, channel
 admission/dedupe/receipts/outbox/routing, the job read planes, `BundleAssembly`/`BundleRuntime`,
 `JobBundlePolicy` and the `superagent:` grammar.
+
+**Why the super-agent policy library stays.** The kernel workspace still carries
+`kian-superagent` — the Router/Worker loop, subscriptions, the channel registry and the job/worker
+policy the frozen read planes compile against — while the *served* binary stays bundle-free. Moving
+it would first need the `superagent:` grammar to become an opaque host-owned block, the eight port
+traits it declares to move into `kian-core::seams`, and the assembly glue out of `kian-cli`; until
+then extraction only relocates the library and leaves the read planes behind
+([ADR-124](decisions/ADR-124-superagent-policy-stays-in-the-kernel-repo.md)).
 
 | kian-cron | Wall-clock scheduling core (CRON-MODEL, ADR-034): five-field grammar and aliases, IANA zone resolution, DST gap/overlap-aware next-fire math, and misfire/coalescing plans. Pure — no I/O, no clock read, no store; the reference bundle owns the loop (ADR-115) | `CronExpr`, `next_fire_after`, `misfire::plan` |
 | kian-testkit | Test-only e2e fixtures (`publish = false`): the scripted mock openai-compat provider, the `kian.yaml` writer with its drain/lease tuning knobs and the `NO_PROXY`/key bootstrap. Its `assemble`/`assemble_file` boot the kernel host exactly as the `kian` binary does; it depends on the assembly library and never enters the product graph | `MockProvider`, `spawn_scripted_provider`, `write_config_with`, `assemble` |

@@ -728,6 +728,8 @@ binary mounts none of them.
 
 The reference bundle followed the same rule: `kian-bundle` and the end-to-end suites that boot it live in the `kian-ext` workspace, the kernel binary links no bundle and refuses a `superagent:` config, and `kian-ext-host` serves the bundle and its operator verbs ([ADR-123](../design/decisions/ADR-123-reference-bundle-leaves-the-kernel-repo.md)).
 
+The super-agent policy library itself (`kian-superagent`) stays in this repository: the kernel *binary* is what is bundle-free, while the frozen read planes and the port traits the kernel implements compile against that library. Extraction would first need the `superagent:` grammar to become host-owned, the eight port traits to move into `kian-core::seams`, and the assembly glue out of `kian-cli` ([ADR-124](../design/decisions/ADR-124-superagent-policy-stays-in-the-kernel-repo.md)).
+
 | Phase | Module | Contents | Status |
 |-------|--------|----------|--------|
 | P1 | kian-cli | `ExtensionHost` composition-root seam (`Server::from_config_with`); a host's tool providers folded into the single provider slot and into the runtime-only mounted list; one opaque `extensions:` config map; `KernelHost` as the default | landed |

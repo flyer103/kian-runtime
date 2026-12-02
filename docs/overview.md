@@ -186,6 +186,10 @@ them and publishes those verbs, while the in-tree `kian` binary compiles no bund
 `superagent:` config instead of assembling one
 ([ADR-123](../design/decisions/ADR-123-reference-bundle-leaves-the-kernel-repo.md)).
 
+The super-agent policy library (`kian-superagent`) itself stays in this repository: it is not
+served by the kernel binary, but the frozen read planes and the port traits the kernel implements
+compile against it ([ADR-124](../design/decisions/ADR-124-superagent-policy-stays-in-the-kernel-repo.md)).
+
 An extension host can also contribute channel *transports*: a channel whose `type:` the kernel does
 not know is claimed at assembly over an opaque block, and the contributed adapter rides the same
 registry, subscription consumer, receipts and outbox as a built-in one, so transport code leaves

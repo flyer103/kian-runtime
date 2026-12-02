@@ -1,8 +1,9 @@
 //! L2: the extension-host seam (ADR-098) stays in the kernel.
 //!
-//! The kernel binary is assembled with [`KernelHost`]: its tool list and its
-//! refusal of an extension-only channel are observable here. The reference
-//! bundle host and every bundle-composing test live out of tree (ADR-123).
+//! The kernel binary is assembled with [`KernelHost`]: its tool list, its
+//! refusal of an extension-only channel and its refusal of a `superagent:`
+//! config no host assembles are observable here. The reference bundle host and
+//! every bundle-composing test live out of tree (ADR-123).
 //!
 //! Runs with `NO_PROXY=127.0.0.1,localhost` (AGENTS.md gotcha).
 
@@ -351,6 +352,27 @@ async fn a_host_channel_must_be_declared_in_the_config() {
     let text = err.to_string();
     assert!(
         text.contains(PROBE_CHANNEL) && text.contains("does not declare it"),
+        "unexpected assembly error: {text}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// ADR-114 / ADR-123: the kernel binary assembles no bundle
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_superagent_config_without_a_bundle_host_is_refused() {
+    force_no_proxy();
+    let dir = temp_dir("ext-kernel-superagent");
+    let (provider_base, _mock) = spawn_mock_provider(0).await;
+    let path = write_channel_config(&dir, &provider_base, false);
+    let err = match Server::from_config_file(&path).await {
+        Ok(_) => panic!("the kernel host must refuse a superagent: config"),
+        Err(err) => err,
+    };
+    let text = err.to_string();
+    assert!(
+        text.contains("supplies no bundle assembly"),
         "unexpected assembly error: {text}"
     );
 }
