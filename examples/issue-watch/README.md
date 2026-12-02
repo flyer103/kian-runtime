@@ -15,11 +15,20 @@ GitHub poll ──► admission classes ──► Router (resident session)
 
 ## Run it
 
+The bundle and the GitHub transport are out of tree: this `kian.yaml` declares `superagent:` and a
+`github:` channel, so `kian-ext-host` assembles it and the kernel binary refuses that config.
+Build the host from the [kian-ext](https://github.com/flyer103/kian-ext) workspace once:
+
+```bash
+# in the kian-ext checkout, once:
+cargo build --release -p kian-ext-host
+```
+
 ```bash
 export DEEPSEEK_API_KEY=...                       # the model slot
 export KIAN_GITHUB_TOKEN="$(gh auth token)"       # poll + send
 
-kian serve --config kian.yaml                     # terminal 1
+kian-ext-host serve --config kian.yaml            # terminal 1
 ./run.sh                                          # terminal 2: submit the charter, follow the stream
 ```
 

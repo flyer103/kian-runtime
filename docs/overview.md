@@ -181,7 +181,8 @@ tools through `ExtensionHost::media`
 
 The reference bundle followed the same rule: `kian-bundle` (the `BundleHost` assembly, the
 cron and job policy loops, the conductor adapters, the publish tool and the bundle operator
-verbs) and its bootstrap fixtures (`kian-testkit`) live in `kian-ext`; `kian-ext-host` links
+verbs) and its bootstrap fixtures (`kian-testkit`) live in
+[`kian-ext`](https://github.com/flyer103/kian-ext); `kian-ext-host` links
 them and publishes those verbs, while the in-tree `kian` binary compiles no bundle and refuses a
 `superagent:` config instead of assembling one
 ([ADR-123](../design/decisions/ADR-123-reference-bundle-leaves-the-kernel-repo.md)).
