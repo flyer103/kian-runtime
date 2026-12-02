@@ -5,6 +5,10 @@
 //! execution, placement or settlement, and losing it loses no fact: a cold
 //! read discovers every run from the bounded global admitted-input read,
 //! then folds each run's own stream when it exists.
+//!
+//! The same module is the job-status read plane of the serving surfaces
+//! (API-CONTRACT §5.5): one renderer, so the CLI and the wire can never
+//! disagree about a view.
 
 use std::collections::BTreeMap;
 
@@ -12,9 +16,9 @@ use kian_core::model::SessionId;
 use kian_store::EventStore;
 use kian_superagent::job::plan;
 use kian_superagent::job::status::{self, JobMarker, RunStatus};
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use crate::cost::{self, JobCostProjection};
+use crate::cost::{self, JobCost, JobCostProjection};
 use crate::pricing::PriceBook;
 
 /// The largest admitted-event slice one cold index rebuild reads. The store
@@ -36,7 +40,7 @@ pub struct RunIndexEntry {
 /// One status read, including the exact committed-prefix version and the
 /// same view/cost objects the CLI renders.
 #[derive(Debug, Clone)]
-pub(crate) struct JobStatusRead {
+pub struct JobStatusRead {
     pub version: u64,
     pub view: status::RunView,
     pub cost: JobCostProjection,
@@ -45,22 +49,111 @@ pub(crate) struct JobStatusRead {
 impl JobStatusRead {
     /// The serving envelope (ADR-088): `{"version","view"}`. The view is
     /// assembled by the CLI's one renderer, never a second wire model.
-    pub(crate) fn envelope_json(&self) -> Value {
+    pub fn envelope_json(&self) -> Value {
         serde_json::json!({
             "version": self.version,
-            "view": super::view_json(&self.view, &self.cost),
+            "view": view_json(&self.view, &self.cost),
         })
     }
 
     /// A pending admission has no stream event yet.
-    pub(crate) fn pending(&self) -> bool {
+    pub fn pending(&self) -> bool {
         self.version == 0
     }
 }
 
+pub fn view_json(view: &status::RunView, cost: &JobCostProjection) -> Value {
+    let mut object = serde_json::Map::new();
+    object.insert("run_id".into(), json!(view.run_id));
+    object.insert("job_id".into(), json!(view.job_id));
+    object.insert("slot".into(), json!(view.slot));
+    object.insert("trigger".into(), json!(view.trigger));
+    if let Some(source) = &view.plan_source {
+        object.insert("plan_source".into(), json!(source));
+    }
+    if let Some(author) = &view.plan_author {
+        object.insert("plan_author".into(), json!(author));
+    }
+    object.insert("plan_digest".into(), json!(view.plan_digest));
+    object.insert("status".into(), json!(view.status.as_str()));
+    object.insert("status_basis".into(), json!(view.status_basis.as_str()));
+    object.insert("reason".into(), json!(view.reason));
+    object.insert(
+        "outcome".into(),
+        json!(view.outcome.as_ref().map(|outcome| outcome.as_str())),
+    );
+    object.insert("started_ms".into(), json!(view.started_ms));
+    object.insert("ended_ms".into(), json!(view.ended_ms));
+    object.insert("cost".into(), job_cost_json(&cost.run));
+    object.insert(
+        "steps".into(),
+        json!(
+            view.steps
+                .iter()
+                .map(|step| {
+                    let step_cost = &cost.steps[&step.id];
+                    json!({
+                        "id": step.id,
+                        "action": step.action,
+                        "state": step.state.as_str(),
+                        "next_due_ms": step.next_due_ms,
+                        "gate": step.gate,
+                        "checks": step.checks,
+                        "cost": job_cost_json(step_cost),
+                        "attempts": step.attempts.iter().map(|attempt| {
+                            let key = (step.id.clone(), attempt.attempt);
+                            json!({
+                                "attempt": attempt.attempt,
+                                "worker": attempt.worker,
+                                "started_ms": attempt.started_ms,
+                                "ended_ms": attempt.ended_ms,
+                                "outcome": attempt.outcome.as_ref().map(|outcome| outcome.as_str()),
+                                "gate": attempt.gate,
+                                "checks": attempt.checks,
+                                "cost": job_cost_json(&cost.attempts[&key]),
+                            })
+                        }).collect::<Vec<Value>>(),
+                    })
+                })
+                .collect::<Vec<Value>>()
+        ),
+    );
+    json!(object)
+}
+
+pub fn job_cost_json(cost: &JobCost) -> Value {
+    json!({
+        "basis": cost.basis,
+        "state": cost.state,
+        "as_of_ms": cost.as_of_ms,
+        "tokens": {
+            "input_tokens": cost.tokens.input_tokens,
+            "output_tokens": cost.tokens.output_tokens,
+            "cache_read_input_tokens": cost.tokens.cache_read_input_tokens,
+            "cache_miss_input_tokens": cost.tokens.cache_miss_input_tokens,
+            "cache_creation_input_tokens": cost.tokens.cache_creation_input_tokens,
+        },
+        "requests": {
+            "total": cost.requests.total,
+            "with_usage": cost.requests.with_usage,
+            "usage_unknown": cost.requests.usage_unknown,
+            "unpriced": cost.requests.unpriced,
+            "priced": cost.requests.priced,
+        },
+        "coverage": {
+            "usage": cost.coverage.usage,
+            "pricing": cost.coverage.pricing,
+        },
+        "priced_subtotal_micros": cost.priced_subtotal_micros,
+        "estimated_cost_micros": cost.estimated_cost_micros,
+        "currency": &cost.currency,
+        "price_book_available": cost.price_book_available,
+    })
+}
+
 /// Why one exact run could not be served.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum JobStatusReadError {
+pub enum JobStatusReadError {
     InvalidParams,
     Unknown { run: String },
     Archived { run: String },
@@ -102,7 +195,7 @@ fn marker_identity_error(run: &str, marker: &JobMarker, job: &str, slot: &str) -
 /// Read one job run from its exact derived session. This is the one
 /// assembly used by the CLI and the serving surfaces: committed stream
 /// prefix, pending-row fallback and the job-scoped cost projection.
-pub(crate) async fn read_status(
+pub async fn read_status(
     store: &EventStore,
     run: &str,
     price_book: Option<&PriceBook>,

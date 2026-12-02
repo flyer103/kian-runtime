@@ -18,10 +18,7 @@ use kian_store::EventStore;
 use kian_superagent::job::{outcome::RunOutcome, plan, status};
 use serde_json::{Value, json};
 
-use crate::cost::{JobCost, JobCostProjection};
-
-#[path = "job_status.rs"]
-pub(crate) mod job_status;
+use crate::job_status::{self, view_json};
 
 /// The cancel row's content. The conductor treats a promoted row whose
 /// content is this word as a cancel request (§5.4); any other message is an
@@ -741,95 +738,6 @@ fn unknown_job(catalog: &crate::job_config::JobCatalog, target: &str) -> String 
             declared.join(", ")
         }
     )
-}
-
-fn view_json(view: &status::RunView, cost: &JobCostProjection) -> Value {
-    let mut object = serde_json::Map::new();
-    object.insert("run_id".into(), json!(view.run_id));
-    object.insert("job_id".into(), json!(view.job_id));
-    object.insert("slot".into(), json!(view.slot));
-    object.insert("trigger".into(), json!(view.trigger));
-    if let Some(source) = &view.plan_source {
-        object.insert("plan_source".into(), json!(source));
-    }
-    if let Some(author) = &view.plan_author {
-        object.insert("plan_author".into(), json!(author));
-    }
-    object.insert("plan_digest".into(), json!(view.plan_digest));
-    object.insert("status".into(), json!(view.status.as_str()));
-    object.insert("status_basis".into(), json!(view.status_basis.as_str()));
-    object.insert("reason".into(), json!(view.reason));
-    object.insert(
-        "outcome".into(),
-        json!(view.outcome.as_ref().map(|outcome| outcome.as_str())),
-    );
-    object.insert("started_ms".into(), json!(view.started_ms));
-    object.insert("ended_ms".into(), json!(view.ended_ms));
-    object.insert("cost".into(), job_cost_json(&cost.run));
-    object.insert(
-        "steps".into(),
-        json!(
-            view.steps
-                .iter()
-                .map(|step| {
-                    let step_cost = &cost.steps[&step.id];
-                    json!({
-                        "id": step.id,
-                        "action": step.action,
-                        "state": step.state.as_str(),
-                        "next_due_ms": step.next_due_ms,
-                        "gate": step.gate,
-                        "checks": step.checks,
-                        "cost": job_cost_json(step_cost),
-                        "attempts": step.attempts.iter().map(|attempt| {
-                            let key = (step.id.clone(), attempt.attempt);
-                            json!({
-                                "attempt": attempt.attempt,
-                                "worker": attempt.worker,
-                                "started_ms": attempt.started_ms,
-                                "ended_ms": attempt.ended_ms,
-                                "outcome": attempt.outcome.as_ref().map(|outcome| outcome.as_str()),
-                                "gate": attempt.gate,
-                                "checks": attempt.checks,
-                                "cost": job_cost_json(&cost.attempts[&key]),
-                            })
-                        }).collect::<Vec<Value>>(),
-                    })
-                })
-                .collect::<Vec<Value>>()
-        ),
-    );
-    json!(object)
-}
-
-fn job_cost_json(cost: &JobCost) -> Value {
-    json!({
-        "basis": cost.basis,
-        "state": cost.state,
-        "as_of_ms": cost.as_of_ms,
-        "tokens": {
-            "input_tokens": cost.tokens.input_tokens,
-            "output_tokens": cost.tokens.output_tokens,
-            "cache_read_input_tokens": cost.tokens.cache_read_input_tokens,
-            "cache_miss_input_tokens": cost.tokens.cache_miss_input_tokens,
-            "cache_creation_input_tokens": cost.tokens.cache_creation_input_tokens,
-        },
-        "requests": {
-            "total": cost.requests.total,
-            "with_usage": cost.requests.with_usage,
-            "usage_unknown": cost.requests.usage_unknown,
-            "unpriced": cost.requests.unpriced,
-            "priced": cost.requests.priced,
-        },
-        "coverage": {
-            "usage": cost.coverage.usage,
-            "pricing": cost.coverage.pricing,
-        },
-        "priced_subtotal_micros": cost.priced_subtotal_micros,
-        "estimated_cost_micros": cost.estimated_cost_micros,
-        "currency": &cost.currency,
-        "price_book_available": cost.price_book_available,
-    })
 }
 
 #[allow(clippy::too_many_arguments)]

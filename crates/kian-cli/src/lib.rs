@@ -72,6 +72,7 @@ pub mod host;
 pub mod job_cli;
 pub mod job_config;
 pub mod job_runtime;
+pub mod job_status;
 pub mod media_edge;
 pub mod media_wire;
 pub mod memory;

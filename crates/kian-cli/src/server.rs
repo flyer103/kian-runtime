@@ -2086,26 +2086,25 @@ impl ControlPlane for Server {
         let store = self.store.clone();
         let price_book = self.job_price_book.clone();
         Box::pin(async move {
-            crate::job_cli::job_status::read_status(&store, &run, price_book.as_ref())
+            crate::job_status::read_status(&store, &run, price_book.as_ref())
                 .await
                 .map(|read| read.envelope_json())
                 .map_err(|error| match error {
-                    crate::job_cli::job_status::JobStatusReadError::InvalidParams => {
+                    crate::job_status::JobStatusReadError::InvalidParams => {
                         JobStatusError::InvalidParams
                     }
-                    crate::job_cli::job_status::JobStatusReadError::Unknown { run } => {
+                    crate::job_status::JobStatusReadError::Unknown { run } => {
                         JobStatusError::Unknown { run }
                     }
-                    crate::job_cli::job_status::JobStatusReadError::Archived { run } => {
+                    crate::job_status::JobStatusReadError::Archived { run } => {
                         JobStatusError::Archived { run }
                     }
-                    crate::job_cli::job_status::JobStatusReadError::InvalidMarker {
-                        run,
-                        detail,
-                    } => JobStatusError::Internal(format!(
-                        "run {run}: invalid frozen job marker: {detail}"
-                    )),
-                    crate::job_cli::job_status::JobStatusReadError::Internal(detail) => {
+                    crate::job_status::JobStatusReadError::InvalidMarker { run, detail } => {
+                        JobStatusError::Internal(format!(
+                            "run {run}: invalid frozen job marker: {detail}"
+                        ))
+                    }
+                    crate::job_status::JobStatusReadError::Internal(detail) => {
                         JobStatusError::Internal(detail)
                     }
                 })
