@@ -9,6 +9,7 @@
 pub mod assembly;
 pub mod cron;
 mod harness;
+pub mod job_policy;
 
 use futures::future::BoxFuture;
 

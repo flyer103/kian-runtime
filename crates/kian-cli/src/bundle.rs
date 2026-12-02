@@ -129,6 +129,55 @@ pub struct BundleServerFields {
     )>,
 }
 
+/// The handles a bundle's job policy borrows while building its conductor.
+///
+/// The kernel keeps the assembly edge (the one spawner, the mounted channel
+/// registry, the worker directory) and lends it to the policy for the
+/// duration of [`JobBundlePolicy::wire`]; the returned [`JobWiring`] owns
+/// everything it keeps.
+pub struct JobWiringInput<'a> {
+    /// The one spawner job runs dispatch their steps through.
+    pub spawner: &'a Arc<kian_superagent::WorkerSpawner>,
+    /// The mounted channel registry the conductor delivers through.
+    pub channels: &'a kian_superagent::ChannelRegistry,
+    /// The process worker catalogue, when the assembly has one.
+    pub directory: Option<Arc<dyn kian_superagent::WorkerDirectoryPort>>,
+}
+
+/// What a bundle's job policy contributes to one mounted driver.
+pub struct JobWiring {
+    /// The conductor to mount; `None` keeps the honest unmounted path.
+    pub job_side: Option<kian_superagent::job::conduct::JobLoopDriver<DrainCtx>>,
+}
+
+/// The kernel-owned job policy seam (ADR-117).
+///
+/// JOB-MODEL §5.3, §9.2 and §13 make the conductor, its ports and the
+/// trigger coordinator policy rather than kernel semantics: a run is an
+/// ordinary session and every port is an adapter over a kernel seam. A bundle
+/// contributes that policy through this trait, so the kernel assembly mounts
+/// the conductor without constructing one.
+///
+/// An absent policy is not an error: a job-marked stream then settles through
+/// the honest unmounted path, exactly as a deployment with no job catalogue
+/// does today.
+pub trait JobBundlePolicy: Send + Sync + 'static {
+    /// Build the conductor over the handles the kernel lends at apply time.
+    fn wire(&self, input: JobWiringInput<'_>) -> JobWiring;
+
+    /// Install the boot-resolved job catalogue into the policy's alert and
+    /// trigger ports (the first installation wins, as before).
+    fn install_catalog(&self, catalog: Arc<crate::job_config::JobCatalog>);
+
+    /// The channel-event observer a declared job trigger needs, when the
+    /// policy drives one.
+    fn channel_observer(&self) -> Option<Arc<dyn kian_superagent::ChannelEventObserver>>;
+
+    /// Reconcile the trigger cursors once the inbox rebuild has settled and
+    /// arm whatever polling that reconciliation gates.
+    fn initialize<'a>(&'a self) -> BoxFuture<'a, Result<(), String>>;
+}
+
 /// What the kernel lends a bundle after the engine exists (ADR-112).
 ///
 /// The bundle's `start` returns the [`BundleRuntime`] the kernel erases into

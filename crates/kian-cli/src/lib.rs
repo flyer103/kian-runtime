@@ -85,7 +85,7 @@ pub mod rotation;
 pub mod self_evidence;
 pub mod self_inspect;
 pub mod self_verify;
-mod selfdev_publish;
+pub mod selfdev_publish;
 mod selfdev_tool;
 pub mod server;
 pub mod sidecars;

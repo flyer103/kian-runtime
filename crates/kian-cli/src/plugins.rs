@@ -687,6 +687,11 @@ pub struct SuperAgentPlugin {
     /// The converted admission-class table (config, fail-closed;
     /// empty = today's behavior).
     pub classes: kian_superagent::AdmissionClassTable,
+    /// The bundle-contributed job policy (ADR-117): the conductor, its ports
+    /// and the trigger coordinator are policy, so the kernel only mounts what
+    /// this policy wires. `None` = no policy contributed; a job-marked stream
+    /// then settles through the honest unmounted path.
+    pub job_policy: Option<Arc<dyn crate::bundle::JobBundlePolicy>>,
     /// Declared channel types and targets used by the shared plan-admission
     /// primitive for V16 context validation.
     pub job_channels: BTreeMap<String, crate::config::ChannelConfig>,
@@ -932,14 +937,6 @@ impl SuperAgentPlugin {
             resident_inbox,
         );
 
-        let job_alerts = crate::job_runtime::JobAlertPort::new(
-            Arc::clone(&self.inbox) as Arc<dyn kian_superagent::InboxWriter>
-        );
-        let job_triggers = crate::job_runtime::JobTriggerAssembly::new(
-            self.event_store.clone(),
-            Arc::clone(&self.inbox) as Arc<dyn kian_superagent::InboxWriter>,
-            self.job_channels.clone(),
-        );
         let directory: Arc<dyn kian_superagent::WorkerDirectoryPort> = match &remote {
             Some(remote) => crate::superagent::StoreWorkerDirectory::new(
                 Arc::clone(&remote.backend),
@@ -957,49 +954,23 @@ impl SuperAgentPlugin {
             ),
             None => Arc::new(crate::job_runtime::EmptyDirectory),
         };
-        let publish: Arc<dyn kian_superagent::job::conduct::PublishPort> = match &self
-            .selfdev_publish
-        {
-            Some(publish) => Arc::new(crate::selfdev_publish::GitPublishPort::from_config(publish)),
-            None => Arc::new(kian_superagent::job::conduct::UnconfiguredPublish),
-        };
-        let job_child_cancel = crate::job_runtime::JobChildCancelPort::new(
-            Arc::clone(&self.inbox) as Arc<dyn kian_superagent::job::inbox::InboxWriter>,
-            Arc::clone(&self.inbox) as Arc<dyn kian_superagent::InboxWriter>,
-            crate::superagent::StoreWorkerStreams::new(self.event_store.clone()),
-        );
-        let mut job_deps = kian_superagent::job::conduct::JobDeps::new(
-            crate::superagent::StoreWorkerStreams::new(self.event_store.clone()),
-            Arc::clone(&spawner),
-            Arc::clone(&directory),
-            crate::job_runtime::deliver_port(&channels),
-            Arc::clone(&job_alerts) as Arc<dyn kian_superagent::job::conduct::AlertPort>,
-            Arc::new(crate::job_runtime::JobClock::new(Arc::new(
-                kian_orchestrator::SystemClock,
-            ))),
-        )
-        .with_publish(publish)
-        .with_child_cancel(job_child_cancel)
-        .with_run_lookup(Arc::new(crate::job_runtime::StoreRunLookupPort::new(
-            self.event_store.clone(),
-        )));
-        if let Some(store) = self.artifact_store.as_ref() {
-            job_deps = job_deps.with_artifact_blobs(Arc::new(
-                crate::artifacts::StoreArtifactBlobPort::new(Arc::clone(store)),
-            ));
-        }
-        let job_deps = Arc::new(job_deps);
+        let job_wiring = self.job_policy.as_ref().map(|policy| {
+            policy.wire(crate::bundle::JobWiringInput {
+                spawner: &spawner,
+                channels: &channels,
+                directory: Some(Arc::clone(&directory)),
+            })
+        });
         let mut driver = crate::superagent::SuperAgentDriver::new(
             Arc::clone(&parent),
             self.worker_agent.version,
             unused_router_side,
             worker_side,
             default_loop,
-        )
-        .with_job_runs(kian_superagent::job::conduct::JobLoopDriver::new(
-            crate::job_runtime::run_port_for_ctx(),
-            job_deps,
-        ));
+        );
+        if let Some(job_side) = job_wiring.and_then(|wiring| wiring.job_side) {
+            driver = driver.with_job_runs(job_side);
+        }
         if let Some(remote) = &remote {
             let side_backend = Arc::clone(&remote.backend);
             let side_registry = registry.clone();
@@ -1123,14 +1094,10 @@ impl SuperAgentPlugin {
             driver: Arc::new(driver),
             inbox: self.inbox,
             spawner,
-            job_alerts,
             remote,
             exec_watchdog: std::sync::OnceLock::new(),
         });
-        let trigger_disposer =
-            ctx.provide::<crate::job_runtime::JobTriggerAssembly>(job_triggers)?;
-        let services_disposer = ctx.provide::<crate::superagent::JobOnlyServices>(services)?;
-        Ok(trigger_disposer.extend(services_disposer))
+        ctx.provide::<crate::superagent::JobOnlyServices>(services)
     }
 }
 
@@ -1310,11 +1277,6 @@ impl Plugin for SuperAgentPlugin {
             ),
         );
         install_worker_binding_admission(&spawner, &self.event_store, remote.as_deref());
-        let job_triggers = crate::job_runtime::JobTriggerAssembly::new(
-            self.event_store.clone(),
-            Arc::clone(&self.inbox) as Arc<dyn kian_superagent::InboxWriter>,
-            self.job_channels.clone(),
-        );
         let mut channels = kian_superagent::ChannelRegistry::new();
         let mut adapters = Vec::with_capacity(
             self.mock_channels.len()
@@ -2258,56 +2220,21 @@ impl Plugin for SuperAgentPlugin {
                     .expect("the watchdog side is built exactly when the profile is present"),
             );
         }
-        // (JOB-MODEL §5.3, §9.2, §13.1, §13.3) the job conductor: it spawns
-        // its own run's steps through the one spawner, places them against
-        // this process's worker catalog, delivers through the mounted channel
-        // registry and admits alerts through the mounted inbox. The catalogue
-        // it alerts against is resolved after this assembly, so the port
-        // starts unmounted and is installed at boot.
-        let job_alerts = crate::job_runtime::JobAlertPort::new(
-            Arc::clone(&self.inbox) as Arc<dyn kian_superagent::InboxWriter>
-        );
-        let job_directory: Arc<dyn kian_superagent::WorkerDirectoryPort> =
-            match directory_for_sides.clone() {
-                Some(directory) => directory,
-                None => Arc::new(crate::job_runtime::EmptyDirectory),
-            };
-        let job_publish: Arc<dyn kian_superagent::job::conduct::PublishPort> = match &self
-            .selfdev_publish
-        {
-            Some(publish) => Arc::new(crate::selfdev_publish::GitPublishPort::from_config(publish)),
-            None => Arc::new(kian_superagent::job::conduct::UnconfiguredPublish),
-        };
-        let job_child_cancel = crate::job_runtime::JobChildCancelPort::new(
-            Arc::clone(&self.inbox) as Arc<dyn kian_superagent::job::inbox::InboxWriter>,
-            Arc::clone(&self.inbox) as Arc<dyn kian_superagent::InboxWriter>,
-            crate::superagent::StoreWorkerStreams::new(self.event_store.clone()),
-        );
-        let mut job_deps = kian_superagent::job::conduct::JobDeps::new(
-            crate::superagent::StoreWorkerStreams::new(self.event_store.clone()),
-            Arc::clone(&spawner),
-            job_directory,
-            crate::job_runtime::deliver_port(&channels),
-            Arc::clone(&job_alerts) as Arc<dyn kian_superagent::job::conduct::AlertPort>,
-            Arc::new(crate::job_runtime::JobClock::new(Arc::new(
-                kian_orchestrator::SystemClock,
-            ))),
-        )
-        .with_publish(job_publish)
-        .with_child_cancel(job_child_cancel)
-        .with_run_lookup(Arc::new(crate::job_runtime::StoreRunLookupPort::new(
-            self.event_store.clone(),
-        )));
-        if let Some(store) = self.artifact_store.as_ref() {
-            job_deps = job_deps.with_artifact_blobs(Arc::new(
-                crate::artifacts::StoreArtifactBlobPort::new(Arc::clone(store)),
-            ));
+        // (JOB-MODEL §5.3, §9.2, §13.1, §13.3, ADR-117) the conductor is the
+        // bundle's policy: it is wired over the one spawner, this process's
+        // worker catalogue and the mounted channel registry, and the kernel
+        // only mounts the result. A host that contributes no policy mounts no
+        // conductor, so a job-marked stream settles honestly instead.
+        let job_wiring = self.job_policy.as_ref().map(|policy| {
+            policy.wire(crate::bundle::JobWiringInput {
+                spawner: &spawner,
+                channels: &channels,
+                directory: directory_for_sides.clone(),
+            })
+        });
+        if let Some(job_side) = job_wiring.and_then(|wiring| wiring.job_side) {
+            driver = driver.with_job_runs(job_side);
         }
-        let job_deps = Arc::new(job_deps);
-        driver = driver.with_job_runs(kian_superagent::job::conduct::JobLoopDriver::new(
-            crate::job_runtime::run_port_for_ctx(),
-            job_deps,
-        ));
         // (R12, S1/S2): the lazy side factory + static order + the
         // refusing factory + the directory port ride the driver —
         // with none installed (zero endpoints and no workers:) the
@@ -2360,10 +2287,13 @@ impl Plugin for SuperAgentPlugin {
         // (ADR-094) channel-event triggers observe class-admitted events
         // through the subscription service, independently of the ordinary
         // route; as a job surface they only need the coordinator.
-        if !self.job_trigger_channels.is_empty() {
-            subscriptions = subscriptions
-                .with_channel_observer(Arc::clone(job_triggers.coordinator())
-                    as Arc<dyn kian_superagent::ChannelEventObserver>);
+        if !self.job_trigger_channels.is_empty()
+            && let Some(observer) = self
+                .job_policy
+                .as_ref()
+                .and_then(|policy| policy.channel_observer())
+        {
+            subscriptions = subscriptions.with_channel_observer(observer);
         }
         let subscriptions = Arc::new(subscriptions);
         let subscription_metrics = Arc::new(crate::superagent::SubscriptionMetrics::default());
@@ -2406,12 +2336,8 @@ impl Plugin for SuperAgentPlugin {
             recall: recall_port,
             timers: self.timer_channels,
             watchdog: self.watchdog.clone(),
-            job_alerts,
         });
-        let trigger_disposer =
-            ctx.provide::<crate::job_runtime::JobTriggerAssembly>(job_triggers)?;
-        let services_disposer = ctx.provide::<crate::superagent::SuperAgentServices>(services)?;
-        Ok(trigger_disposer.extend(services_disposer))
+        ctx.provide::<crate::superagent::SuperAgentServices>(services)
     }
 }
 

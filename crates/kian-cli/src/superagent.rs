@@ -2466,10 +2466,6 @@ pub struct SuperAgentServices {
     /// configured — the drift notice admits through the mounted inbox
     /// a parked resident polls.
     pub watchdog_inbox: Option<Arc<RouterInbox>>,
-    /// §13.3's alert port: the conductor admits one alert row per failed
-    /// run through it. Mounted empty by the plugin; the config-resolved
-    /// catalogue is installed here at boot by [`crate::server::Server::from_config`].
-    pub job_alerts: Arc<crate::job_runtime::JobAlertPort>,
 }
 
 /// The Router-free job runtime: the same conductor/worker/plain routing
@@ -2481,8 +2477,6 @@ pub struct JobOnlyServices {
     pub inbox: Arc<EngineInbox>,
     /// The job-step spawner.
     pub spawner: Arc<WorkerSpawner>,
-    /// The alert port, filled with the resolved catalog at boot.
-    pub job_alerts: Arc<crate::job_runtime::JobAlertPort>,
     /// Remote-exec services, when endpoints or workers are configured.
     pub remote: Option<Arc<crate::plugins::RemoteExecServices>>,
     /// Keeps the remote-worker heartbeat task alive for the process.

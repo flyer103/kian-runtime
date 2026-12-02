@@ -17,11 +17,11 @@ use crate::cron::worktree::WorktreeDispatcher;
 use futures::future::BoxFuture;
 use kian_cli::bundle::{
     BundleAssembly, BundleRuntime, BundleSeamInput, BundleServerFields, BundleStartInput,
+    JobBundlePolicy,
 };
 use kian_cli::config::{CronRuntimeSchedule, ServeConfig, cron_worktree_plans};
 use kian_cli::host::HostChannels;
 use kian_cli::job_config::JobCatalog;
-use kian_cli::job_runtime::JobTriggerAssembly;
 use kian_cli::plugins::SuperAgentPlugin;
 use kian_cli::rotation::{BootRotation, RuntimeRotation};
 use kian_cli::server::ServeError;
@@ -35,6 +35,7 @@ use kian_store::EventStore;
 
 use crate::harness::assemble_harness_mounts;
 use crate::harness::env_credential;
+use crate::job_policy::BundleJobPolicy;
 
 /// Assembles the bundle when the config declares the `superagent:` section.
 ///
@@ -282,6 +283,20 @@ pub async fn assemble(
         }
     }
     let inbox = kian_cli::superagent::EngineInbox::new();
+    // (JOB-MODEL 5.3/9.2/13, ADR-117) the conductor, its ports and the
+    // trigger coordinator are the bundle's policy: build it before the plugin
+    // so the plugin can mount it, keep a clone for the boot catalog install
+    // and the post-rebuild initialize.
+    let job_policy: Arc<dyn JobBundlePolicy> = Arc::new(BundleJobPolicy::new(
+        store.clone(),
+        Arc::clone(&inbox),
+        sa.channels.clone(),
+        config
+            .selfdev
+            .as_ref()
+            .and_then(|selfdev| selfdev.publish.clone()),
+        artifact_store.clone(),
+    ));
     // (ADR-049) the class marker is per spawn: the default worker template's harness plus
     // each roster entry's own choice (a kian-loop child writes the historical `{}`).
     let harness_markers = sa.harness_markers().map_err(ServeError::Config)?;
@@ -505,6 +520,7 @@ pub async fn assemble(
         mock_channels,
         github_channels,
         external_channels: host_channels.adapters.clone(),
+        job_policy: Some(Arc::clone(&job_policy)),
         timer_channels,
         watchdog,
         worker_gate,
@@ -543,6 +559,7 @@ pub async fn assemble(
         cron_schedules,
         cron_max_concurrent: sa.cron.global_max_concurrent(),
         job_catalog,
+        job_policy,
         child_timeout: child_timeout_plan,
         boot_rotation,
     })))
@@ -557,6 +574,7 @@ pub struct SuperAgentAssembly {
     cron_schedules: Vec<CronRuntimeSchedule>,
     cron_max_concurrent: u32,
     job_catalog: Option<Arc<JobCatalog>>,
+    job_policy: Arc<dyn JobBundlePolicy>,
     child_timeout: Option<(
         Arc<kian_superagent::ResidentBinding>,
         kian_superagent::MultiagentLimits,
@@ -601,18 +619,9 @@ impl BundleAssembly for SuperAgentAssembly {
             .map_err(|_| ServeError::Assembly("engine inbox already installed".into()))
     }
 
-    fn server_fields(&self, ctx: &Ctx) -> BundleServerFields {
+    fn server_fields(&self, _ctx: &Ctx) -> BundleServerFields {
         if let Some(catalog) = self.job_catalog.as_ref() {
-            if let Some(services) = ctx.resolve::<SuperAgentServices>() {
-                services.job_alerts.install(Arc::clone(catalog));
-            } else if let Some(services) = ctx.resolve::<JobOnlyServices>() {
-                services.job_alerts.install(Arc::clone(catalog));
-            }
-        }
-        if let Some(catalog) = self.job_catalog.as_ref()
-            && let Some(triggers) = ctx.resolve::<JobTriggerAssembly>()
-        {
-            triggers.install(Arc::clone(catalog));
+            self.job_policy.install_catalog(Arc::clone(catalog));
         }
         BundleServerFields {
             webhook_secret: self.webhook_secret.clone(),
@@ -621,24 +630,12 @@ impl BundleAssembly for SuperAgentAssembly {
         }
     }
 
-    fn initialize<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, Result<(), ServeError>> {
+    fn initialize<'a>(&'a self, _ctx: &'a Ctx) -> BoxFuture<'a, Result<(), ServeError>> {
         Box::pin(async move {
-            let Some(triggers) = ctx.resolve::<JobTriggerAssembly>() else {
-                return Ok(());
-            };
-            if !triggers.coordinator().mounted() {
-                return Ok(());
-            }
-            triggers
-                .coordinator()
+            self.job_policy
                 .initialize()
                 .await
-                .map(|_| ())
-                .map_err(ServeError::Assembly)?;
-            // JOB-MODEL 7.4: the ticker starts only after the startup inbox
-            // rebuild has reconciled the cursors; the kernel arms no job ticker.
-            spawn_job_trigger_ticker(ctx);
-            Ok(())
+                .map_err(ServeError::Assembly)
         })
     }
 
@@ -727,30 +724,6 @@ impl BundleAssembly for SuperAgentAssembly {
 /// every declared superagent.cron schedule, under a per-schedule panic guard.
 /// The durable cursor, the firing ledger and the catch-up policy stay kernel
 /// semantics; this loop owns only the cadence and the event emission.
-fn spawn_job_trigger_ticker(ctx: &Ctx) {
-    let Some(assembly) = ctx.resolve::<JobTriggerAssembly>() else {
-        return;
-    };
-    if !assembly.coordinator().mounted() {
-        return;
-    }
-    let coordinator = Arc::clone(assembly.coordinator());
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(
-            kian_superagent::job::trigger::JOB_TRIGGER_TICK_MS,
-        ));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            ticker.tick().await;
-            let report = coordinator.pass().await;
-            tracing::debug!(
-                audits = report.audits.len(),
-                "job trigger coordinator pass complete"
-            );
-        }
-    });
-}
-
 fn spawn_cron_ticker(
     config: &ServeConfig,
     schedules: &[CronRuntimeSchedule],

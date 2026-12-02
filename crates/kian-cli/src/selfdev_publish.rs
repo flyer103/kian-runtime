@@ -32,7 +32,7 @@ pub(crate) const GATE_TIMEOUT_MS: u64 = 60 * 60 * 1000;
 pub(crate) const OUTPUT_TAIL_BYTES: usize = 4096;
 
 /// The git-backed publish port.
-pub(crate) struct GitPublishPort {
+pub struct GitPublishPort {
     repo: PathBuf,
     remote: String,
     gate: String,
@@ -43,7 +43,7 @@ pub(crate) struct GitPublishPort {
 }
 
 impl GitPublishPort {
-    pub(crate) fn from_config(publish: &SelfdevPublishSection) -> Self {
+    pub fn from_config(publish: &SelfdevPublishSection) -> Self {
         Self {
             repo: PathBuf::from(&publish.repo),
             remote: publish.remote.clone(),
