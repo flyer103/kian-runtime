@@ -19,8 +19,7 @@
 //! No credentials (mock providers over real wire + mock channel), and
 //! `NO_PROXY=127.0.0.1,localhost` is forced in every test (AGENTS.md).
 
-mod common;
-
+use kian_testkit as common;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::Stdio;

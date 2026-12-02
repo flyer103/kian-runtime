@@ -59,8 +59,7 @@
 //! store handle, registry/queue rows, marker files, real CLI output) —
 //! never log text, never sleeps.
 
-mod common;
-
+use kian_testkit as common;
 use std::os::fd::{FromRawFd as _, IntoRawFd as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;

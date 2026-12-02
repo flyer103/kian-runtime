@@ -5,8 +5,7 @@
 //! in-process mock providers/channel (no credentials, no network egress).
 //! Everything asserted here is read back from the committed stream.
 
-mod common;
-
+use kian_testkit as common;
 use std::sync::Arc;
 use std::time::Duration;
 

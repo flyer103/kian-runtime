@@ -19,6 +19,7 @@ members = [
     "crates/kian-codex",
     "crates/kian-cron",
     "crates/kian-cli",
+    "crates/kian-testkit",
     "crates/kiand",
 ]
 
@@ -94,6 +95,8 @@ kian-cron = { version = "0.5.0", path = "crates/kian-cron" }
 # the client-side media tools bundle (ADR-061): OCR / ASR / TTS as
 # audited ToolProvider tools over the artifact store, never a core capability.
 kian-cli = { version = "0.5.0", path = "crates/kian-cli" }
+# shared e2e fixtures (mock provider + config writer); publish = false.
+kian-testkit = { version = "0.5.0", path = "crates/kian-testkit" }
 kiand = { version = "0.5.0", path = "crates/kiand" }
 [profile.release]
 lto = "thin"

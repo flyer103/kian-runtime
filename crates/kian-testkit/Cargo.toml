@@ -1,0 +1,19 @@
+[package]
+name = "kian-testkit"
+description = "Shared end-to-end fixtures: a mock openai-compat provider and a kian.yaml writer (publish = false)"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+axum.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+serde_json.workspace = true
+futures.workspace = true
+kian-cli.workspace = true
+kian-core.workspace = true
+kian-store.workspace = true

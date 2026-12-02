@@ -3,8 +3,7 @@
 //! `claude`, zero credentials). Proves the assembly path end to end: the worker session's
 //! mapped events, the absence of `step/request` (projection-only), and an honest end.
 
-mod common;
-
+use kian_testkit as common;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;

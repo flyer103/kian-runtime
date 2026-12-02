@@ -9,8 +9,7 @@
 //! direct store handle (the fan-in is a pure read surface; no drain
 //! runs). `NO_PROXY` set per the AGENTS.md gotcha.
 
-mod common;
-
+use kian_testkit as common;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;

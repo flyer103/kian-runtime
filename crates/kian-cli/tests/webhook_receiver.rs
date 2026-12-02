@@ -5,8 +5,7 @@
 //! in-process mock; GitHub is a fixture body). Runs with
 //! `NO_PROXY=127.0.0.1,localhost` (AGENTS.md gotcha).
 
-mod common;
-
+use kian_testkit as common;
 use std::time::Duration;
 
 use common::{ScriptedResponse, force_no_proxy, spawn_scripted_provider, temp_dir};

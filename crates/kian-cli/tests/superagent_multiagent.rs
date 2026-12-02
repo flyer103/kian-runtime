@@ -11,8 +11,7 @@
 //! internals. All tests run with `NO_PROXY=127.0.0.1,localhost`
 //! (AGENTS.md gotcha).
 
-mod common;
-
+use kian_testkit as common;
 use std::sync::Arc;
 use std::time::Duration;
 

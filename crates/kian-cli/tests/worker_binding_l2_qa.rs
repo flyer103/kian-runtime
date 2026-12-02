@@ -21,8 +21,7 @@
 //!    exactly once, and the FIRST daemon's filesystem is never touched
 //!    (I4, ADR-007 command-id correlation, no silent failover).
 
-mod common;
-
+use kian_testkit as common;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;

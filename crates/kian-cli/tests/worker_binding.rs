@@ -10,8 +10,7 @@
 //! connection is dialed; only the durable row admission is asserted.
 //! (The full per-side assembly and the two-daemon legs are R11-04.)
 
-mod common;
-
+use kian_testkit as common;
 use std::sync::Arc;
 use std::time::Duration;
 

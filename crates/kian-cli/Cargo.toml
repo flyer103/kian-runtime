@@ -58,6 +58,7 @@ hmac.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+kian-testkit = { path = "../kian-testkit" }
 uuid.workspace = true
 # the channel-edge media processor (ADR-062) speaks the ADR-061 HTTP
 # contract; its tests drive a real mock server, like the media crate's.

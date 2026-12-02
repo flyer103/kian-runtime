@@ -16,8 +16,7 @@
 //! takeover is bounded by `lease_ttl_ms + heartbeat_interval_ms` and
 //! every wait is a deadline-poll.
 
-mod common;
-
+use kian_testkit as common;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::Ordering;

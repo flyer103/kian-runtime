@@ -13,8 +13,7 @@
 //! Runs with `NO_PROXY=127.0.0.1,localhost` (AGENTS.md gotcha: the macOS
 //! system proxy intercepts localhost).
 
-mod common;
-
+use kian_testkit as common;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

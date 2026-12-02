@@ -7,8 +7,7 @@
 //! the real engine. Observations read the committed streams through a
 //! read-only store handle, never the server's internals.
 
-mod common;
-
+use kian_testkit as common;
 use std::sync::Arc;
 use std::time::Duration;
 

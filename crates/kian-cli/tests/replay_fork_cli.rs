@@ -6,8 +6,7 @@
 //! into a fresh store and replays *that* stream — the second verdict must be
 //! reproduced, because both sides are engine-written.
 
-mod common;
-
+use kian_testkit as common;
 use std::path::Path;
 
 use common::{force_no_proxy, temp_dir, write_config};

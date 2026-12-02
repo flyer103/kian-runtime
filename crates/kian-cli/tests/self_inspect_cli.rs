@@ -5,12 +5,11 @@
 //! here starts a server or a drain — the claim under test is that the
 //! report can be produced offline from the durable stream alone.
 
-mod common;
-
 use common::{force_no_proxy, temp_dir, write_config};
 use kian_core::events::{EndReason, Event, EventKind, SCHEMA_VERSION};
 use kian_core::model::{Epoch, SessionId};
 use kian_store::{AppendGuard, EventStore};
+use kian_testkit as common;
 use serde_json::{Value, json};
 
 fn now_ms() -> u64 {

@@ -129,7 +129,7 @@ mutates projections directly. After a crash, replay rebuilds every in-memory str
 
 ## 4. Crate map
 
-Nineteen crates, one responsibility each. Dependency direction is the crate form of the iron rule:
+Twenty crates, one responsibility each. Dependency direction is the crate form of the iron rule:
 `kian-orchestrator` depends only on core + store + seam traits, and no provider, channel or harness
 implementation ever enters its dependency tree.
 
@@ -160,6 +160,7 @@ long name list at `v0.1.0` buys.
 | `kian-claude` | Claude Code adapter: `stream-json` child, `can_use_tool` approvals, interrupt |
 | `kian-codex` | Codex adapter: `app-server` JSON-RPC child, server-initiated approvals, interrupt |
 | `kian-cli` | The `kian` binary: `serve` assembly, operator CLI (`inspect`/`replay`/`export`/`wake-now`/`usage-stats`/`cost`/`raise-budget`), the GitHub webhook receiver |
+| `kian-testkit` | Test-only fixtures for the binary's integration suites: the scripted mock openai-compat provider, the `kian.yaml` writer and the `NO_PROXY` bootstrap; `publish = false`, never a product dependency |
 | `kiand` | The endpoint daemon binary (`kian-endpoint` + a thin main) |
 
 Out-of-tree capabilities live in a separate workspace: a capability crate depends on

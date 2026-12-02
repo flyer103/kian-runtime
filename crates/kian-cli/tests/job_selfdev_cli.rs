@@ -5,8 +5,7 @@
 //! does not verify leaves no row behind, and the consecutive-failures breaker
 //! refuses before anything is written.
 
-mod common;
-
+use kian_testkit as common;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 

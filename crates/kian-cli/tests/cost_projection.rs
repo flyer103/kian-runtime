@@ -3,12 +3,11 @@
 //! are chosen inside and outside a peak window to prove attribution to the
 //! attempt, not to the settle time.
 
-mod common;
-
 use common::{temp_dir, write_config};
 use kian_core::events::{Event, EventKind, SCHEMA_VERSION};
 use kian_core::model::{Epoch, SessionId};
 use kian_store::{AppendGuard, EventStore};
+use kian_testkit as common;
 use serde_json::{Value, json};
 
 fn ts(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> u64 {

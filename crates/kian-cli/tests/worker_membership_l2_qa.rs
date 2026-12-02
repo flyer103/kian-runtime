@@ -23,8 +23,7 @@
 //! Fake token values only; loopback only; `NO_PROXY` forced on every
 //! child (AGENTS.md gotcha).
 
-mod common;
-
+use kian_testkit as common;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;

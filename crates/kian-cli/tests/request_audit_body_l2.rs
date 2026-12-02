@@ -6,8 +6,7 @@
 //! in-process mock providers/channel (no credentials, no network egress),
 //! and the real CLI binary for the read surface.
 
-mod common;
-
+use kian_testkit as common;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;

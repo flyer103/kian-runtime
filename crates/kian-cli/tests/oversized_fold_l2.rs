@@ -14,8 +14,7 @@
 //! resident session. Observations read the committed stream through a
 //! read-only store handle, never the server's internals.
 
-mod common;
-
+use kian_testkit as common;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;

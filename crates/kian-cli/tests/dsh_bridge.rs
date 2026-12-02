@@ -9,8 +9,7 @@
 //! env-gated (`KIAN_DSH_BIN`, kian-dsh's live smoke) and recorded in
 //! the README run log.
 
-mod common;
-
+use kian_testkit as common;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::Ordering;

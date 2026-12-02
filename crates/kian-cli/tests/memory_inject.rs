@@ -15,8 +15,7 @@
 //! - every NEW session gets its own fresh row while an existing
 //!   session never re-injects.
 
-mod common;
-
+use kian_testkit as common;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;

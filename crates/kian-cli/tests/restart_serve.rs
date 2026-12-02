@@ -3,8 +3,7 @@
 //! and prove the startup inbox rebuild lets the drain continue to an
 //! honest `completed` — zero lost work.
 
-mod common;
-
+use kian_testkit as common;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::Ordering;

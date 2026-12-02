@@ -66,8 +66,7 @@
 //! (`exec_queue` inside the server's `kian.sqlite`, ADR-007); each
 //! daemon is stateless and gets only its own working directory.
 
-mod common;
-
+use kian_testkit as common;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;

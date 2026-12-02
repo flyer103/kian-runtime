@@ -14,8 +14,7 @@
 //! - with `read_model.snapshots.enabled: false` a planted snapshot is
 //!   invisible: reads derive from the stream, results identical.
 
-mod common;
-
+use kian_testkit as common;
 use std::sync::Arc;
 use std::time::Duration;
 

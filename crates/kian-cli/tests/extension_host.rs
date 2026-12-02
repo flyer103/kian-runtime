@@ -7,8 +7,7 @@
 //!
 //! Runs with `NO_PROXY=127.0.0.1,localhost` (AGENTS.md gotcha).
 
-mod common;
-
+use kian_testkit as common;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

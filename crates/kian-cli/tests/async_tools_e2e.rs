@@ -22,8 +22,7 @@
 //! the "fast" assertion is measured against a 3-second command with a
 //! bound well under it, never against the command's own completion.
 
-mod common;
-
+use kian_testkit as common;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;

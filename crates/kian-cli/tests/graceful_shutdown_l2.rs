@@ -6,8 +6,7 @@
 
 #![cfg(unix)]
 
-mod common;
-
+use kian_testkit as common;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::Ordering;

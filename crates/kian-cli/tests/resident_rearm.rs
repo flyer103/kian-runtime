@@ -18,8 +18,7 @@
 //!    (`session/ended{failed}` — projects idle), and the NEXT admitted
 //!    input re-opens the SAME pinned session. No successor exists.
 
-mod common;
-
+use kian_testkit as common;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;

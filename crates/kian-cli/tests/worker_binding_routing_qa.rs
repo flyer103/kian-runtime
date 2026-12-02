@@ -332,14 +332,13 @@ fn qa_config_zero_endpoints_means_feature_off() {
 // The async-tools carry decision (spec D11) — QA's own store-level probe
 // ---------------------------------------------------------------------------
 
-mod common;
-
 use common::temp_dir;
 use kian_core::model::SessionId;
 use kian_exec::{
     AsyncJobs, AsyncToolPair, ConnectionConfig, ConnectionManager, ExecStore, RemoteExecBackend,
     RemoteExecConfig, tool::command_id_for_tool_call,
 };
+use kian_testkit as common;
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;

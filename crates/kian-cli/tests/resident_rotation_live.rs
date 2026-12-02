@@ -9,8 +9,7 @@
 //! the judge prompt), which runs its own turn. Observations read the
 //! committed streams through a read-only store handle.
 
-mod common;
-
+use kian_testkit as common;
 use std::sync::Arc;
 use std::time::Duration;
 

@@ -9,8 +9,7 @@
 //! durability claim: a run admitted while nothing is running is drained at
 //! startup from its durable row alone (§5.2, §15.3).
 
-mod common;
-
+use kian_testkit as common;
 use std::time::Duration;
 
 use common::{ScriptedResponse, force_no_proxy, spawn_scripted_provider, temp_dir};

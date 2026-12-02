@@ -11,8 +11,7 @@
 //! All tests run with `NO_PROXY=127.0.0.1,localhost` (AGENTS.md
 //! gotcha), zero credentials, no network egress.
 
-mod common;
-
+use kian_testkit as common;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;

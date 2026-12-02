@@ -24,8 +24,7 @@
 //! after a deadline kill), so every test holds the gate env lock for
 //! its whole duration — the sidecar_runner.rs precedent.
 
-mod common;
-
+use kian_testkit as common;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::Duration;
