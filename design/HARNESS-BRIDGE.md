@@ -431,7 +431,8 @@ problem is the reason phase 2 needs its own design, not a flag.
 | `kian-harness` | shared skeleton: session trait, driver state machine, dedup, budget, approval policy, fixture script runner, capabilities |
 | `kian-claude` | Claude Code adapter: spawn, stream-json codec, control requests, approval translation |
 | `kian-codex` | Codex adapter: spawn, JSON-RPC client, thread/turn lifecycle, approval translation |
-| `kian-cli` | config + assembly: the per-harness mounts (`HarnessMounts`: one shared driver per declared harness, a host-contributed driver taking precedence when the extension host supplies one, [ADR-119](decisions/ADR-119-harness-contribution-seam.md)), the per-agent inner-loop selection, ctx ports over `DrainCtx`, `tool/post` ports, the per-spawn `session/created` marker |
+| `kian-cli` | config + assembly: the per-harness mounts (`HarnessMounts`: one shared driver per declared harness, a host-contributed driver taking precedence when the extension host supplies one, [ADR-119](decisions/ADR-119-harness-contribution-seam.md)), the per-agent inner-loop selection, the harness mount table as one map of erased `ExtensionLoopDriver` handles, `tool/post` ports, the per-spawn `session/created` marker |
+| `kian-bundle` | reference bundle: constructs the declared and host-contributed harness drivers, adapts the bridges' `BridgeCtx`/`DshCtx` ports onto `DrainAccess` and erases every driver behind `ExtensionLoopDriver` (`harness_ctx`), wires capture and the `tool/pre` port |
 | `ExtensionHost::harnesses` | out-of-tree contribution of named harness drivers (`HarnessContribution`); the kernel keeps selection, validation and the durable marker, and the bundle mounts a contributed driver ahead of the in-tree adapter ([ADR-119](decisions/ADR-119-harness-contribution-seam.md)) |
 
 Assembly follows the existing dsh mount ([`plugins.rs`](../crates/kian-cli/src/plugins.rs) lines

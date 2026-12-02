@@ -1006,195 +1006,18 @@ pub enum ServeLoopDriver {
 }
 
 // ---------------------------------------------------------------------------
-// the dsh bridge mount — the DshCtx port over the real DrainCtx
+// the worker template's config-gated inner loop
 // ---------------------------------------------------------------------------
 
-/// Assembly's [`kian_dsh::DshCtx`] over the engine's `DrainCtx`: the
-/// fenced append path, the safe-boundary input take, and the read-only
-/// stream — the bridge reaches nothing else (no store, no end write).
-/// A newtype because the orphan rule puts the port impl in the crate
-/// that owns neither side's foreign halves — this one owns the
-/// wrapper.
-pub struct DrainDshCtx(DrainCtx);
-
-impl kian_dsh::DshCtx for DrainDshCtx {
-    fn session(&self) -> SessionId {
-        self.0.session()
-    }
-
-    fn epoch(&self) -> kian_core::model::Epoch {
-        self.0.epoch()
-    }
-
-    fn in_turn(&self) -> bool {
-        self.0.in_turn()
-    }
-
-    fn events(&self) -> BoxFuture<'_, Result<Vec<Event>, kian_dsh::DshCtxError>> {
-        let fut = self.0.events_vec();
-        Box::pin(async move {
-            fut.await
-                .map_err(|e| kian_dsh::DshCtxError::Failure(e.to_string()))
-        })
-    }
-
-    fn append(
-        &self,
-        kind: EventKind,
-        bytes: serde_json::Value,
-    ) -> BoxFuture<'_, Result<Event, kian_dsh::DshCtxError>> {
-        let fut = self.0.append(kind, bytes);
-        Box::pin(async move {
-            fut.await
-                .map_err(|e| kian_dsh::DshCtxError::Failure(e.to_string()))
-        })
-    }
-
-    fn begin_turn(
-        &self,
-        bytes: serde_json::Value,
-    ) -> BoxFuture<'_, Result<Event, kian_dsh::DshCtxError>> {
-        let fut = self.0.begin_turn_with(bytes);
-        Box::pin(async move {
-            fut.await
-                .map_err(|e| kian_dsh::DshCtxError::Failure(e.to_string()))
-        })
-    }
-
-    fn end_turn(
-        &self,
-        bytes: serde_json::Value,
-    ) -> BoxFuture<'_, Result<Event, kian_dsh::DshCtxError>> {
-        let fut = self.0.end_turn_with(bytes);
-        Box::pin(async move {
-            fut.await
-                .map_err(|e| kian_dsh::DshCtxError::Failure(e.to_string()))
-        })
-    }
-
-    fn take_eligible_inputs(
-        &self,
-    ) -> BoxFuture<'_, Result<Vec<kian_core::model::InputRow>, kian_dsh::DshCtxError>> {
-        let fut = self.0.take_eligible_inputs();
-        Box::pin(async move {
-            fut.await.map_err(|e| match e {
-                kian_orchestrator::EngineError::NotAtSafeBoundary { .. } => {
-                    kian_dsh::DshCtxError::NotAtSafeBoundary
-                }
-                other => kian_dsh::DshCtxError::Failure(other.to_string()),
-            })
-        })
-    }
-
-    fn has_eligible_inputs(&self) -> BoxFuture<'_, Result<bool, kian_dsh::DshCtxError>> {
-        let fut = self.0.has_eligible_inputs();
-        Box::pin(async move {
-            fut.await
-                .map_err(|e| kian_dsh::DshCtxError::Failure(e.to_string()))
-        })
-    }
-
-    // interrupt_requested: the engine's interrupt flag is not visible
-    // from DrainCtx; v1 relies on the engine honoring it at outcome
-    // boundaries (the mounted bridge never forwards an `interrupt`
-    // control frame mid-episode). The contract frame itself is
-    // exercised by the kian-dsh driver suite.
-}
-
-/// The `kian_harness::BridgeCtx` impl over the real `DrainCtx` (HARNESS-BRIDGE §4): the shared
-/// skeleton's drain port, mirroring the dsh port above.
-pub struct DrainBridgeCtx(pub DrainCtx);
-
-impl kian_harness::BridgeCtx for DrainBridgeCtx {
-    fn session(&self) -> SessionId {
-        self.0.session()
-    }
-
-    fn epoch(&self) -> kian_core::model::Epoch {
-        self.0.epoch()
-    }
-
-    fn in_turn(&self) -> bool {
-        self.0.in_turn()
-    }
-
-    fn events(&self) -> BoxFuture<'_, Result<Vec<Event>, kian_harness::BridgeCtxError>> {
-        let fut = self.0.events_vec();
-        Box::pin(async move {
-            fut.await
-                .map_err(|e| kian_harness::BridgeCtxError::Failure(e.to_string()))
-        })
-    }
-
-    fn append(
-        &self,
-        kind: EventKind,
-        bytes: serde_json::Value,
-    ) -> BoxFuture<'_, Result<Event, kian_harness::BridgeCtxError>> {
-        let fut = self.0.append(kind, bytes);
-        Box::pin(async move {
-            fut.await
-                .map_err(|e| kian_harness::BridgeCtxError::Failure(e.to_string()))
-        })
-    }
-
-    fn begin_turn(
-        &self,
-        bytes: serde_json::Value,
-    ) -> BoxFuture<'_, Result<Event, kian_harness::BridgeCtxError>> {
-        let fut = self.0.begin_turn_with(bytes);
-        Box::pin(async move {
-            fut.await
-                .map_err(|e| kian_harness::BridgeCtxError::Failure(e.to_string()))
-        })
-    }
-
-    fn end_turn(
-        &self,
-        bytes: serde_json::Value,
-    ) -> BoxFuture<'_, Result<Event, kian_harness::BridgeCtxError>> {
-        let fut = self.0.end_turn_with(bytes);
-        Box::pin(async move {
-            fut.await
-                .map_err(|e| kian_harness::BridgeCtxError::Failure(e.to_string()))
-        })
-    }
-
-    fn take_eligible_inputs(
-        &self,
-    ) -> BoxFuture<'_, Result<Vec<kian_core::model::InputRow>, kian_harness::BridgeCtxError>> {
-        let fut = self.0.take_eligible_inputs();
-        Box::pin(async move {
-            fut.await.map_err(|e| match e {
-                kian_orchestrator::EngineError::NotAtSafeBoundary { .. } => {
-                    kian_harness::BridgeCtxError::NotAtSafeBoundary
-                }
-                other => kian_harness::BridgeCtxError::Failure(other.to_string()),
-            })
-        })
-    }
-
-    fn has_eligible_inputs(&self) -> BoxFuture<'_, Result<bool, kian_harness::BridgeCtxError>> {
-        let fut = self.0.has_eligible_inputs();
-        Box::pin(async move {
-            fut.await
-                .map_err(|e| kian_harness::BridgeCtxError::Failure(e.to_string()))
-        })
-    }
-}
-
-/// The worker template's inner loop, config-gated: the built-in
-/// ReAct loop (default), the dsh bridge when `superagent.harness.dsh`
-/// is on, or the shared bridge driver when `harness.claude`/`harness.codex`
-/// is on. The decorator (`WorkerLoopDriver`) and the plain/router sides
-/// are unchanged either way.
+/// The worker template's inner loop, config-gated: the built-in ReAct loop
+/// (default) or a declared harness mount erased behind the out-of-tree drain
+/// port (ADR-119). The bundle builds the adapter and its narrow drain-port
+/// shim; the kernel keeps fencing, the end write and recovery. The decorator
+/// (WorkerLoopDriver) and the plain/router sides are unchanged.
 pub enum WorkerInnerDriver {
     React(Arc<ReActLoop>),
-    Dsh(Arc<kian_dsh::DshDriver>),
-    Bridge(Arc<kian_harness::BridgeDriver>),
-    /// A host-contributed mount (ADR-119): the same drain-scoped port the
-    /// kernel's own extension loop uses, so the adapter lives out of tree
-    /// while the engine keeps fencing, the end write and recovery.
+    /// A declared harness mount: the same drain-scoped port the kernel's own
+    /// extension loop uses, so the adapter lives out of tree.
     Host(Arc<kian_orchestrator::ExtensionLoop>),
 }
 
@@ -1204,12 +1027,6 @@ impl LoopDriver for WorkerInnerDriver {
     fn drive(&self, ctx: DrainCtx) -> BoxStream<'static, LoopOutcome> {
         match self {
             Self::React(loop_) => loop_.drive(ctx),
-            Self::Dsh(driver) => {
-                driver.drive(Arc::new(DrainDshCtx(ctx)) as Arc<dyn kian_dsh::DshCtx>)
-            }
-            Self::Bridge(driver) => {
-                driver.drive(Arc::new(DrainBridgeCtx(ctx)) as Arc<dyn kian_harness::BridgeCtx>)
-            }
             Self::Host(driver) => driver.drive(ctx),
         }
     }
@@ -1249,19 +1066,15 @@ impl BridgeMarkers {
 /// external harness, the default worker template's choice and each roster entry's choice.
 #[derive(Clone)]
 pub struct HarnessMounts {
-    /// Every declared non-dsh bridge driver, keyed by the harness the templates select.
-    pub bridges:
-        std::collections::BTreeMap<crate::config::HarnessKey, Arc<kian_harness::BridgeDriver>>,
-    /// The declared dsh driver (shared across every side that selects it).
-    pub dsh: Option<Arc<kian_dsh::DshDriver>>,
-    /// Host-contributed mounts by configured harness name (ADR-119). A name
-    /// present here shadows the in-tree adapter of the same name.
-    pub host: std::collections::BTreeMap<String, Arc<dyn kian_core::seams::ExtensionLoopDriver>>,
+    /// Every declared harness driver, keyed by the configured name (ADR-119): the bundle
+    /// erases its in-tree adapters and the host contributions into one table of handles,
+    /// so the kernel names no adapter type.
+    pub drivers: std::collections::BTreeMap<String, Arc<dyn kian_core::seams::ExtensionLoopDriver>>,
     /// The default worker template's inner loop.
     pub worker: crate::config::HarnessKey,
     /// Each roster entry's inner loop, keyed by entry id.
     pub assignees: std::collections::BTreeMap<String, crate::config::HarnessKey>,
-    /// The per-spawn class markers riding `session/created`.
+    /// The per-spawn class markers riding session/created.
     pub markers: BridgeMarkers,
     /// Whether any selection was explicit (per-agent mode; absent = the legacy single-harness
     /// shape, byte-compatible).
@@ -1269,32 +1082,20 @@ pub struct HarnessMounts {
 }
 
 impl HarnessMounts {
-    /// The external harness inner loop for one choice; `None` = the built-in kian loop (the
-    /// caller supplies the per-side `ReActLoop`).
+    /// The external harness inner loop for one choice; None = the built-in kian loop (the
+    /// caller supplies the per-side ReActLoop).
     #[must_use]
     pub fn bridged_inner(&self, key: crate::config::HarnessKey) -> Option<WorkerInnerDriver> {
-        // ADR-119: the host's named mount wins over the in-tree adapter. The
-        // kernel still decided *which* harness this side selects.
-        if let Some(driver) = self.host.get(key.config_key()) {
-            return Some(WorkerInnerDriver::Host(Arc::new(
-                kian_orchestrator::ExtensionLoop::new(Arc::clone(driver)),
-            )));
+        if key == crate::config::HarnessKey::Kian {
+            return None;
         }
-        match key {
-            crate::config::HarnessKey::Kian => None,
-            crate::config::HarnessKey::Dsh => Some(WorkerInnerDriver::Dsh(Arc::clone(
-                self.dsh
-                    .as_ref()
-                    .expect("a selected dsh harness has a build mount"),
-            ))),
-            crate::config::HarnessKey::Claude | crate::config::HarnessKey::Codex => {
-                Some(WorkerInnerDriver::Bridge(Arc::clone(
-                    self.bridges
-                        .get(&key)
-                        .expect("a selected bridge has a built mount"),
-                )))
-            }
-        }
+        let driver = self
+            .drivers
+            .get(key.config_key())
+            .unwrap_or_else(|| panic!("a selected harness {} has a built mount", key.config_key()));
+        Some(WorkerInnerDriver::Host(Arc::new(
+            kian_orchestrator::ExtensionLoop::new(Arc::clone(driver)),
+        )))
     }
 }
 

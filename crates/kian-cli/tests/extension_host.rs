@@ -779,9 +779,7 @@ fn a_contributed_harness_mount_wins_over_the_in_tree_adapter() {
         }) as Arc<dyn ExtensionLoopDriver>,
     );
     let mounts = HarnessMounts {
-        bridges: BTreeMap::new(),
-        dsh: None,
-        host,
+        drivers: host,
         worker: HarnessKey::Claude,
         assignees: BTreeMap::new(),
         markers: BridgeMarkers::default(),

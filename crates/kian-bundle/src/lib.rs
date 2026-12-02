@@ -9,6 +9,7 @@
 pub mod assembly;
 pub mod cron;
 mod harness;
+mod harness_ctx;
 pub mod job_cli;
 pub mod job_policy;
 pub mod job_runtime;
