@@ -181,7 +181,7 @@ recovery:
 
 async fn spawn_server(config: &std::path::Path) -> (String, Arc<Server>) {
     let server = Arc::new(
-        Server::from_config_file(config)
+        kian_testkit::assemble_file(config)
             .await
             .expect("assemble the fold server")
             .0,

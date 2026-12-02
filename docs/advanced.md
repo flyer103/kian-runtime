@@ -1433,7 +1433,7 @@ depends on the reference `kian-bundle` crate and delegates `ExtensionHost::assem
 implements the seam itself ([ADR-112](../design/decisions/ADR-112-host-owned-bundle-assembly.md),
 [ADR-113](../design/decisions/ADR-113-bundle-assembly-crate.md)). The in-tree `kian` binary does
 exactly that through `BundleHost`; a kernel-only binary refuses a `superagent:` config instead of
-assembling the bundle silently.
+assembling the bundle silently ([ADR-114](../design/decisions/ADR-114-kernel-holds-no-bundle-assembly.md)).
 
 ### Contributing an assembly plugin
 

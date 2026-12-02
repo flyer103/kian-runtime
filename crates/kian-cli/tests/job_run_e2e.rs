@@ -14,7 +14,6 @@ use std::time::Duration;
 
 use common::{ScriptedResponse, force_no_proxy, spawn_scripted_provider, temp_dir};
 use kian_cli::job_cli::JobCommand;
-use kian_cli::server::Server;
 use kian_core::events::{EndReason, Event, EventKind};
 use kian_core::model::SessionId;
 use kian_store::EventStore;
@@ -162,7 +161,7 @@ async fn a_deliver_only_run_ends_completed_with_a_real_receipt() {
     let session = plan::run_session(JOB, SLOT);
     // Nothing drains the row yet: the server below is the only process that
     // can, and it learns about the run from startup_rebuild alone.
-    let _server = Server::from_config_file(&config)
+    let _server = kian_testkit::assemble_file(&config)
         .await
         .expect("assemble the serve")
         .0;
@@ -295,7 +294,7 @@ async fn a_cancel_before_dispatch_ends_cancelled_with_one_verdict() {
     .await
     .expect("cancel the admitted run before it is drained");
 
-    let _server = Server::from_config_file(&config)
+    let _server = kian_testkit::assemble_file(&config)
         .await
         .expect("assemble the serve")
         .0;

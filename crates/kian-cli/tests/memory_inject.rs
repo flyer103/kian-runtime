@@ -173,7 +173,7 @@ async fn dream_fixture(tag: &str, answer: &'static str) -> (std::path::PathBuf, 
     // Phase A: injection off (no `memory.session` yet).
     let config_path = inject_config(&dir, &sqlite, &provider_base, "", "");
     let config = kian_cli::config::ServeConfig::load(&config_path).expect("config");
-    let server = Arc::new(Server::from_config(config).await.expect("server"));
+    let server = Arc::new(kian_testkit::assemble(config).await.expect("server"));
     let control: Arc<dyn ControlPlane> = server.clone();
     let ops: Arc<dyn OpsPlane> = server.clone();
 
@@ -248,7 +248,7 @@ async fn creation_injects_one_quiet_row_then_first_submit_drains_memory_then_tas
         "",
     );
     let config = kian_cli::config::ServeConfig::load(&config_path).expect("config B");
-    let server = Arc::new(Server::from_config(config).await.expect("server B"));
+    let server = Arc::new(kian_testkit::assemble(config).await.expect("server B"));
     let control: Arc<dyn ControlPlane> = server.clone();
     let base = mount(&server).await;
 
@@ -375,7 +375,7 @@ async fn injection_off_admits_no_row_and_is_byte_identical() {
     // Memory section present, `session` absent: injection off.
     let config_path = inject_config(&dir, &sqlite, &provider_base, "", "");
     let config = kian_cli::config::ServeConfig::load(&config_path).expect("config");
-    let server = Arc::new(Server::from_config(config).await.expect("server"));
+    let server = Arc::new(kian_testkit::assemble(config).await.expect("server"));
     let control: Arc<dyn ControlPlane> = server.clone();
     let base = mount(&server).await;
 
@@ -433,7 +433,7 @@ async fn caps_render_the_truncated_index_and_count_it() {
         "\n  inject:\n    max_items: 1",
     );
     let config = kian_cli::config::ServeConfig::load(&config_path).expect("config B");
-    let server = Arc::new(Server::from_config(config).await.expect("server B"));
+    let server = Arc::new(kian_testkit::assemble(config).await.expect("server B"));
     let control: Arc<dyn ControlPlane> = server.clone();
     let base = mount(&server).await;
 
@@ -503,7 +503,7 @@ async fn unknown_source_skips_honestly_and_never_fails_creation() {
         "",
     );
     let config = kian_cli::config::ServeConfig::load(&config_path).expect("config");
-    let server = Arc::new(Server::from_config(config).await.expect("server"));
+    let server = Arc::new(kian_testkit::assemble(config).await.expect("server"));
     let control: Arc<dyn ControlPlane> = server.clone();
     let base = mount(&server).await;
 
@@ -705,7 +705,7 @@ async fn injection_payload_byte_identical_on_a_mixed_source_stream() {
         "",
     );
     let config = kian_cli::config::ServeConfig::load(&config_path).expect("config");
-    let server = Arc::new(Server::from_config(config).await.expect("server"));
+    let server = Arc::new(kian_testkit::assemble(config).await.expect("server"));
     let control: Arc<dyn ControlPlane> = server.clone();
     let base = mount(&server).await;
 
@@ -862,7 +862,7 @@ recovery:
     let path = dir.join("kian.yaml");
     std::fs::write(&path, yaml).expect("write kian.yaml");
     let config = kian_cli::config::ServeConfig::load(&path).expect("config loads");
-    let _server = Server::from_config(config).await.expect("server boots");
+    let _server = kian_testkit::assemble(config).await.expect("server boots");
 
     let store = EventStore::open_read_only(&sqlite).await.expect("reader");
     let router_sid = SessionId(router.parse().expect("router uuid"));

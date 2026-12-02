@@ -8,7 +8,6 @@
 //! first when `memory:` is configured; ADR-038's e2e pins that).
 
 use kian_cli::config::ServeConfig;
-use kian_cli::server::Server;
 use kian_core::events::{EndReason, Event, EventKind, SCHEMA_VERSION};
 use kian_core::model::{Epoch, InputRow, SessionId};
 use kian_core::state::{SessionState, project};
@@ -169,7 +168,7 @@ recovery:
     let path = dir.join("kian.yaml");
     std::fs::write(&path, yaml).expect("write kian.yaml");
     let config = ServeConfig::load(&path).expect("config loads");
-    let _server = Server::from_config(config).await.expect("server boots");
+    let _server = kian_testkit::assemble(config).await.expect("server boots");
 
     let store = EventStore::open_read_only(&sqlite).await.expect("reader");
     let events = store.rebuild(sid).await.expect("predecessor stream");

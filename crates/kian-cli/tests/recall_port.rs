@@ -487,7 +487,9 @@ async fn read_of_a_range_never_blocks_a_concurrent_drain() {
         spawn_scripted_provider(vec![ScriptedResponse::Text("ack".into())], 0).await;
     let config = write_config(&dir, &router_base, &worker_base);
 
-    let (server, _cfg) = Server::from_config_file(&config).await.expect("assemble");
+    let (server, _cfg) = kian_testkit::assemble_file(&config)
+        .await
+        .expect("assemble");
 
     // Startup wiring is part of the same acceptance: the spill index
     // rebuilds strictly after the inbox rebuild, before traffic.

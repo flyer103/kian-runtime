@@ -383,6 +383,16 @@ impl kian_cli::host::ExtensionHost for MediaProbeHost {
         }
         Ok(Some(Arc::new(MediaProbeTools)))
     }
+
+    fn assemble<'a>(
+        &'a self,
+        input: kian_cli::bundle::BundleSeamInput<'a>,
+    ) -> futures::future::BoxFuture<
+        'a,
+        Result<Option<Box<dyn kian_cli::bundle::BundleAssembly>>, kian_cli::server::ServeError>,
+    > {
+        assemble_bundle(input)
+    }
 }
 
 struct MediaProbeTools;
@@ -413,3 +423,41 @@ impl kian_core::seams::ToolProvider for MediaProbeTools {
         })
     }
 }
+
+/// Boot the full assembly with the reference bundle host (ADR-113): the
+/// composition a binary performs, available to in-tree tests now that the
+/// bundle assembly lives outside the kernel. A config without a superagent
+/// section assembles exactly as the kernel host does: the host contributes no
+/// bundle.
+pub async fn assemble(
+    config: kian_cli::config::ServeConfig,
+) -> Result<kian_cli::server::Server, kian_cli::server::ServeError> {
+    kian_cli::server::Server::from_config_with(config, Arc::new(kian_bundle::BundleHost)).await
+}
+
+/// assemble() from a kian.yaml path; mirrors Server::from_config_file
+/// (returns the server and the loaded config).
+pub async fn assemble_file(
+    path: impl AsRef<Path>,
+) -> Result<(kian_cli::server::Server, kian_cli::config::ServeConfig), kian_cli::server::ServeError>
+{
+    let config = kian_cli::config::ServeConfig::load(path)?;
+    let server = assemble(config.clone()).await?;
+    Ok((server, config))
+}
+
+/// Delegate the bundle half of an assembly to the reference bundle host, so a
+/// test host can contribute its own capability and still serve a config with a
+/// superagent section (ADR-113).
+pub fn assemble_bundle<'a>(
+    input: kian_cli::bundle::BundleSeamInput<'a>,
+) -> futures::future::BoxFuture<
+    'a,
+    Result<Option<Box<dyn kian_cli::bundle::BundleAssembly>>, kian_cli::server::ServeError>,
+> {
+    Box::pin(kian_bundle::assembly::assemble(input))
+}
+
+/// The reference bundle host, so a test that composes its own host can
+/// delegate the bundle half to it.
+pub use kian_bundle::BundleHost;

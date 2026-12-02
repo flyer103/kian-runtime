@@ -14,7 +14,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{force_no_proxy, spawn_mock_provider, temp_dir};
-use kian_cli::server::Server;
 use kian_core::events::{EndReason, Event, EventKind};
 use kian_core::model::SessionId;
 use kian_store::EventStore;
@@ -140,7 +139,7 @@ async fn the_serve_ticker_rotates_the_router_without_a_restart() {
     let sqlite = dir.join("kian.sqlite");
     let (provider_base, _mock) = spawn_mock_provider(0).await;
     let config_path = write_config(&dir, &provider_base, &sqlite);
-    let (server, _) = Server::from_config_file(&config_path)
+    let (server, _) = kian_testkit::assemble_file(&config_path)
         .await
         .expect("assemble the server");
     let server = Arc::new(server);

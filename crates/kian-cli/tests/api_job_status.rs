@@ -80,7 +80,7 @@ async fn boot(dir: &Path) -> (PathBuf, PathBuf, Arc<Server>) {
         std::env::set_var("KIAN_API_JOB_STATUS_KEY", "test-key");
     });
     let (config, sqlite) = write_config(dir);
-    let (server, _) = Server::from_config_file(&config)
+    let (server, _) = kian_testkit::assemble_file(&config)
         .await
         .expect("assemble server");
     (config, sqlite, Arc::new(server))

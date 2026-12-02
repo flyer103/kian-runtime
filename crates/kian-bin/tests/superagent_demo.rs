@@ -153,7 +153,7 @@ recovery:
 /// Spawns the assembled server on an ephemeral port (the pattern).
 async fn spawn_server(config_path: &std::path::Path) -> (String, Arc<Server>) {
     let server = Arc::new(
-        Server::from_config_file(config_path)
+        kian_testkit::assemble_file(config_path)
             .await
             .expect("assemble superagent server")
             .0,

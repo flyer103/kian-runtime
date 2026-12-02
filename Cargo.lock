@@ -1462,6 +1462,7 @@ version = "0.5.0"
 dependencies = [
  "axum",
  "futures",
+ "kian-bundle",
  "kian-cli",
  "kian-core",
  "kian-store",

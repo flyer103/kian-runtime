@@ -38,6 +38,13 @@ impl ExtensionHost for ProbeHost {
     fn tools(&self, _config: &ServeConfig) -> Result<Vec<Arc<dyn ToolProvider>>, ServeError> {
         Ok(vec![Arc::new(ProbeTools)])
     }
+
+    fn assemble<'a>(
+        &'a self,
+        input: kian_cli::bundle::BundleSeamInput<'a>,
+    ) -> BoxFuture<'a, Result<Option<Box<dyn kian_cli::bundle::BundleAssembly>>, ServeError>> {
+        common::assemble_bundle(input)
+    }
 }
 
 /// A host that contributes one channel adapter of an unknown type (ADR-100).
@@ -65,6 +72,13 @@ impl ExtensionHost for ProbeChannelHost {
             adapters,
             ..ChannelContribution::default()
         })
+    }
+
+    fn assemble<'a>(
+        &'a self,
+        input: kian_cli::bundle::BundleSeamInput<'a>,
+    ) -> BoxFuture<'a, Result<Option<Box<dyn kian_cli::bundle::BundleAssembly>>, ServeError>> {
+        common::assemble_bundle(input)
     }
 }
 
@@ -471,6 +485,13 @@ impl ExtensionHost for ProbeDriverHost {
             drove: Arc::clone(&self.drove),
         })))
     }
+
+    fn assemble<'a>(
+        &'a self,
+        input: kian_cli::bundle::BundleSeamInput<'a>,
+    ) -> BoxFuture<'a, Result<Option<Box<dyn kian_cli::bundle::BundleAssembly>>, ServeError>> {
+        common::assemble_bundle(input)
+    }
 }
 
 /// The out-of-tree control flow: one turn, no provider call. Everything it
@@ -647,6 +668,13 @@ impl ExtensionHost for ProbeAssemblyHost {
             applied: Arc::clone(&self.applied),
         });
         Ok(())
+    }
+
+    fn assemble<'a>(
+        &'a self,
+        input: kian_cli::bundle::BundleSeamInput<'a>,
+    ) -> BoxFuture<'a, Result<Option<Box<dyn kian_cli::bundle::BundleAssembly>>, ServeError>> {
+        common::assemble_bundle(input)
     }
 }
 

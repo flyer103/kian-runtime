@@ -242,7 +242,7 @@ recovery:
 
 async fn spawn_server(config_path: &std::path::Path, dir: &std::path::Path) -> Fixture {
     let server = Arc::new(
-        Server::from_config_file(config_path)
+        kian_testkit::assemble_file(config_path)
             .await
             .expect("assemble async server")
             .0,

@@ -61,7 +61,7 @@ async fn ops_rpc(
 
 async fn spawn_server(config_path: &Path) -> (String, Arc<Server>) {
     let server = Arc::new(
-        Server::from_config_file(config_path)
+        kian_testkit::assemble_file(config_path)
             .await
             .expect("assemble server")
             .0,

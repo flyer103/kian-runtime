@@ -168,7 +168,7 @@ async fn seed_terminal(sqlite: &Path, session: SessionId, reason: EndReason) {
 
 async fn spawn_server(config_path: &Path) -> (String, Arc<Server>) {
     let server = Arc::new(
-        Server::from_config_file(config_path)
+        kian_testkit::assemble_file(config_path)
             .await
             .expect("assemble superagent server")
             .0,

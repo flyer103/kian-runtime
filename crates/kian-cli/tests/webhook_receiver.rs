@@ -118,7 +118,7 @@ recovery:
 /// Spawns the assembled server on an ephemeral port.
 async fn spawn_server(config_path: &std::path::Path) -> (String, std::sync::Arc<Server>) {
     let server = std::sync::Arc::new(
-        Server::from_config_file(config_path)
+        kian_testkit::assemble_file(config_path)
             .await
             .expect("assemble github server")
             .0,
@@ -276,7 +276,7 @@ async fn configured_route_without_secret_refuses_to_start() {
     let (provider_base, _mock) =
         spawn_scripted_provider(vec![ScriptedResponse::Text("never reached".into())], 0).await;
     let config = write_github_config(&dir, &provider_base);
-    let error = match Server::from_config_file(&config).await {
+    let error = match kian_testkit::assemble_file(&config).await {
         Ok(_) => panic!("must refuse to start without the webhook secret"),
         Err(error) => error.to_string(),
     };

@@ -21,7 +21,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::{force_no_proxy, temp_dir};
-use kian_cli::server::Server;
 use kian_core::events::{EndReason, Event, EventKind, SCHEMA_VERSION};
 use kian_core::model::SessionId;
 use kian_store::{AppendGuard, EventStore};
@@ -135,7 +134,7 @@ impl Drop for ServeHandle {
 /// Boots the REAL server (assembly + all maintenance tickers) on `port`.
 async fn boot(config: &Path, port: u16) -> ServeHandle {
     let server = Arc::new(
-        Server::from_config_file(config)
+        kian_testkit::assemble_file(config)
             .await
             .expect("assemble server")
             .0,

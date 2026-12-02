@@ -15,5 +15,6 @@ uuid.workspace = true
 serde_json.workspace = true
 futures.workspace = true
 kian-cli.workspace = true
+kian-bundle.workspace = true
 kian-core.workspace = true
 kian-store.workspace = true

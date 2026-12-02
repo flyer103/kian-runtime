@@ -204,11 +204,7 @@ async fn cache_stability_consecutive_requests_share_prefix_and_metrics_expose_it
     let config_path = write_config(&dir, &sqlite, &provider_base, "127.0.0.1:0");
 
     let config = kian_cli::config::ServeConfig::load(&config_path).expect("config loads");
-    let server = Arc::new(
-        kian_cli::server::Server::from_config(config)
-            .await
-            .expect("server"),
-    );
+    let server = Arc::new(kian_testkit::assemble(config).await.expect("server"));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");

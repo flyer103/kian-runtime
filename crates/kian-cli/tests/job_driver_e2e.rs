@@ -1,6 +1,5 @@
 use kian_cli::config::ServeConfig;
 use kian_cli::job_runtime::{StoreRunLookupPort, run_port_for_ctx};
-use kian_cli::server::Server;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -81,7 +80,7 @@ async fn a_job_only_server_assembles_without_a_router_resident() {
     unsafe { std::env::set_var("KIAN_JOB_DRIVER_KEY", "test-key") };
     let root = std::env::temp_dir().join(format!("kian-job-driver-e2e-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).expect("temp dir");
-    let server = Server::from_config(config(&root))
+    let server = kian_testkit::assemble(config(&root))
         .await
         .expect("job-only server assembles");
     assert!(

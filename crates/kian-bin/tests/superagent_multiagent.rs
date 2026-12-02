@@ -144,7 +144,7 @@ recovery:
 /// the resident Router's own drain, not the HTTP surface).
 async fn boot(config_path: &std::path::Path) -> Arc<Server> {
     Arc::new(
-        Server::from_config_file(config_path)
+        kian_testkit::assemble_file(config_path)
             .await
             .expect("assemble superagent server")
             .0,
@@ -408,7 +408,7 @@ async fn an_unknown_key_in_the_multiagent_block_refuses_to_boot() {
         &worker_base,
         Some("  multiagent:\n    timeout_ms: 5\n"),
     );
-    let err = Server::from_config_file(&config)
+    let err = kian_testkit::assemble_file(&config)
         .await
         .err()
         .expect("the wrong spelling must refuse to boot");
@@ -449,7 +449,7 @@ async fn malformed_or_zero_bounds_refuse_to_boot_with_the_key_named() {
     ] {
         let dir = temp_dir("c5-zero-bounds");
         let config = write_config(&dir, &router_base, &worker_base, Some(fragment));
-        let err = Server::from_config_file(&config)
+        let err = kian_testkit::assemble_file(&config)
             .await
             .err()
             .expect("zero/malformed bounds must refuse to boot");

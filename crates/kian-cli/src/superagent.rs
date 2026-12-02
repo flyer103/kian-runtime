@@ -991,8 +991,6 @@ pub type SharedLoopDriver = kian_orchestrator::SharedDriver;
 pub enum ServeLoopDriver {
     /// built-in: one loop, the default agent (unchanged behavior).
     Plain(Arc<ReActLoop>),
-    /// Super-agent: resident Router / spawned workers / plain sessions.
-    SuperAgent(Arc<SuperAgentDriver>),
     /// Agent memory (round 8): plain sessions unchanged, the dreamer
     /// agent's DreamDriver for sessions carrying a dream request.
     Memory(Arc<crate::memory::MemoryLoopDriver>),
@@ -1290,7 +1288,6 @@ impl LoopDriver for ServeLoopDriver {
     fn drive(&self, ctx: DrainCtx) -> BoxStream<'static, LoopOutcome> {
         match self {
             Self::Plain(loop_) => loop_.drive(ctx),
-            Self::SuperAgent(driver) => driver.drive(ctx),
             Self::Memory(driver) => driver.drive(ctx),
             Self::External(driver) => driver.drive(ctx),
             Self::Host(driver) => driver.as_ref().drive(ctx),
