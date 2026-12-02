@@ -431,7 +431,8 @@ problem is the reason phase 2 needs its own design, not a flag.
 | `kian-harness` | shared skeleton: session trait, driver state machine, dedup, budget, approval policy, fixture script runner, capabilities |
 | `kian-claude` | Claude Code adapter: spawn, stream-json codec, control requests, approval translation |
 | `kian-codex` | Codex adapter: spawn, JSON-RPC client, thread/turn lifecycle, approval translation |
-| `kian-cli` | config + assembly: the per-harness mounts (`HarnessMounts`: one shared driver per declared harness), the per-agent inner-loop selection, ctx ports over `DrainCtx`, `tool/post` ports, the per-spawn `session/created` marker |
+| `kian-cli` | config + assembly: the per-harness mounts (`HarnessMounts`: one shared driver per declared harness, a host-contributed driver taking precedence when the extension host supplies one, [ADR-119](decisions/ADR-119-harness-contribution-seam.md)), the per-agent inner-loop selection, ctx ports over `DrainCtx`, `tool/post` ports, the per-spawn `session/created` marker |
+| `ExtensionHost::harnesses` | out-of-tree contribution of named harness drivers (`HarnessContribution`); the kernel keeps selection, validation and the durable marker, and the bundle mounts a contributed driver ahead of the in-tree adapter ([ADR-119](decisions/ADR-119-harness-contribution-seam.md)) |
 
 Assembly follows the existing dsh mount ([`plugins.rs`](../crates/kian-cli/src/plugins.rs) lines
 1112–1127, [`superagent.rs`](../crates/kian-cli/src/superagent.rs) lines 906–925): only the
@@ -487,6 +488,13 @@ end and the worker slot is reclaimed instead of parked forever — see §9 A12.
 `superagent.roster[].harness` choose `kian | dsh | claude | codex` per worker agent in one serve;
 the sides share the declared mounts, the tool ownership is per agent, and the `session/created`
 marker is per spawn. See §6.1/§6.2 and acceptance row A13.
+
+**Phase 1.8 (ADR-119, landed).** The harness mounts become host-contributable:
+`ExtensionHost::harnesses` returns named `ExtensionLoopDriver`s, validated against the declared
+`superagent.harness` sections (the built-in `kian` loop is not a mount, and an undeclared name
+refuses assembly), and the bundle mounts a contributed driver ahead of the in-tree adapter. No
+wire, event, store or config change; moving the adapter crates out of the kernel is the next
+phase.
 
 **Phase 2.** Harness approvals dispatch at `tool/pre` (ADR-045; landed), conversation resume
 across drains (ADR-047; this change), durable interactive

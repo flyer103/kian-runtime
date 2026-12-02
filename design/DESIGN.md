@@ -2291,6 +2291,18 @@ write and the recovery outcome; the host owns only the control flow. A contribut
 none, so the kernel binary's driver selection is unchanged. No event kind, wire method or session
 byte changes.
 
+**Extension-contributed harness mounts.** A host can supply the drivers for the harness bridges
+too: `ExtensionHost::harnesses` returns a `HarnessContribution` of named `ExtensionLoopDriver`s,
+lent the config and the hook bus ([ADR-119](decisions/ADR-119-harness-contribution-seam.md)). The
+kernel keeps selection, validation and the durable marker: a contributed name must be a declared
+`superagent.harness` mount (the built-in `kian` loop is not a mount) or assembly refuses, the
+per-assignee resolution and the `session/created.bridge` bytes are unchanged, and the bundle
+mounts the driver once through `kian-orchestrator::ExtensionLoop` (`WorkerInnerDriver::Host`). A
+contributed mount wins over the in-tree adapter for that name, so an adapter can leave the kernel
+without changing the config shape or a session byte. This is additive to ADR-105: the
+session-wide `loop_driver()` stays exclusive with the bundle, while named harness mounts are
+per-assignee inner worker loops inside a bundle serve.
+
 **The engine runs one erased driver.** Assembly still resolves a concrete driver (the built-in loop, the bundle router, the memory router or a host-contributed one) — the memory merge reads that concrete enum before wrapping — but the engine is handed a single `kian_orchestrator::SharedDriver`, a wrapper over `Arc<dyn LoopDriver<Ctx = DrainCtx>>` ([ADR-108](decisions/ADR-108-object-safe-engine-driver.md)). The kernel engine handles therefore name no bundle driver type, so the bundle assembly can leave the kernel while the engine keeps the same signature; `LoopDriver` stays the core contract seam and only the engine-side handle is erased.
 
 **The kernel holds a bundle handle, not a bundle type.** The assembled bundle (the `superagent:` section runtime) is stored as `Arc<dyn BundleRuntime>`: a metrics fragment, the mock-channel names and injection, the GitHub webhook hand-off, plus an `as_any` hatch for a caller that owns the concrete type ([ADR-109](decisions/ADR-109-bundle-runtime-handle.md)). Assembly erases the runtime once; the kernel never names it, so an out-of-tree host can hand back a runtime the kernel did not construct.

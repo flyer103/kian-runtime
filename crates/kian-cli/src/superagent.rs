@@ -1192,6 +1192,10 @@ pub enum WorkerInnerDriver {
     React(Arc<ReActLoop>),
     Dsh(Arc<kian_dsh::DshDriver>),
     Bridge(Arc<kian_harness::BridgeDriver>),
+    /// A host-contributed mount (ADR-119): the same drain-scoped port the
+    /// kernel's own extension loop uses, so the adapter lives out of tree
+    /// while the engine keeps fencing, the end write and recovery.
+    Host(Arc<kian_orchestrator::ExtensionLoop>),
 }
 
 impl LoopDriver for WorkerInnerDriver {
@@ -1206,6 +1210,7 @@ impl LoopDriver for WorkerInnerDriver {
             Self::Bridge(driver) => {
                 driver.drive(Arc::new(DrainBridgeCtx(ctx)) as Arc<dyn kian_harness::BridgeCtx>)
             }
+            Self::Host(driver) => driver.drive(ctx),
         }
     }
 }
@@ -1249,6 +1254,9 @@ pub struct HarnessMounts {
         std::collections::BTreeMap<crate::config::HarnessKey, Arc<kian_harness::BridgeDriver>>,
     /// The declared dsh driver (shared across every side that selects it).
     pub dsh: Option<Arc<kian_dsh::DshDriver>>,
+    /// Host-contributed mounts by configured harness name (ADR-119). A name
+    /// present here shadows the in-tree adapter of the same name.
+    pub host: std::collections::BTreeMap<String, Arc<dyn kian_core::seams::ExtensionLoopDriver>>,
     /// The default worker template's inner loop.
     pub worker: crate::config::HarnessKey,
     /// Each roster entry's inner loop, keyed by entry id.
@@ -1265,6 +1273,13 @@ impl HarnessMounts {
     /// caller supplies the per-side `ReActLoop`).
     #[must_use]
     pub fn bridged_inner(&self, key: crate::config::HarnessKey) -> Option<WorkerInnerDriver> {
+        // ADR-119: the host's named mount wins over the in-tree adapter. The
+        // kernel still decided *which* harness this side selects.
+        if let Some(driver) = self.host.get(key.config_key()) {
+            return Some(WorkerInnerDriver::Host(Arc::new(
+                kian_orchestrator::ExtensionLoop::new(Arc::clone(driver)),
+            )));
+        }
         match key {
             crate::config::HarnessKey::Kian => None,
             crate::config::HarnessKey::Dsh => Some(WorkerInnerDriver::Dsh(Arc::clone(

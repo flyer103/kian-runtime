@@ -108,6 +108,8 @@ pub struct BundleSeamInput<'a> {
     pub ctx: &'a mut Ctx,
     /// The resident re-arm walk, borrowed from the kernel.
     pub rotation_stream: &'a Arc<RotationStreamFn>,
+    /// The named harness mounts the host contributes (ADR-119).
+    pub harnesses: Option<&'a crate::host::HarnessContribution>,
 }
 
 /// The `Server` fields a bundle supplies (ADR-112).

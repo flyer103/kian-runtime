@@ -55,6 +55,7 @@ pub async fn assemble(
         redactor,
         plugins,
         rotation_stream,
+        harnesses,
         ..
     } = input;
     let Some(sa) = config.superagent.as_ref() else {
@@ -409,8 +410,13 @@ pub async fn assemble(
                 .map_err(ServeError::Assembly)?,
         );
     }
-    let harness_mounts =
-        assemble_harness_mounts(sa, capture_hub.as_ref(), hooks, harness_markers.clone())?;
+    let harness_mounts = assemble_harness_mounts(
+        sa,
+        capture_hub.as_ref(),
+        hooks,
+        harness_markers.clone(),
+        harnesses,
+    )?;
     plugins.register(SuperAgentPlugin {
         router_enabled: !sa.router.is_disabled(),
         router_binding: Arc::clone(&router_binding),

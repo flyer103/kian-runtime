@@ -16,9 +16,15 @@ pub(crate) fn assemble_harness_mounts(
     capture_hub: Option<&std::sync::Arc<kian_cli::capture::CaptureHub>>,
     hooks: &kian_plugin::hooks::HookBus,
     markers: kian_cli::superagent::BridgeMarkers,
+    harnesses: Option<&kian_cli::host::HarnessContribution>,
 ) -> Result<kian_cli::superagent::HarnessMounts, ServeError> {
     use kian_cli::config::HarnessKey;
     let capture_base = capture_hub.map(|hub| hub.base_url());
+    // ADR-119: the names the config declares. A host-contributed mount that
+    // names anything else is refused rather than mounted where no template
+    // can select it.
+    let mut declared: std::collections::BTreeMap<String, HarnessKey> =
+        std::collections::BTreeMap::new();
     let mut bridges: std::collections::BTreeMap<
         HarnessKey,
         std::sync::Arc<kian_harness::BridgeDriver>,
@@ -82,6 +88,7 @@ pub(crate) fn assemble_harness_mounts(
                         as std::sync::Arc<dyn kian_harness::CaptureSource>);
         }
         bridges.insert(key, std::sync::Arc::new(driver));
+        declared.insert(key.config_key().to_owned(), key);
     }
     let dsh = sa
         .harness
@@ -90,6 +97,35 @@ pub(crate) fn assemble_harness_mounts(
         .map(DshHarnessConfig::to_runtime)
         .transpose()?
         .map(|config| std::sync::Arc::new(kian_dsh::DshDriver::new(config)));
+    if dsh.is_some() {
+        declared.insert(HarnessKey::Dsh.config_key().to_owned(), HarnessKey::Dsh);
+    }
+    // ADR-119: a contributed mount shadows the in-tree adapter of the same
+    // name; the kernel keeps the selection and the marker bytes. Fail-closed
+    // on an undeclared name, and never on kian (the built-in loop is not a
+    // mount).
+    let mut host_drivers: std::collections::BTreeMap<
+        String,
+        std::sync::Arc<dyn kian_core::seams::ExtensionLoopDriver>,
+    > = std::collections::BTreeMap::new();
+    if let Some(contribution) = harnesses {
+        for (name, driver) in &contribution.drivers {
+            let key = HarnessKey::parse(name).map_err(|e| {
+                ServeError::Assembly(format!("extension harness mount {name}: {e}"))
+            })?;
+            if key == HarnessKey::Kian {
+                return Err(ServeError::Assembly(
+                    "extension harness mount kian: the built-in loop is not a mount".into(),
+                ));
+            }
+            if !declared.contains_key(key.config_key()) {
+                return Err(ServeError::Assembly(format!(
+                    "extension harness mount {name} is not declared in superagent.harness (fail-closed)"
+                )));
+            }
+            host_drivers.insert(name.clone(), std::sync::Arc::clone(driver));
+        }
+    }
     let worker = sa.worker_harness_key().map_err(ServeError::Config)?;
     let per_agent = sa.per_agent_harness();
     let assignees = if per_agent {
@@ -103,6 +139,7 @@ pub(crate) fn assemble_harness_mounts(
     Ok(kian_cli::superagent::HarnessMounts {
         bridges,
         dsh,
+        host: host_drivers,
         worker,
         assignees,
         markers,

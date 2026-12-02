@@ -68,6 +68,23 @@ pub struct HostChannels {
     pub voice: BTreeSet<String>,
 }
 
+/// The named harness mounts an out-of-tree host contributes (ADR-119).
+///
+/// The kernel keeps the harness slot: the closed superagent.harness.*
+/// grammar, the per-worker/per-roster selection, the session/created
+/// bridge markers and the capture classification. A host that owns the
+/// adapter crates contributes the drivers instead, and the reference bundle
+/// mounts them in place of the in-tree adapters. A contributed driver sees
+/// only the store-free drain port (ExtensionLoopDriver), so fencing, the
+/// single end write and recovery stay in the engine.
+#[derive(Default)]
+pub struct HarnessContribution {
+    /// Driver by configured harness name (claude | codex | dsh). Every
+    /// name must be declared in superagent.harness (fail-closed at
+    /// assembly); kian is the built-in loop and cannot be contributed.
+    pub drivers: BTreeMap<String, Arc<dyn ExtensionLoopDriver>>,
+}
+
 /// The out-of-tree contribution seam (ADR-098).
 ///
 /// A host is the composition root of an extension binary. The kernel's own
@@ -101,6 +118,23 @@ pub trait ExtensionHost: Send + Sync + 'static {
     fn channels(&self, config: &ServeConfig) -> Result<ChannelContribution, ServeError> {
         let _ = config;
         Ok(ChannelContribution::default())
+    }
+
+    /// The named harness mounts the host owns (ADR-119).
+    ///
+    /// The kernel keeps the harness slot (grammar, selection, marker bytes);
+    /// a host that owns the adapter crates contributes one driver per
+    /// declared harness name, and the bundle mounts it in place of the
+    /// in-tree adapter. The hook bus is lent so a contributed driver can
+    /// build its own tool/pre port. Returning an empty contribution leaves
+    /// the kernel's assembled mounts byte-identical to the in-tree ones.
+    fn harnesses(
+        &self,
+        config: &ServeConfig,
+        hooks: &kian_plugin::hooks::HookBus,
+    ) -> Result<HarnessContribution, ServeError> {
+        let _ = (config, hooks);
+        Ok(HarnessContribution::default())
     }
 
     /// The media tools provider when the host owns the `media:` section (ADR-104).

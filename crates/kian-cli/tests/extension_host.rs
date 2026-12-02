@@ -17,9 +17,10 @@ use common::{
     write_config_with,
 };
 use futures::future::BoxFuture;
-use kian_cli::config::ServeConfig;
-use kian_cli::host::{ChannelContribution, ExtensionHost};
+use kian_cli::config::{HarnessKey, ServeConfig};
+use kian_cli::host::{ChannelContribution, ExtensionHost, HarnessContribution};
 use kian_cli::server::{ServeError, Server};
+use kian_cli::superagent::{BridgeMarkers, HarnessMounts, WorkerInnerDriver};
 use kian_core::seams::{
     ChannelAdapter, ChannelDelivery, ChannelError, ChannelEvent, DrainAccess, ExtensionLoopDriver,
     LoopOutcome, SendReceipt, ToolCall, ToolError, ToolProvider, ToolResult, ToolSchema,
@@ -760,6 +761,210 @@ async fn a_failing_assembly_contribution_refuses_boot() {
     };
     assert!(
         message.contains("probe host cannot assemble"),
+        "unexpected refusal: {message}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// ADR-119: host-contributed harness mounts
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_contributed_harness_mount_wins_over_the_in_tree_adapter() {
+    let mut host = BTreeMap::new();
+    host.insert(
+        "claude".to_owned(),
+        Arc::new(ProbeDriver {
+            drove: Arc::new(AtomicUsize::new(0)),
+        }) as Arc<dyn ExtensionLoopDriver>,
+    );
+    let mounts = HarnessMounts {
+        bridges: BTreeMap::new(),
+        dsh: None,
+        host,
+        worker: HarnessKey::Claude,
+        assignees: BTreeMap::new(),
+        markers: BridgeMarkers::default(),
+        per_agent: true,
+    };
+    assert!(matches!(
+        mounts.bridged_inner(HarnessKey::Claude),
+        Some(WorkerInnerDriver::Host(_))
+    ));
+    assert!(mounts.bridged_inner(HarnessKey::Kian).is_none());
+}
+
+/// A host that contributes one named harness mount and counts the calls.
+struct ProbeHarnessHost {
+    calls: Arc<AtomicUsize>,
+    name: &'static str,
+}
+
+impl ExtensionHost for ProbeHarnessHost {
+    fn name(&self) -> &str {
+        "probe-harness-host"
+    }
+
+    fn harnesses(
+        &self,
+        _config: &ServeConfig,
+        _hooks: &kian_plugin::hooks::HookBus,
+    ) -> Result<HarnessContribution, ServeError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let mut drivers: BTreeMap<String, Arc<dyn ExtensionLoopDriver>> = BTreeMap::new();
+        drivers.insert(
+            self.name.to_owned(),
+            Arc::new(ProbeDriver {
+                drove: Arc::new(AtomicUsize::new(0)),
+            }) as Arc<dyn ExtensionLoopDriver>,
+        );
+        Ok(HarnessContribution { drivers })
+    }
+
+    fn assemble<'a>(
+        &'a self,
+        input: kian_cli::bundle::BundleSeamInput<'a>,
+    ) -> BoxFuture<'a, Result<Option<Box<dyn kian_cli::bundle::BundleAssembly>>, ServeError>> {
+        common::assemble_bundle(input)
+    }
+}
+
+fn write_harness_config(
+    dir: &std::path::Path,
+    provider_base: &str,
+    declared: bool,
+) -> std::path::PathBuf {
+    let sqlite = dir.join("kian.sqlite");
+    // The declaration alone is what the host contribution is checked against; the
+    // selection path (a bridged worker template or roster entry) is covered by the
+    // unit test above, because a bridged default worker template owns its tools and
+    // the provider profile still requires a runnable worker toolset.
+    let (section, worker_tools) = if declared {
+        (
+            "  harness:\n    claude:\n      command: /bin/true\n",
+            "    tools: [\"fs_read\", \"fs_write\", \"exec\"]\n",
+        )
+    } else {
+        ("", "    tools: [\"fs_read\", \"fs_write\", \"exec\"]\n")
+    };
+    let yaml = format!(
+        r#"listen: "127.0.0.1:0"
+storage:
+  sqlite: "{sqlite}"
+agent:
+  id: default
+  model_slots:
+    main:
+      provider: mock
+      model: mock-model
+  tools: ["fs_read"]
+agents:
+  router:
+    id: router
+    version: 3
+    model_slots:
+      router:
+        provider: mock
+        model: mock-router
+    tools: ["spawn_worker", "reply", "deliver_structured"]
+  worker:
+    id: worker
+    version: 7
+    model_slots:
+      main:
+        provider: mock
+        model: mock-worker
+{worker_tools}superagent:
+  router:
+    session_id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    agent: router
+    slot: router
+  worker:
+    agent: worker
+  subscriptions:
+    - channel: mock-im
+      match: always
+      route: router
+  channels:
+    mock-im:
+      type: mock-im
+{section}providers:
+  mock:
+    base_url: "{provider_base}"
+    api_key_env: KIAN_E2E_API_KEY
+plugins: ["openai-compat", "local-tools", "superagent"]
+drain:
+  max_iterations: 8
+tools:
+  root: "{dir}"
+  exec_timeout_ms: 5000
+recovery:
+  budget:
+    tokens: 16
+    wall_clock_ms: 300000
+    retry_cost_tokens: 1
+  rules:
+    - class: unknown
+      action: fail
+"#,
+        sqlite = sqlite.display(),
+        dir = dir.display(),
+        section = section,
+        worker_tools = worker_tools,
+    );
+    let path = dir.join("kian.yaml");
+    std::fs::write(&path, yaml).expect("write harness config");
+    path
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_harness_mount_assembles_through_the_bundle() {
+    force_no_proxy();
+    let dir = temp_dir("ext-host-harness");
+    let (provider_base, _mock) = spawn_mock_provider(0).await;
+    let path = write_harness_config(&dir, &provider_base, true);
+    let config = ServeConfig::load(&path).expect("config loads");
+    let calls = Arc::new(AtomicUsize::new(0));
+    Server::from_config_with(
+        config,
+        Arc::new(ProbeHarnessHost {
+            calls: Arc::clone(&calls),
+            name: "claude",
+        }),
+    )
+    .await
+    .expect("the host harness mount assembles");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the host harness hook ran once"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_harness_mount_must_be_declared() {
+    force_no_proxy();
+    let dir = temp_dir("ext-host-harness-undeclared");
+    let (provider_base, _mock) = spawn_mock_provider(0).await;
+    let path = write_harness_config(&dir, &provider_base, false);
+    let config = ServeConfig::load(&path).expect("config loads");
+    let err = match Server::from_config_with(
+        config,
+        Arc::new(ProbeHarnessHost {
+            calls: Arc::new(AtomicUsize::new(0)),
+            name: "claude",
+        }),
+    )
+    .await
+    {
+        Ok(_) => panic!("an undeclared host mount must be refused"),
+        Err(err) => err,
+    };
+    let ServeError::Assembly(message) = err else {
+        panic!("expected an assembly refusal, got {err:?}");
+    };
+    assert!(
+        message.contains("is not declared in superagent.harness"),
         "unexpected refusal: {message}"
     );
 }

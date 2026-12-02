@@ -686,6 +686,16 @@ returns an out-of-tree `ExtensionLoopDriver`, and the engine runs it through the
 outcome. The kernel host contributes none, a contribution and the `superagent:` bundle are refused
 together, and no event, wire, store or metrics surface changes.
 
+Harness bridges take a third, narrower contribution point
+([ADR-119](../design/decisions/ADR-119-harness-contribution-seam.md)): `ExtensionHost::harnesses`
+returns named `ExtensionLoopDriver`s, and the bundle mounts a contributed driver for a declared
+`superagent.harness` entry ahead of the in-tree adapter. The kernel keeps the harness vocabulary,
+selection, validation and the per-spawn `session/created.bridge` marker; a contributed name that
+is undeclared, unparseable or the built-in `kian` loop refuses assembly. The contribution is
+additive to the session-wide `loop_driver()` seam, which stays exclusive with the bundle: a named
+harness mount is one inner worker loop selected per roster entry or worker template, so a serve
+can run a bridged worker beside a built-in one.
+
 A bundle that needs to register plugins sees the same seam
 ([ADR-107](../design/decisions/ADR-107-extension-assembly-plugins.md)): `ExtensionHost::contribute`
 receives an `AssemblyContext` — the plugin set, the typed `Ctx` registry and the opened event store —
@@ -736,6 +746,7 @@ binary mounts none of them.
 | P3.3 | kian-bundle | the job CLI verbs (`kian job run/resume/cancel/status/list`) and the self-evidence/self-verify verbs move to the reference bundle; `kian-cli` keeps the job-status/metrics/cost read planes, the `superagent.jobs` config surface and `kian self inspect`, and every event, wire, store and config shape is unchanged | landed |
 | P3.4 | kian-bundle | the conductor's store/port adapters (`job_runtime`: the drain run port, the alert/child-cancel/run-lookup ports, the trigger assembly and the clock) move to the reference bundle; the kernel keeps the whole-`superagent` default directory and the honest unmounted-run verdict, and no event, wire, store or config shape changes | landed |
 | P3.5 | kian-bundle | the publish tool and its worker tool scope (`selfdev_publish`, `selfdev_tool`) move to the reference bundle behind a `JobBundlePolicy::tool_scope` hook; the kernel mounts what the policy contributes and names no selfdev type, and no event, wire, store or config shape changes | landed |
+| P3.6 (harness seam) | kian-cli, kian-bundle | `ExtensionHost::harnesses` + `HarnessContribution`: named out-of-tree harness drivers, validated against the declared `superagent.harness` sections and mounted ahead of the in-tree adapter (`WorkerInnerDriver::Host`); selection, the `session/created.bridge` marker, the config grammar and every event, wire and store shape stay unchanged ([ADR-119](../design/decisions/ADR-119-harness-contribution-seam.md)) | landed |
 | P1 (closure) | kian-cli, kian-store | the read model, cost/economics and the off-peak deferral stay kernel semantics: the serving form over the event stream, the frozen job-status/metrics read plane, and the inbox eligibility gate that commits with the admitted row. An extension builds its own projections from the export/SSE surface instead ([ADR-118](../design/decisions/ADR-118-read-model-cost-and-off-peak-stay-in-the-kernel.md)) | landed |
 
 Non-goals recorded with the phase: no plugin replacement (a plugin contributes typed `Ctx`

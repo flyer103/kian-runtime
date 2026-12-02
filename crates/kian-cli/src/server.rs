@@ -648,6 +648,9 @@ impl Server {
         });
         let mut bundle: Option<Box<dyn crate::bundle::BundleAssembly>> = if superagent_cfg.is_some()
         {
+            // ADR-119: the harness mounts are the host's contribution; the
+            // kernel keeps the grammar, the selection and the marker bytes.
+            let host_harnesses = host.harnesses(&config, &hooks)?;
             host.assemble(crate::bundle::BundleSeamInput {
                 config: &config,
                 store: &store,
@@ -660,6 +663,7 @@ impl Server {
                 plugins: &mut plugins,
                 ctx: &mut ctx,
                 rotation_stream: &rotation_stream,
+                harnesses: Some(&host_harnesses),
             })
             .await?
         } else {
