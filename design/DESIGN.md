@@ -2342,13 +2342,17 @@ estimate at read time, the same way `kian cost` renders a session total; the bun
 state and the projection writes no cost event, row, cache of authority or metrics label.
 
 Seam trait **definitions** (`ModelProvider`, `LoopDriver`, `ToolProvider`, `ExecBackend`,
-`RecoveryPolicySource`, and — as of the bundle — `ChannelAdapter` and `WatchdogSource`)
-live in `kian-core::seams`; the implementation crates listed above
+`RecoveryPolicySource`, and — as of the bundle — `ChannelAdapter`, `WatchdogSource` and
+`SessionBootstrap`) live in `kian-core::seams`; the implementation crates listed above
 (kian-llm, kian-loop, kian-exec, …) implement and re-export them. Design decision (risk 1): hosting the traits in the core keeps the orchestrator dependency tree free of provider
 crates while the built-in impls stay swappable. The seams follow the same rule:
 `ChannelAdapter` and `WatchdogSource` are definition-only in core (no impls, no new
 dependencies); their impls land in the bundle (`kian-superagent`) and `kian-exec`
-respectively (ADR-003: super-agent semantics stay out of the core).
+respectively (ADR-003: super-agent semantics stay out of the core). `SessionBootstrap`
+is the reverse case — the kernel implements it (creation-time memory injection) while the
+bundle's internal session creators call it, so a bundle crate cannot be its definition
+site without making the kernel depend on a bundle trait; it lives in the core and
+`kian-superagent` re-exports it ([ADR-106](decisions/ADR-106-kernel-owned-seams.md)).
 
 The KiandProto wire contract is deliberately declared **twice, once per half**:
 `kian-endpoint` and `kian-exec` each carry their own golden-pinned frame types and

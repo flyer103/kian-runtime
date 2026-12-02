@@ -102,7 +102,7 @@ pub struct Server {
     /// (resident boot, worker spawn, cron dispatch). `None` when no
     /// memory section is configured — every creator then runs
     /// byte-identically.
-    session_bootstrap: Option<Arc<dyn kian_superagent::SessionBootstrap>>,
+    session_bootstrap: Option<Arc<dyn kian_core::seams::SessionBootstrap>>,
     /// The webhook receiver secret (present iff a `type: github`
     /// channel is configured — the route is configured). Env-only:
     /// `KIAN_GITHUB_WEBHOOK_SECRET`, fail-closed at assembly.
@@ -1436,13 +1436,13 @@ impl Server {
                 sa.cron.global_max_concurrent()
             });
 
-        let session_bootstrap: Option<Arc<dyn kian_superagent::SessionBootstrap>> =
+        let session_bootstrap: Option<Arc<dyn kian_core::seams::SessionBootstrap>> =
             memory.as_ref().map(|memory| {
                 Arc::new(MemorySessionBootstrap {
                     memory: Arc::clone(memory),
                     store: store.clone(),
                     engine: Arc::clone(&engine),
-                }) as Arc<dyn kian_superagent::SessionBootstrap>
+                }) as Arc<dyn kian_core::seams::SessionBootstrap>
             });
         // ADR-040 phase 2: the runtime rotation planner. Armed only when
         // the superagent Router sets `rotate_after_events`; it holds the
@@ -2410,14 +2410,14 @@ async fn inject_memory_index_with(
 }
 
 /// ADR-038: the assembly's implementation of the bundle's
-/// [`kian_superagent::SessionBootstrap`] seam.
+/// [`kian_core::seams::SessionBootstrap`] seam.
 struct MemorySessionBootstrap {
     memory: Arc<MemoryAssembly>,
     store: EventStore,
     engine: Arc<Engine<ServeLoopDriver>>,
 }
 
-impl kian_superagent::SessionBootstrap for MemorySessionBootstrap {
+impl kian_core::seams::SessionBootstrap for MemorySessionBootstrap {
     fn bootstrap(
         &self,
         session: SessionId,

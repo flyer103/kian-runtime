@@ -2485,7 +2485,7 @@ pub struct JobOnlyServices {
 pub async fn start_job_services(
     services: Arc<JobOnlyServices>,
     store: EventStore,
-    session_bootstrap: Option<Arc<dyn kian_superagent::SessionBootstrap>>,
+    session_bootstrap: Option<Arc<dyn kian_core::seams::SessionBootstrap>>,
 ) -> Result<(), String> {
     if let Some(bootstrap) = session_bootstrap.as_ref() {
         services.spawner.install_bootstrap(Arc::clone(bootstrap));
@@ -2542,7 +2542,7 @@ pub async fn start_services(
     engine: Arc<Engine<ServeLoopDriver>>,
     store: EventStore,
     order: StartupOrder,
-    session_bootstrap: Option<Arc<dyn kian_superagent::SessionBootstrap>>,
+    session_bootstrap: Option<Arc<dyn kian_core::seams::SessionBootstrap>>,
     rotation: Option<crate::rotation::BootRotation>,
 ) -> Result<SuperAgentRuntime, String> {
     let router = services.profile.session;

@@ -40,9 +40,9 @@ use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use kian_core::events::{EndReason, EventKind};
 use kian_core::model::SessionId;
 use kian_core::seams::LoopDriver;
+use kian_core::seams::SessionBootstrap;
 use kian_core::state::project;
 use kian_orchestrator::{DrainCtx, Engine};
-use kian_superagent::SessionBootstrap;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -1599,11 +1599,11 @@ mod tests {
     use crate::cron_worktree::{TurnOutput, TurnRequest, TurnRunner, WorktreePolicy};
     use kian_core::events::{Event, SCHEMA_VERSION};
     use kian_core::model::{Epoch, InputRow};
+    use kian_core::seams::SessionBootstrap;
     use kian_core::seams::{LoopDriver, LoopOutcome};
     use kian_core::state::SessionState;
     use kian_orchestrator::{DrainCtx, Engine, EngineConfig};
     use kian_store::AppendGuard;
-    use kian_superagent::SessionBootstrap;
 
     fn channels() -> BTreeMap<String, crate::config::ChannelConfig> {
         serde_yaml::from_str("cron-jobs:\n  type: timer\n  timer:\n    interval_ms: 60000\n")

@@ -266,7 +266,7 @@ pub struct RuntimeRotation {
     /// The boot-time Router profile (session = the boot resolution).
     pub profile: kian_superagent::RouterProfile,
     /// ADR-038's memory index injection (the successor is fresh).
-    pub bootstrap: Option<Arc<dyn kian_superagent::SessionBootstrap>>,
+    pub bootstrap: Option<Arc<dyn kian_core::seams::SessionBootstrap>>,
     /// The mounted residency inbox (the judge prompt lands here).
     pub router_inbox: Arc<kian_superagent::RouterInbox>,
     /// The handoff's note redactor (the same secret policy as memory).
@@ -288,7 +288,7 @@ impl RuntimeRotation {
         threshold: u64,
         period_ms: u64,
         profile: kian_superagent::RouterProfile,
-        bootstrap: Option<Arc<dyn kian_superagent::SessionBootstrap>>,
+        bootstrap: Option<Arc<dyn kian_core::seams::SessionBootstrap>>,
         router_inbox: Arc<kian_superagent::RouterInbox>,
         redactor: SecretRedactor,
     ) -> Self {
