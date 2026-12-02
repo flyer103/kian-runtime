@@ -353,7 +353,7 @@ mod tests {
     fn a_diff_inside_the_surface_passes() {
         let (allow, deny) = surface();
         let verdict = check_surface(
-            &diff_for(&["crates/kian-cli/src/job_cli.rs"]),
+            &diff_for(&["crates/kian-bundle/src/job_cli.rs"]),
             &allow,
             &deny,
         );

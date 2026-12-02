@@ -18,7 +18,7 @@ use kian_store::EventStore;
 use kian_superagent::job::{outcome::RunOutcome, plan, status};
 use serde_json::{Value, json};
 
-use crate::job_status::{self, view_json};
+use kian_cli::job_status::{self, view_json};
 
 /// The cancel row's content. The conductor treats a promoted row whose
 /// content is this word as a cancel request (§5.4); any other message is an
@@ -452,8 +452,8 @@ pub async fn execute(command: &JobCommand) -> Result<String, JobCliError> {
     }
 }
 
-fn load_config(path: &Path) -> Result<crate::config::ServeConfig, String> {
-    crate::config::ServeConfig::load(path)
+fn load_config(path: &Path) -> Result<kian_cli::config::ServeConfig, String> {
+    kian_cli::config::ServeConfig::load(path)
         .map_err(|error| format!("config {}: {error}", path.display()))
 }
 
@@ -462,18 +462,18 @@ fn load_config(path: &Path) -> Result<crate::config::ServeConfig, String> {
 /// Both come from the same resolution the server arms with, so a run a
 /// command admits is byte-identical to a run a firing admits (§7.1).
 fn resolved(
-    config: &crate::config::ServeConfig,
+    config: &kian_cli::config::ServeConfig,
 ) -> Result<
     (
-        Vec<crate::config::CronRuntimeSchedule>,
-        crate::job_config::JobCatalog,
+        Vec<kian_cli::config::CronRuntimeSchedule>,
+        kian_cli::job_config::JobCatalog,
     ),
     String,
 > {
     let Some(superagent) = &config.superagent else {
         return Ok((
             Vec::new(),
-            crate::job_config::JobCatalog::new(Default::default(), Default::default()),
+            kian_cli::job_config::JobCatalog::new(Default::default(), Default::default()),
         ));
     };
     let cron = superagent
@@ -490,7 +490,7 @@ fn resolved(
 }
 
 pub(crate) async fn open_store(
-    config: &crate::config::ServeConfig,
+    config: &kian_cli::config::ServeConfig,
     read_only: bool,
 ) -> Result<EventStore, String> {
     if config.storage.is_postgres() {
@@ -650,8 +650,8 @@ async fn list(path: &Path, json_output: bool) -> Result<String, String> {
 }
 
 fn job_json(
-    catalog: &crate::job_config::JobCatalog,
-    job: &crate::job_config::ResolvedJob,
+    catalog: &kian_cli::job_config::JobCatalog,
+    job: &kian_cli::job_config::ResolvedJob,
     last_run: Option<&job_status::RunIndexEntry>,
 ) -> Value {
     let alerts: Vec<String> = catalog
@@ -727,7 +727,7 @@ async fn status_command(target: &str, path: &Path, json_output: bool) -> Result<
     Ok(status::render(&status.view))
 }
 
-fn unknown_job(catalog: &crate::job_config::JobCatalog, target: &str) -> String {
+fn unknown_job(catalog: &kian_cli::job_config::JobCatalog, target: &str) -> String {
     let declared: Vec<&str> = catalog.iter().map(|job| job.id.as_str()).collect();
     format!(
         "unknown job {target} - not declared under superagent.jobs ({}) \
@@ -755,7 +755,7 @@ async fn run_job(
     let (_schedules, catalog) = resolved(&config).map_err(refused)?;
     let (candidate, source, plan_path) = if let Some(plan_file) = inline_plan {
         (
-            crate::job_config::read_inline_plan(plan_file).map_err(usage)?,
+            kian_cli::job_config::read_inline_plan(plan_file).map_err(usage)?,
             kian_superagent::router::JobPlanSource::Inline,
             format!("--plan {}", plan_file.display()),
         )
@@ -781,12 +781,12 @@ async fn run_job(
         .as_ref()
         .map(|superagent| superagent.channels.clone())
         .unwrap_or_default();
-    let context_check = crate::job_config::job_plan_context_check(channels);
+    let context_check = kian_cli::job_config::job_plan_context_check(channels);
     let request = |selfdev: Option<Value>| kian_superagent::router::JobPlanAdmissionRequest {
         candidate: candidate.clone(),
         requested_job: job_id.to_string(),
         slot: slot.clone(),
-        trigger: crate::job_config::TRIGGER_MANUAL.to_string(),
+        trigger: kian_cli::job_config::TRIGGER_MANUAL.to_string(),
         source: source.clone(),
         selfdev,
         path: plan_path.clone(),
@@ -856,7 +856,7 @@ async fn run_job(
         }
         value
     });
-    let admission_store = crate::job_config::StoreJobAdmission::new(store.clone(), None);
+    let admission_store = kian_cli::job_config::StoreJobAdmission::new(store.clone(), None);
     let admitted = kian_superagent::router::admit_job_plan(
         admission_store.as_ref(),
         request(selfdev),
@@ -901,7 +901,7 @@ fn admission_selfdev(dir: &Path, base: Option<&str>) -> Result<Value, JobCliErro
     let manifest = crate::self_evidence::verify_pack(dir).map_err(pack_refusal)?;
     let manifest_bytes = std::fs::read(dir.join("manifest.json"))
         .map_err(|error| pack_refusal(format!("read manifest.json: {error}")))?;
-    let manifest_sha256 = crate::archive::sha256_hex(&manifest_bytes);
+    let manifest_sha256 = kian_cli::archive::sha256_hex(&manifest_bytes);
     let base_commit = base
         .map(str::to_string)
         .or_else(|| manifest.repo.commit.clone())
@@ -957,7 +957,7 @@ async fn recent_run_outcomes(
     job_id: &str,
     limit: u32,
 ) -> Result<Vec<RunOutcome>, String> {
-    let sessions = crate::cache_metrics::sessions_with_events(store)
+    let sessions = kian_cli::cache_metrics::sessions_with_events(store)
         .await
         .map_err(|error| format!("sessions: {error}"))?;
     let mut settled: Vec<(u64, RunOutcome)> = Vec::new();
@@ -1414,11 +1414,11 @@ mod tests {
 
     fn trigger_of_slot(slot: &str) -> &'static str {
         if slot.starts_with("manual:") {
-            crate::job_config::TRIGGER_MANUAL
+            kian_cli::job_config::TRIGGER_MANUAL
         } else if slot.starts_with(plan::ALERT_SLOT_PREFIX) {
-            crate::job_config::TRIGGER_ALERT
+            kian_cli::job_config::TRIGGER_ALERT
         } else {
-            crate::job_config::TRIGGER_CRON
+            kian_cli::job_config::TRIGGER_CRON
         }
     }
 
@@ -2058,15 +2058,15 @@ superagent:
     fn a_slot_token_names_its_trigger() {
         assert_eq!(
             trigger_of_slot("manual:ABC"),
-            crate::job_config::TRIGGER_MANUAL
+            kian_cli::job_config::TRIGGER_MANUAL
         );
         assert_eq!(
             trigger_of_slot("alert:digest@x"),
-            crate::job_config::TRIGGER_ALERT
+            kian_cli::job_config::TRIGGER_ALERT
         );
         assert_eq!(
             trigger_of_slot("2026-11-23T09:00:00+08:00"),
-            crate::job_config::TRIGGER_CRON
+            kian_cli::job_config::TRIGGER_CRON
         );
     }
 
@@ -2220,7 +2220,7 @@ superagent:
         assert!(replay.contains("deduplicated=true"), "{replay}");
         let session = plan::run_session("digest", "manual:CANCEL");
         let store = block_on(open_store(
-            &crate::config::ServeConfig::load(&config).expect("config"),
+            &kian_cli::config::ServeConfig::load(&config).expect("config"),
             true,
         ))
         .expect("store");
@@ -2271,13 +2271,13 @@ superagent:
         .expect("run");
         let run = "digest@manual:TERMINAL";
         let session = plan::run_session("digest", "manual:TERMINAL");
-        let loaded = crate::config::ServeConfig::load(&config).expect("config");
+        let loaded = kian_cli::config::ServeConfig::load(&config).expect("config");
         let (_, catalog) = resolved(&loaded).expect("jobs");
         let declared = catalog.job("digest").expect("declared job");
         let marker = status::marker_payload(
             "digest",
             "manual:TERMINAL",
-            crate::job_config::TRIGGER_MANUAL,
+            kian_cli::job_config::TRIGGER_MANUAL,
             &declared.plan,
         );
         let store = block_on(open_store(&loaded, false)).expect("store");

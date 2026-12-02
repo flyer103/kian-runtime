@@ -208,7 +208,7 @@ fn main() -> ExitCode {
 }
 
 fn job(args: &[String]) -> ExitCode {
-    match kian_cli::job_cli::run(args) {
+    match kian_bundle::job_cli::run(args) {
         Ok(out) => {
             print!("{out}");
             ExitCode::SUCCESS
@@ -1789,7 +1789,7 @@ fn self_evidence_cmd(args: &[String]) -> ExitCode {
     let mut db: Option<std::path::PathBuf> = None;
     let mut session = None;
     let mut seq: Option<u64> = None;
-    let mut context = kian_cli::self_evidence::DEFAULT_CONTEXT;
+    let mut context = kian_bundle::self_evidence::DEFAULT_CONTEXT;
     let mut out: Option<std::path::PathBuf> = None;
     let mut json = false;
     let mut iter = args.iter();
@@ -1868,7 +1868,7 @@ fn self_evidence_cmd(args: &[String]) -> ExitCode {
         eprintln!("kian: `kian self evidence` needs --session, --seq and --out\n{USAGE}");
         return ExitCode::from(2);
     };
-    let opts = kian_cli::self_evidence::Options {
+    let opts = kian_bundle::self_evidence::Options {
         config_path: &config,
         db: db.as_deref(),
         session,
@@ -1876,7 +1876,7 @@ fn self_evidence_cmd(args: &[String]) -> ExitCode {
         context,
         out: &out,
     };
-    run_command(kian_cli::self_evidence::run(opts, json), "self evidence")
+    run_command(kian_bundle::self_evidence::run(opts, json), "self evidence")
 }
 
 /// `kian self verify <run> [--merged] [--base <branch>] [--config <path>]
@@ -1939,13 +1939,13 @@ fn self_verify_cmd(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let options = kian_cli::self_verify::Options {
+    let options = kian_bundle::self_verify::Options {
         config,
         run,
         base,
         merged,
     };
-    match runtime.block_on(kian_cli::self_verify::run(options, json)) {
+    match runtime.block_on(kian_bundle::self_verify::run(options, json)) {
         Ok(report) => {
             print!("{}", report.stdout);
             eprint!("{}", report.stderr);

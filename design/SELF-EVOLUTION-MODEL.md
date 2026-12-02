@@ -13,7 +13,7 @@ where this document and the job contract disagree, the job contract wins.
 |---|---|
 | what a run is, how it is driven, what a verdict is | JOB-MODEL.md |
 | the event envelope, the kind catalog, the payload schemas | EVENT-MODEL.md |
-| the evidence pack format and its verification | docs/SPEC.md §3.1, crates/kian-cli/src/self_evidence.rs |
+| the evidence pack format and its verification | docs/SPEC.md §3.1, crates/kian-bundle/src/self_evidence.rs |
 | the wire, metrics keys, operator routes | API-CONTRACT.md |
 | **who may propose what, with what authority, against which denial surface** | this document |
 
@@ -64,7 +64,7 @@ symptom (pack) —► trigger (manual) —► job run (frozen plan, conductor)
 * **The job is an ordinary declaration** in `jobs.jobs` (crates/kian-cli/src/job_config.rs:51).
   The denial surface lives inside the plan as a check parameter (§5.4), so it is covered by
   `plan_digest` and cannot be edited by a run.
-* **No new verb for "evolve".** `kian job run` (crates/kian-cli/src/job_cli.rs:158) gains flags
+* **No new verb for "evolve".** `kian job run` (crates/kian-bundle/src/job_cli.rs:158) gains flags
   (§15); `kian job status` already renders the run.
 
 ### 2.1 Terms
@@ -127,7 +127,7 @@ an input.
 
 ### 4.1 The trigger verifies before it admits
 
-`kian job run <job> --pack <dir>` calls `verify_pack` (crates/kian-cli/src/self_evidence.rs:568)
+`kian job run <job> --pack <dir>` calls `verify_pack` (crates/kian-bundle/src/self_evidence.rs:568)
 before any inbox row exists. A pack that fails verification — wrong `format_version`, a missing
 file, a byte-length or sha256 mismatch, an aggregate digest mismatch, an `events.ndjson` line that
 is not an `Event` — is **refused with exit 2 and no admission**. There is no "admit anyway": a run
@@ -730,7 +730,7 @@ already exists (§18).
 | `kian self evidence --session <uuid> --seq <n> --out <dir>` | unchanged; the producer of the pack |
 | `kian self verify <run> [--merged] [--base <branch>] [--config <path>] [--json]` | recomputes the audit chain of one self-dev run from its streams and the local repository; read-only, exit 0/2 (§18.3) |
 
-Parsing follows the hand-rolled shape in crates/kian-cli/src/job_cli.rs:158 (the same `next_value`
+Parsing follows the hand-rolled shape in crates/kian-bundle/src/job_cli.rs:158 (the same `next_value`
 discipline); `kian self verify` lives beside `kian self inspect` and `kian self evidence` in
 crates/kian-bin/src/main.rs, opens the store read-only and touches the repository only through
 `git_command::git_command()`. The verb appears in `USAGE` beside the other `kian self` lines,

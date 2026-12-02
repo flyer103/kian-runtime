@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use kian_cli::job_cli::{self, JobCommand};
+use kian_bundle::job_cli::{self, JobCommand};
 use kian_core::events::{EndReason, Event, EventKind, SCHEMA_VERSION};
 use kian_core::model::{Epoch, SessionId};
 use kian_store::{AppendGuard, EventStore};

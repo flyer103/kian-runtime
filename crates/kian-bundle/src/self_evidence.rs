@@ -30,9 +30,9 @@ use kian_core::model::SessionId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::commands::{self, CmdResult};
-use crate::config::ServeConfig;
-use crate::self_inspect;
+use kian_cli::commands::{self, CmdResult};
+use kian_cli::config::ServeConfig;
+use kian_cli::self_inspect;
 
 /// Default `--context`: ten rows either side of the anchor.
 pub const DEFAULT_CONTEXT: u64 = 10;
@@ -176,7 +176,7 @@ pub async fn run(opts: Options<'_>, json_out: bool) -> CmdResult<String> {
     refuse_occupied(opts.out)?;
 
     let db = commands::resolve_db(opts.db, opts.config_path)?;
-    let store = crate::commands::open_reader(&db).await?;
+    let store = kian_cli::commands::open_reader(&db).await?;
     let events = store
         .rebuild(opts.session)
         .await
@@ -209,7 +209,7 @@ pub async fn run(opts: Options<'_>, json_out: bool) -> CmdResult<String> {
     store.close().await;
 
     let report = self_inspect::build_report(&facts, &events, &self_inspect::kind_counts(&events));
-    let events_ndjson = crate::archive::export_bytes(slab)?;
+    let events_ndjson = kian_cli::archive::export_bytes(slab)?;
     let session_bytes = pretty(&session_doc(&opts.session, &events))?;
     let repo_doc = repo_doc();
     let repo_bytes = pretty(&repo_doc)?;
@@ -250,7 +250,7 @@ pub async fn run(opts: Options<'_>, json_out: bool) -> CmdResult<String> {
             path: opts.config_path.display().to_string(),
             sha256: std::fs::read(opts.config_path)
                 .ok()
-                .map(|bytes| crate::archive::sha256_hex(&bytes)),
+                .map(|bytes| kian_cli::archive::sha256_hex(&bytes)),
         },
         repo: RepoRef {
             root: repo_doc.root.clone(),
@@ -328,11 +328,11 @@ fn file_refs(payloads: &[(&str, &[u8])]) -> (Vec<FileRef>, String) {
         .map(|(name, bytes)| FileRef {
             name: (*name).to_string(),
             bytes: bytes.len() as u64,
-            sha256: crate::archive::sha256_hex(bytes),
+            sha256: kian_cli::archive::sha256_hex(bytes),
         })
         .collect();
     let digests: Vec<&str> = files.iter().map(|f| f.sha256.as_str()).collect();
-    let aggregate = crate::archive::sha256_hex(digests.join("\n").as_bytes());
+    let aggregate = kian_cli::archive::sha256_hex(digests.join("\n").as_bytes());
     (files, aggregate)
 }
 
@@ -418,7 +418,7 @@ fn repo_doc() -> RepoDoc {
 /// (`git_command::git_command`): a nested git that inherits `GIT_DIR`
 /// writes to the caller's checkout instead of the one named here.
 fn run_git(repo: Option<&Path>, args: &[&str]) -> Result<String, String> {
-    let mut command = crate::git_command::git_command();
+    let mut command = kian_cli::git_command::git_command();
     if let Some(repo) = repo {
         command.arg("-C").arg(repo);
     }
@@ -602,7 +602,7 @@ pub fn verify_pack(dir: &Path) -> Result<Manifest, String> {
                 file.bytes
             ));
         }
-        let digest = crate::archive::sha256_hex(&bytes);
+        let digest = kian_cli::archive::sha256_hex(&bytes);
         if digest != file.sha256 {
             return Err(format!(
                 "{}: sha256 mismatch (manifest {}, disk {digest})",
@@ -611,7 +611,7 @@ pub fn verify_pack(dir: &Path) -> Result<Manifest, String> {
         }
         digests.push(digest);
     }
-    let aggregate = crate::archive::sha256_hex(digests.join("\n").as_bytes());
+    let aggregate = kian_cli::archive::sha256_hex(digests.join("\n").as_bytes());
     if aggregate != manifest.files_sha256 {
         return Err(format!(
             "files_sha256 mismatch (manifest {}, recomputed {aggregate})",

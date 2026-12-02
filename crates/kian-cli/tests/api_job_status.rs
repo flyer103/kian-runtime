@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Once};
 
 use axum::serve::Listener;
-use kian_cli::job_cli::{self, JobCommand};
+use kian_bundle::job_cli::{self, JobCommand};
 use kian_cli::server::Server;
 use kian_core::events::{EndReason, Event, EventKind, SCHEMA_VERSION};
 use kian_core::model::{Epoch, InputRow, SessionId};

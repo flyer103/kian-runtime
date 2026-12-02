@@ -13,7 +13,7 @@ use kian_testkit as common;
 use std::time::Duration;
 
 use common::{ScriptedResponse, force_no_proxy, spawn_scripted_provider, temp_dir};
-use kian_cli::job_cli::JobCommand;
+use kian_bundle::job_cli::JobCommand;
 use kian_core::events::{EndReason, Event, EventKind};
 use kian_core::model::SessionId;
 use kian_store::EventStore;
@@ -143,7 +143,7 @@ async fn a_deliver_only_run_ends_completed_with_a_real_receipt() {
         spawn_scripted_provider(vec![ScriptedResponse::Text("unused".into()); 4], 0).await;
     let config = write_config(&dir, &router_base, &worker_base);
 
-    let admitted = kian_cli::job_cli::execute(&JobCommand::Run {
+    let admitted = kian_bundle::job_cli::execute(&JobCommand::Run {
         job: JOB.to_string(),
         slot: Some(SLOT.to_string()),
         pack: None,
@@ -275,7 +275,7 @@ async fn a_cancel_before_dispatch_ends_cancelled_with_one_verdict() {
     let config = write_config(&dir, &router_base, &worker_base);
     let run = format!("{JOB}@{SLOT}");
 
-    kian_cli::job_cli::execute(&JobCommand::Run {
+    kian_bundle::job_cli::execute(&JobCommand::Run {
         job: JOB.to_string(),
         slot: Some(SLOT.to_string()),
         pack: None,
@@ -286,7 +286,7 @@ async fn a_cancel_before_dispatch_ends_cancelled_with_one_verdict() {
     })
     .await
     .expect("admit the run");
-    kian_cli::job_cli::execute(&JobCommand::Cancel {
+    kian_bundle::job_cli::execute(&JobCommand::Cancel {
         run: run.clone(),
         config: config.clone(),
         json: true,
@@ -333,7 +333,7 @@ async fn a_cancel_before_dispatch_ends_cancelled_with_one_verdict() {
         "cancel before dispatch writes no delivery intent: {events:#?}"
     );
 
-    let duplicate = kian_cli::job_cli::execute(&JobCommand::Cancel {
+    let duplicate = kian_bundle::job_cli::execute(&JobCommand::Cancel {
         run,
         config,
         json: true,

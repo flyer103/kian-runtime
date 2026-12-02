@@ -201,7 +201,7 @@ const PRODUCER_FILES: &[ProducerFile] = &[
         // intent, the same class as a watchdog timer), not inbound channel
         // traffic, so they bypass `admit/pre` by the §3.4.3 matrix
         // (JOB-MODEL §15.3).
-        file: "kian-cli/src/job_cli.rs",
+        file: "kian-bundle/src/job_cli.rs",
         admits: 2,
     },
     ProducerFile {

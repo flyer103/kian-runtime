@@ -9,7 +9,10 @@
 pub mod assembly;
 pub mod cron;
 mod harness;
+pub mod job_cli;
 pub mod job_policy;
+pub mod self_evidence;
+pub mod self_verify;
 
 use futures::future::BoxFuture;
 

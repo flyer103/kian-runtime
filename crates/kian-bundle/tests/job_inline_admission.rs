@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use kian_cli::job_cli::{JobCliError, JobCommand};
+use kian_bundle::job_cli::{JobCliError, JobCommand};
 use kian_store::EventStore;
 use kian_superagent::job::plan;
 use serde_json::Value;
@@ -89,7 +89,7 @@ steps:
     )
     .expect("write inline plan");
     let slot = "manual:INLINE";
-    let output = kian_cli::job_cli::execute(&run_command("adhoc", &plan_file, slot, &config))
+    let output = kian_bundle::job_cli::execute(&run_command("adhoc", &plan_file, slot, &config))
         .await
         .expect("inline admission");
     let output: Value = serde_json::from_str(&output).expect("JSON output");
@@ -115,7 +115,7 @@ steps:
         kian_superagent::job::plan::digest_json(&marker["plan"])
     );
 
-    let replay = kian_cli::job_cli::execute(&run_command("adhoc", &plan_file, slot, &config))
+    let replay = kian_bundle::job_cli::execute(&run_command("adhoc", &plan_file, slot, &config))
         .await
         .expect("idempotent replay");
     let replay: Value = serde_json::from_str(&replay).expect("JSON output");
@@ -130,7 +130,7 @@ steps:
 "#,
     )
     .expect("rewrite inline plan");
-    let conflict = kian_cli::job_cli::execute(&run_command("adhoc", &plan_file, slot, &config))
+    let conflict = kian_bundle::job_cli::execute(&run_command("adhoc", &plan_file, slot, &config))
         .await
         .expect_err("the same slot cannot change its frozen identity");
     assert!(matches!(conflict, JobCliError::Refused(_)), "{conflict:?}");
@@ -176,7 +176,7 @@ async fn inline_refusals_precede_storage_writes() {
     ] {
         let plan_file = temp.path().join(name);
         std::fs::write(&plan_file, body).expect("write refusal plan");
-        let error = kian_cli::job_cli::execute(&run_command(
+        let error = kian_bundle::job_cli::execute(&run_command(
             "adhoc",
             &plan_file,
             "manual:REFUSED",

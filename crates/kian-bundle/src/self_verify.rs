@@ -18,7 +18,7 @@ use kian_superagent::job::{plan, status};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use crate::commands::CmdResult;
+use kian_cli::commands::CmdResult;
 
 /// One `kian self verify` invocation.
 #[derive(Debug, Clone)]
@@ -57,7 +57,7 @@ struct Broken;
 
 /// Recompute one run's audit chain.
 pub async fn run(options: Options, json_output: bool) -> CmdResult<Report> {
-    let config = crate::config::ServeConfig::load(&options.config)
+    let config = kian_cli::config::ServeConfig::load(&options.config)
         .map_err(|error| format!("config {}: {error}", options.config.display()))?;
     let Some(publish) = config
         .selfdev
@@ -134,7 +134,7 @@ async fn check(
     run: &str,
     session: SessionId,
     events: &[Event],
-    publish: &crate::config::SelfdevPublishSection,
+    publish: &kian_cli::config::SelfdevPublishSection,
     require_merged: bool,
     links: &mut Vec<Link>,
 ) -> Result<(), Broken> {
@@ -949,7 +949,7 @@ fn publish_receipt(events: &[Event], call_id: &str) -> Option<Value> {
 }
 
 fn git_bytes(repo: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let mut command = crate::git_command::git_command();
+    let mut command = kian_cli::git_command::git_command();
     command
         .arg("-C")
         .arg(repo)
@@ -976,7 +976,7 @@ fn git_text(repo: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 fn git_code(repo: &Path, args: &[&str]) -> Result<i32, String> {
-    let mut command = crate::git_command::git_command();
+    let mut command = kian_cli::git_command::git_command();
     command
         .arg("-C")
         .arg(repo)
@@ -1045,7 +1045,7 @@ mod tests {
     }
 
     fn git(repo: &Path, args: &[&str]) -> String {
-        let output = crate::git_command::git_command()
+        let output = kian_cli::git_command::git_command()
             .arg("-C")
             .arg(repo)
             .args(args)
@@ -1062,7 +1062,7 @@ mod tests {
 
     fn git_with_stdin(repo: &Path, args: &[&str], stdin: &[u8]) {
         use std::io::Write;
-        let mut child = crate::git_command::git_command()
+        let mut child = kian_cli::git_command::git_command()
             .arg("-C")
             .arg(repo)
             .args(args)
