@@ -12,10 +12,10 @@
 > disk-cap GC landed, store-scoped rows designed). This document
 > **supersedes** the `READ-MODEL.md` §7 "Cadence" scope statement that keeps cron cadence out of
 > scope: retention cadence, schedule cadence and every other wall-clock cadence are owned here.
-> **P0** — config shape, next-fire math, durable cursor, `kian cron list|rm`, `skip` overlap,
+> **P0** — config shape, next-fire math, durable cursor, `kian-ext-host cron list|rm`, `skip` overlap,
 > restart-safe single-fire. **P1** — worktree-backed dsh firings, catch-up coalescing,
 > `cron logs`, `cron run-now`, firing settlement (§9.1) and per-schedule isolation repos.
-> **Designed, not v1** — a config-writing `kian cron add`, `queue`/`kill-previous` overlap,
+> **Designed, not v1** — a config-writing `kian-ext-host cron add`, `queue`/`kill-previous` overlap,
 > per-firing `sandbox.*` knobs (§8.2–§8.3), store-scoped schedules, a global concurrency
 > ceiling. A declaration that asks for an unimplemented policy **refuses load** (§3.3 rule 8):
 > the v1 contract does not accept a knob it cannot enforce.
@@ -31,7 +31,7 @@ computation including DST gap/overlap (§2.4); the declaration shape and its val
 the durable cursor, single-writer and idempotency rules (§4); overlap, misfire/catch-up,
 concurrency and timeout (§5); the worktree lifecycle and disk cap (§6); how the scheduler sits
 beside the timer channel, the watchdog and the resident server loop (§7); authorization, sandbox
-and audit (§8); firing records and the *why didn't it run* path (§9); the `kian cron` CLI (§10);
+and audit (§8); firing records and the *why didn't it run* path (§9); the `kian-ext-host cron` CLI (§10);
 the Footprint Ladder rung (§11) and the migration path (§12).
 
 It does not own: event envelope, kinds, payloads, change protocol — `EVENT-MODEL.md`; method
@@ -64,7 +64,7 @@ wait-bound rules it must respect are [ADR-027](decisions/ADR-027-resident-empty-
 - **Coalesce window**: the bounded lateness (`coalesce_ms`) inside which a missed fire time is
   still honored, as a single *fire-latest-only* firing.
 - **Worktree**: the per-firing git worktree a dsh turn executes in (§6).
-- **Scheduler**: the tick loop owned by the resident server (§7.3) — not a separate process.
+- **Scheduler**: the tick loop the resident server runs through its assembled bundle (§7.3) — not a separate process.
 
 ## 2. Schedule model
 
@@ -110,7 +110,7 @@ and `0 0 * * *` are the same schedule and cannot both be declared under one `id`
 Every schedule carries an explicit **IANA timezone** (`tz:`), e.g. `Europe/Berlin`,
 `America/Los_Angeles`, `UTC`. When `tz:` is omitted the default is the **host timezone**, resolved
 once at load (`/etc/localtime` symlink or `TZ`) and then frozen into the schedule's effective
-config and echoed by `kian cron list` — a later host timezone change does **not** silently move
+config and echoed by `kian-ext-host cron list` — a later host timezone change does **not** silently move
 existing schedules. A `tz` that does not resolve in the bundled tz database is a config error,
 not a fallback to UTC. Fire times are computed in the schedule's tz and persisted as UTC RFC 3339
 with an explicit offset (`2026-11-08T09:00:00Z`).
@@ -191,7 +191,7 @@ its turn (terminal, frozen), so a recurring schedule cannot keep delivering ther
 dispatch time (§5.1): an empty or non-terminal target receives the firing (an idle session keeps its
 conversation); a **terminal** target switches the firing to its deterministic *firing session* —
 `uuid5(target, "kian:cron:firing:<firing_id>")`, one fresh session per slot, whose id is derivable by
-every replica and by `kian cron logs` (the `session` column). Note the overlap judgement: a
+every replica and by `kian-ext-host cron logs` (the `session` column). Note the overlap judgement: a
 *held-drain* resident target projects `running`, so it is recorded `skipped_overlap` every slot by
 design (§5.1) — the supported continuity target is an idle session, and a plain recurring schedule
 uses the per-slot path below.
@@ -270,7 +270,7 @@ One row per schedule in the same store as the rest of kian state (`storage.sqlit
 | `updated_at` | TEXT | cursor write timestamp |
 
 The outcome is **not** a cursor column: it lives on the firing row (`cron_firings`, §9.1), and
-`kian cron list` derives the last outcome from the newest row.
+`kian-ext-host cron list` derives the last outcome from the newest row.
 
 The cursor is derived state in the `READ-MODEL.md` sense — rebuildable in principle from firing
 records (§9.1) — but persisted so a restart never re-derives a fire time from the wall clock.
@@ -285,7 +285,7 @@ The **firing-row primary key is the lock**: two servers ticking the same slot bo
 claim (`INSERT … ON CONFLICT DO NOTHING`), exactly one wins, and the cursor advance is guarded by
 the recorded firing row plus the cursor comparison (§4.3). The ticker does not consult the drain
 epoch — the store's unique key is the arbiter, so a second `kian serve` cannot double-fire even
-while it runs its own loop. `kian cron run-now` uses the same claim, so a manual backfill cannot
+while it runs its own loop. `kian-ext-host cron run-now` uses the same claim, so a manual backfill cannot
 race a scheduled one; it is refused (exit `1`) for an unknown or disabled schedule.
 
 ### 4.3 Idempotency
@@ -359,7 +359,7 @@ Downtime, laptop sleep and a blocked runtime all look alike: several fire times 
 
 Either way, firings after a resume are **at most one per schedule** regardless of how many slots
 were missed; the coalesce window is the only knob, and there is no unbounded replay in v1
-(`kian cron run-now` is how an operator backfills one slot deliberately).
+(`kian-ext-host cron run-now` is how an operator backfills one slot deliberately).
 
 ### 5.4 Concurrency
 
@@ -392,7 +392,7 @@ turn the scheduler cannot interrupt.
 The worktree arm runs on a spawned OS thread (bounded by §5.4's ceiling): the tick only claims
 and hands off, so one long turn delays only the schedules that are over their own ceilings, not
 every tick. The async turn's outcome is drained on a later tick and settled on the firing row
-(§9.1); a synchronous dispatch is still available for `kian cron run-now` and tests, where the
+(§9.1); a synchronous dispatch is still available for `kian-ext-host cron run-now` and tests, where the
 outcome is returned inline.
 
 ## 6. Execution via the harness
@@ -499,7 +499,7 @@ was silently cut.
 The firing is recorded as `worktree_unavailable` with the git stderr, the cursor advances (the
 slot is consumed), and the firing is not retried in that slot: a broken repo is an operator
 problem, and retrying every minute turns a visible config error into a log flood. `kian cron
-run-now <id>` is the deliberate retry, and `kian cron list` shows the last failure verbatim.
+run-now <id>` is the deliberate retry, and `kian-ext-host cron list` shows the last failure verbatim.
 There is no fallback to the operator's live checkout — a scheduled turn mutating the tree an
 operator is editing is unacceptable, and isolation is the entire point of the worktree.
 
@@ -531,7 +531,7 @@ sessions and turns, not `HealthEvent`s, and adds no seam.
 
 ### 7.3 Where the tick loop lives
 
-- **Startup**: constructed by `kian serve` after the store is open and before the first channel
+- **Startup**: constructed by the bundle assembly inside `kian serve` after the store is open and before the first channel
   adapter starts. No separate resume pass: the durable cursor plus the first tick decide the due
   slot.
 - **Resolution**: one fixed 1s tick on its own OS thread; each tick reads `now` once and walks
@@ -539,7 +539,8 @@ sessions and turns, not `HealthEvent`s, and adds no seam.
   correctness comes from the cursor and the §5.3 catch-up policy, so a late tick is a decision,
   not a missed slot.
 - **Ownership**: the loop lives in the resident server beside the drain loop and the channel
-  adapters — not a plugin, not a second binary. It exits with the server and never writes a turn
+  adapters — owned by the assembled bundle (ADR-115), not a plugin, not a second binary. It exits
+  with the server and never writes a turn
   outside the drain path.
 
 ### 7.4 Avoiding double-fire across restarts
@@ -577,7 +578,7 @@ second run.
 **8.1 Who may declare.** Schedules are **operator config only** in v1: they live in the `kian
 serve` config file, the same trust class as `agents:`, `providers:` and `tools:`. Agents and
 plugins cannot create schedules at runtime — no tool, no method. There is no config-writing verb
-in v1: `kian cron rm <id>` drops the store row (cursor and history included), and the declaration
+in v1: `kian-ext-host cron rm <id>` drops the store row (cursor and history included), and the declaration
 keeps being validated and listed until the config file is edited. There is no authenticated
 "schedule as a user" path in v1.
 
@@ -654,16 +655,16 @@ indistinguishable from a broken one, so every skip writes its row and its line.
 
 ### 9.3 The "why didn't it run" path
 
-`kian cron list` shows the declared schedules with `enabled`, `next_fire_at` and the last
-outcome (store-only rows are flagged as undeclared); `kian cron logs --schedule <id>` prints the
+`kian-ext-host cron list` shows the declared schedules with `enabled`, `next_fire_at` and the last
+outcome (store-only rows are flagged as undeclared); `kian-ext-host cron logs --schedule <id>` prints the
 firing rows newest-first. The decisive answer is in those rows:
 
 1. **Not declared / disabled** — `enabled=false` in `cron list`, or the id only as a store row.
-2. **Config rejected** — `kian cron list` exits `2` with the load-time error (§3.3).
+2. **Config rejected** — `kian-ext-host cron list` exits `2` with the load-time error (§3.3).
 3. **Misfire-suppressed / overlap-skipped / queue-starved** — a `skipped` row whose
    `skip_reason` names the decisive reason; `firing_id` carries the slot.
 4. **Target session frozen** — not a failure any more: the firing runs in its derived firing
-   session instead (§3.2/§5.1), and the row's `session` column names it (`kian cron logs` renders
+   session instead (§3.2/§5.1), and the row's `session` column names it (`kian-ext-host cron logs` renders
    it). Inspect that session with `kian session inspect <uuid>`. A `failed` row whose `error`
    starts with `target_terminal:` is one of: pre-succession residue, a race (the resolved session
    froze before the admit), a crash between the session record and the admit (the row never
@@ -692,13 +693,13 @@ resumed; it is bounded per slot, never a chain. Guidance:
 
 | Command | Flags | Behaviour |
 |---|---|---|
-| `kian cron list` | `--config <path> --json` | Declared schedules (id, expr, tz, next fire, enabled, last outcome) plus store-only rows flagged as undeclared. Opens the store itself; no server required. |
-| `kian cron run-now <id>` | `--config <path> --json` | Runs one worktree-isolated firing immediately for the current whole-second slot (the same `firing_id`, so a repeat is a recorded no-op), cut from that schedule's `worktree.repo`. Refuses an unknown or disabled id, and **refuses a resident-arm schedule**: this process cannot wake a running `kian serve`'s drain (sqlite has no notify transport), so pretending to run it would execute the payload in a tree the schedule never asked for. |
-| `kian cron logs --schedule <id>` | `--limit <n> --config <path> --json` | Firing rows newest-first: state, session, fire time, duration, skip reason, error. |
-| `kian cron rm <id>` | `--config <path> --json` | Drops the store row (cursor and history included); the declaration still needs editing out of the config, and the command prints that reminder. |
+| `kian-ext-host cron list` | `--config <path> --json` | Declared schedules (id, expr, tz, next fire, enabled, last outcome) plus store-only rows flagged as undeclared. Opens the store itself; no server required. |
+| `kian-ext-host cron run-now <id>` | `--config <path> --json` | Runs one worktree-isolated firing immediately for the current whole-second slot (the same `firing_id`, so a repeat is a recorded no-op), cut from that schedule's `worktree.repo`. Refuses an unknown or disabled id, and **refuses a resident-arm schedule**: this process cannot wake a running `kian serve`'s drain (sqlite has no notify transport), so pretending to run it would execute the payload in a tree the schedule never asked for. |
+| `kian-ext-host cron logs --schedule <id>` | `--limit <n> --config <path> --json` | Firing rows newest-first: state, session, fire time, duration, skip reason, error. |
+| `kian-ext-host cron rm <id>` | `--config <path> --json` | Drops the store row (cursor and history included); the declaration still needs editing out of the config, and the command prints that reminder. |
 
 ```
-$ kian cron list
+$ kian-ext-host cron list
 night-audit  expr=30 3 * * 1-5  tz=Europe/Berlin  next_fire_at=2026-11-19T02:30:00Z  enabled=true  last=succeeded @ 2026-11-18T02:30:00Z
 weekly-report  expr=@weekly  tz=UTC  next_fire_at=2026-11-21T00:00:00Z  enabled=true  last=never
 ```

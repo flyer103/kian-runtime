@@ -673,11 +673,6 @@ pub struct SuperAgentPlugin {
     /// slots/budgets source for the per-assignee sides, never the
     /// worker template). Empty when the roster is off.
     pub roster_agent_defs: BTreeMap<String, AgentDef>,
-    /// (SELF-EVOLUTION-MODEL §13 A18) the selfdev.publish section: the
-    /// repository a frozen publish replay writes into, its one gate command and
-    /// the commit author. None = no publish configured: a frozen publish step is
-    /// admitted and fails honestly without writing.
-    pub selfdev_publish: Option<crate::config::SelfdevPublishSection>,
     /// Drain tuning shared by all three loops.
     pub max_iterations: usize,
     /// The declarative recovery-policy table.
@@ -687,6 +682,11 @@ pub struct SuperAgentPlugin {
     /// The converted admission-class table (config, fail-closed;
     /// empty = today's behavior).
     pub classes: kian_superagent::AdmissionClassTable,
+    /// The bundle-contributed job policy (ADR-117): the conductor, its ports
+    /// and the trigger coordinator are policy, so the kernel only mounts what
+    /// this policy wires. `None` = no policy contributed; a job-marked stream
+    /// then settles through the honest unmounted path.
+    pub job_policy: Option<Arc<dyn crate::bundle::JobBundlePolicy>>,
     /// Declared channel types and targets used by the shared plan-admission
     /// primitive for V16 context validation.
     pub job_channels: BTreeMap<String, crate::config::ChannelConfig>,
@@ -721,28 +721,18 @@ pub struct SuperAgentPlugin {
     pub confirm_answers: crate::superagent::ConfirmAnswerMount,
     /// Mock channels by configured name (v1's only adapter type).
     pub mock_channels: BTreeMap<String, Arc<MockChannel>>,
-    /// Lark channels by configured name: built by the server
-    /// from env-gated credentials, registered into the channel
-    /// registry and the subscription consumers exactly like mocks.
-    pub lark_channels: BTreeMap<String, Arc<kian_superagent::LarkChannel>>,
     /// GitHub channels by configured name: webhook-fed
     /// adapters built by the server (token env-only, fail-closed when
     /// send is configured), registered alongside the others. The
     /// receiver hands verified deliveries to the single channel
     /// through the `WebhookPlane` implementation in `server.rs`.
     pub github_channels: BTreeMap<String, Arc<kian_superagent::GitHubChannel>>,
-    /// WeChat channels by configured name: the iLink long-poll
-    /// adapters built by the server over the credential file
-    /// (fail-closed at assembly), registered alongside the others.
-    /// Their receive driver self-starts with the subscription
-    /// consumers (`subscribe` starts it); nothing here knows WeChat
-    /// exists beyond the registry entry.
-    pub wechat_channels: BTreeMap<String, Arc<kian_superagent::WechatChannel>>,
-    /// iMessage channels by configured name: the macOS-bridge adapters
-    /// built by the server over the env-only bridge token (fail-closed
-    /// at assembly). Their receive driver self-starts with the
-    /// subscription consumers; nothing here knows iMessage exists.
-    pub imessage_channels: BTreeMap<String, Arc<kian_superagent::ImessageChannel>>,
+    /// Channels contributed by an out-of-tree extension host (ADR-100),
+    /// already typed as the seam trait: the plugin registers them into the
+    /// same registry, consumer spawn and outbox as its own adapters, so the
+    /// kernel keeps admission, dedupe, receipts and routing — only the
+    /// transport moved.
+    pub external_channels: BTreeMap<String, Arc<dyn ChannelAdapter>>,
     /// The worker's evidence gate (mounts on the worker wrapper).
     pub worker_gate: EvidenceGateConfig,
     /// The default agent's evidence gate (mounts on the plain loop).
@@ -825,20 +815,11 @@ impl SuperAgentPlugin {
         for (name, mock) in &self.mock_channels {
             channels.register(name.clone(), Arc::clone(mock) as Arc<dyn ChannelAdapter>);
         }
-        for (name, lark) in &self.lark_channels {
-            channels.register(name.clone(), Arc::clone(lark) as Arc<dyn ChannelAdapter>);
-        }
         for (name, github) in &self.github_channels {
             channels.register(name.clone(), Arc::clone(github) as Arc<dyn ChannelAdapter>);
         }
-        for (name, wechat) in &self.wechat_channels {
-            channels.register(name.clone(), Arc::clone(wechat) as Arc<dyn ChannelAdapter>);
-        }
-        for (name, imessage) in &self.imessage_channels {
-            channels.register(
-                name.clone(),
-                Arc::clone(imessage) as Arc<dyn ChannelAdapter>,
-            );
+        for (name, adapter) in &self.external_channels {
+            channels.register(name.clone(), Arc::clone(adapter));
         }
 
         let mut worker_mounted = Vec::new();
@@ -882,14 +863,12 @@ impl SuperAgentPlugin {
                 permissions: self.worker_permissions.clone(),
             },
         );
-        let worker_react = match &self.selfdev_publish {
-            Some(publish) => {
-                worker_react.with_tool_scope(Arc::new(crate::selfdev_tool::SelfdevToolScope::new(
-                    Arc::clone(&worker_provider),
-                    self.event_store.clone(),
-                    publish.clone(),
-                )))
-            }
+        let worker_react = match self
+            .job_policy
+            .as_ref()
+            .and_then(|policy| policy.tool_scope(Arc::clone(&worker_provider)))
+        {
+            Some(scope) => worker_react.with_tool_scope(scope),
             None => worker_react,
         };
         let worker_loop = Arc::new(worker_react);
@@ -951,14 +930,6 @@ impl SuperAgentPlugin {
             resident_inbox,
         );
 
-        let job_alerts = crate::job_runtime::JobAlertPort::new(
-            Arc::clone(&self.inbox) as Arc<dyn kian_superagent::InboxWriter>
-        );
-        let job_triggers = crate::job_runtime::JobTriggerAssembly::new(
-            self.event_store.clone(),
-            Arc::clone(&self.inbox) as Arc<dyn kian_superagent::InboxWriter>,
-            self.job_channels.clone(),
-        );
         let directory: Arc<dyn kian_superagent::WorkerDirectoryPort> = match &remote {
             Some(remote) => crate::superagent::StoreWorkerDirectory::new(
                 Arc::clone(&remote.backend),
@@ -974,51 +945,25 @@ impl SuperAgentPlugin {
                     .map(|workers| workers.offline_after_ms)
                     .unwrap_or(30_000),
             ),
-            None => Arc::new(crate::job_runtime::EmptyDirectory),
+            None => Arc::new(crate::superagent::EmptyDirectory),
         };
-        let publish: Arc<dyn kian_superagent::job::conduct::PublishPort> = match &self
-            .selfdev_publish
-        {
-            Some(publish) => Arc::new(crate::selfdev_publish::GitPublishPort::from_config(publish)),
-            None => Arc::new(kian_superagent::job::conduct::UnconfiguredPublish),
-        };
-        let job_child_cancel = crate::job_runtime::JobChildCancelPort::new(
-            Arc::clone(&self.inbox) as Arc<dyn kian_superagent::job::inbox::InboxWriter>,
-            Arc::clone(&self.inbox) as Arc<dyn kian_superagent::InboxWriter>,
-            crate::superagent::StoreWorkerStreams::new(self.event_store.clone()),
-        );
-        let mut job_deps = kian_superagent::job::conduct::JobDeps::new(
-            crate::superagent::StoreWorkerStreams::new(self.event_store.clone()),
-            Arc::clone(&spawner),
-            Arc::clone(&directory),
-            crate::job_runtime::deliver_port(&channels),
-            Arc::clone(&job_alerts) as Arc<dyn kian_superagent::job::conduct::AlertPort>,
-            Arc::new(crate::job_runtime::JobClock::new(Arc::new(
-                kian_orchestrator::SystemClock,
-            ))),
-        )
-        .with_publish(publish)
-        .with_child_cancel(job_child_cancel)
-        .with_run_lookup(Arc::new(crate::job_runtime::StoreRunLookupPort::new(
-            self.event_store.clone(),
-        )));
-        if let Some(store) = self.artifact_store.as_ref() {
-            job_deps = job_deps.with_artifact_blobs(Arc::new(
-                crate::artifacts::StoreArtifactBlobPort::new(Arc::clone(store)),
-            ));
-        }
-        let job_deps = Arc::new(job_deps);
+        let job_wiring = self.job_policy.as_ref().map(|policy| {
+            policy.wire(crate::bundle::JobWiringInput {
+                spawner: &spawner,
+                channels: &channels,
+                directory: Some(Arc::clone(&directory)),
+            })
+        });
         let mut driver = crate::superagent::SuperAgentDriver::new(
             Arc::clone(&parent),
             self.worker_agent.version,
             unused_router_side,
             worker_side,
             default_loop,
-        )
-        .with_job_runs(kian_superagent::job::conduct::JobLoopDriver::new(
-            crate::job_runtime::run_port_for_ctx(),
-            job_deps,
-        ));
+        );
+        if let Some(job_side) = job_wiring.and_then(|wiring| wiring.job_side) {
+            driver = driver.with_job_runs(job_side);
+        }
         if let Some(remote) = &remote {
             let side_backend = Arc::clone(&remote.backend);
             let side_registry = registry.clone();
@@ -1142,14 +1087,10 @@ impl SuperAgentPlugin {
             driver: Arc::new(driver),
             inbox: self.inbox,
             spawner,
-            job_alerts,
             remote,
             exec_watchdog: std::sync::OnceLock::new(),
         });
-        let trigger_disposer =
-            ctx.provide::<crate::job_runtime::JobTriggerAssembly>(job_triggers)?;
-        let services_disposer = ctx.provide::<crate::superagent::JobOnlyServices>(services)?;
-        Ok(trigger_disposer.extend(services_disposer))
+        ctx.provide::<crate::superagent::JobOnlyServices>(services)
     }
 }
 
@@ -1329,30 +1270,16 @@ impl Plugin for SuperAgentPlugin {
             ),
         );
         install_worker_binding_admission(&spawner, &self.event_store, remote.as_deref());
-        let job_triggers = crate::job_runtime::JobTriggerAssembly::new(
-            self.event_store.clone(),
-            Arc::clone(&self.inbox) as Arc<dyn kian_superagent::InboxWriter>,
-            self.job_channels.clone(),
-        );
         let mut channels = kian_superagent::ChannelRegistry::new();
         let mut adapters = Vec::with_capacity(
             self.mock_channels.len()
-                + self.lark_channels.len()
                 + self.github_channels.len()
-                + self.wechat_channels.len()
-                + self.imessage_channels.len()
+                + self.external_channels.len()
                 + self.timer_channels.len(),
         );
         for (name, mock) in &self.mock_channels {
             channels.register(name.clone(), Arc::clone(mock) as Arc<dyn ChannelAdapter>);
             adapters.push(Arc::clone(mock) as Arc<dyn ChannelAdapter>);
-        }
-        // real lark adapters ride the same registry + consumer
-        // spawn (the adapter is a plugin over the seam — nothing in
-        // the subscription engine knows Feishu exists).
-        for (name, lark) in &self.lark_channels {
-            channels.register(name.clone(), Arc::clone(lark) as Arc<dyn ChannelAdapter>);
-            adapters.push(Arc::clone(lark) as Arc<dyn ChannelAdapter>);
         }
         // the github adapter rides the same registry +
         // consumer spawn; its receive half is fed exclusively by the
@@ -1362,29 +1289,15 @@ impl Plugin for SuperAgentPlugin {
             channels.register(name.clone(), Arc::clone(github) as Arc<dyn ChannelAdapter>);
             adapters.push(Arc::clone(github) as Arc<dyn ChannelAdapter>);
         }
-        // the wechat iLink adapter rides the same registry + consumer
-        // spawn; its receive half is its own long-poll loop (started
-        // by `subscribe` inside the consumer spawn — consumers first,
-        // so no polled event lands before a subscriber exists).
-        for (name, wechat) in &self.wechat_channels {
-            channels.register(name.clone(), Arc::clone(wechat) as Arc<dyn ChannelAdapter>);
-            adapters.push(Arc::clone(wechat) as Arc<dyn ChannelAdapter>);
-        }
-        // the imessage adapter rides the same registry + consumer
-        // spawn; its receive half is its own bridge long-poll (started
-        // by `subscribe` inside the consumer spawn). A channel with
-        // `voice: true` is registered behind the voice edge, so a voice
-        // intent becomes audio before the adapter sees it — including on
-        // an outbox re-drive, which resolves the adapter from this same
-        // registry.
         let mut voice_channels = std::collections::BTreeSet::new();
-        for (name, imessage) in &self.imessage_channels {
-            let mut adapter = Arc::clone(imessage) as Arc<dyn ChannelAdapter>;
+        // extension channels ride the same registry + consumer spawn
+        // (ADR-100): the kernel keeps admission, dedupe, receipts, outbox and
+        // routing — only the transport lives out of tree. A channel that opted
+        // into voice is wrapped behind the voice edge exactly like an in-tree
+        // adapter, so an out-of-tree transport gets reply_voice for free.
+        for (name, adapter) in &self.external_channels {
+            let mut adapter = Arc::clone(adapter);
             if self.voice_channels.contains(name) {
-                // The server refuses `voice: true` without a `media:`
-                // section; a missing edge here still must not mount the
-                // tool, so the channel keeps its exact bytes and stays
-                // out of the voice set.
                 if let Some(edge) = self.media_edge.as_ref() {
                     adapter = crate::voice_edge::VoiceEdge::wrap(
                         adapter,
@@ -1396,7 +1309,7 @@ impl Plugin for SuperAgentPlugin {
                     tracing::warn!(
                         target: "kian::channels",
                         channel = %name,
-                        "voice: true without an assembled media edge — reply_voice is not mounted"
+                        "extension channel opted into voice without an assembled media edge — reply_voice is not mounted"
                     );
                 }
             }
@@ -1697,14 +1610,12 @@ impl Plugin for SuperAgentPlugin {
                 },
             ),
         };
-        let worker_react = match &self.selfdev_publish {
-            Some(publish) => {
-                worker_react.with_tool_scope(Arc::new(crate::selfdev_tool::SelfdevToolScope::new(
-                    Arc::clone(&worker_provider),
-                    self.event_store.clone(),
-                    publish.clone(),
-                )))
-            }
+        let worker_react = match self
+            .job_policy
+            .as_ref()
+            .and_then(|policy| policy.tool_scope(Arc::clone(&worker_provider)))
+        {
+            Some(scope) => worker_react.with_tool_scope(scope),
             None => worker_react,
         };
         let worker_loop = Arc::new(worker_react);
@@ -2300,56 +2211,21 @@ impl Plugin for SuperAgentPlugin {
                     .expect("the watchdog side is built exactly when the profile is present"),
             );
         }
-        // (JOB-MODEL §5.3, §9.2, §13.1, §13.3) the job conductor: it spawns
-        // its own run's steps through the one spawner, places them against
-        // this process's worker catalog, delivers through the mounted channel
-        // registry and admits alerts through the mounted inbox. The catalogue
-        // it alerts against is resolved after this assembly, so the port
-        // starts unmounted and is installed at boot.
-        let job_alerts = crate::job_runtime::JobAlertPort::new(
-            Arc::clone(&self.inbox) as Arc<dyn kian_superagent::InboxWriter>
-        );
-        let job_directory: Arc<dyn kian_superagent::WorkerDirectoryPort> =
-            match directory_for_sides.clone() {
-                Some(directory) => directory,
-                None => Arc::new(crate::job_runtime::EmptyDirectory),
-            };
-        let job_publish: Arc<dyn kian_superagent::job::conduct::PublishPort> = match &self
-            .selfdev_publish
-        {
-            Some(publish) => Arc::new(crate::selfdev_publish::GitPublishPort::from_config(publish)),
-            None => Arc::new(kian_superagent::job::conduct::UnconfiguredPublish),
-        };
-        let job_child_cancel = crate::job_runtime::JobChildCancelPort::new(
-            Arc::clone(&self.inbox) as Arc<dyn kian_superagent::job::inbox::InboxWriter>,
-            Arc::clone(&self.inbox) as Arc<dyn kian_superagent::InboxWriter>,
-            crate::superagent::StoreWorkerStreams::new(self.event_store.clone()),
-        );
-        let mut job_deps = kian_superagent::job::conduct::JobDeps::new(
-            crate::superagent::StoreWorkerStreams::new(self.event_store.clone()),
-            Arc::clone(&spawner),
-            job_directory,
-            crate::job_runtime::deliver_port(&channels),
-            Arc::clone(&job_alerts) as Arc<dyn kian_superagent::job::conduct::AlertPort>,
-            Arc::new(crate::job_runtime::JobClock::new(Arc::new(
-                kian_orchestrator::SystemClock,
-            ))),
-        )
-        .with_publish(job_publish)
-        .with_child_cancel(job_child_cancel)
-        .with_run_lookup(Arc::new(crate::job_runtime::StoreRunLookupPort::new(
-            self.event_store.clone(),
-        )));
-        if let Some(store) = self.artifact_store.as_ref() {
-            job_deps = job_deps.with_artifact_blobs(Arc::new(
-                crate::artifacts::StoreArtifactBlobPort::new(Arc::clone(store)),
-            ));
+        // (JOB-MODEL §5.3, §9.2, §13.1, §13.3, ADR-117) the conductor is the
+        // bundle's policy: it is wired over the one spawner, this process's
+        // worker catalogue and the mounted channel registry, and the kernel
+        // only mounts the result. A host that contributes no policy mounts no
+        // conductor, so a job-marked stream settles honestly instead.
+        let job_wiring = self.job_policy.as_ref().map(|policy| {
+            policy.wire(crate::bundle::JobWiringInput {
+                spawner: &spawner,
+                channels: &channels,
+                directory: directory_for_sides.clone(),
+            })
+        });
+        if let Some(job_side) = job_wiring.and_then(|wiring| wiring.job_side) {
+            driver = driver.with_job_runs(job_side);
         }
-        let job_deps = Arc::new(job_deps);
-        driver = driver.with_job_runs(kian_superagent::job::conduct::JobLoopDriver::new(
-            crate::job_runtime::run_port_for_ctx(),
-            job_deps,
-        ));
         // (R12, S1/S2): the lazy side factory + static order + the
         // refusing factory + the directory port ride the driver —
         // with none installed (zero endpoints and no workers:) the
@@ -2402,10 +2278,13 @@ impl Plugin for SuperAgentPlugin {
         // (ADR-094) channel-event triggers observe class-admitted events
         // through the subscription service, independently of the ordinary
         // route; as a job surface they only need the coordinator.
-        if !self.job_trigger_channels.is_empty() {
-            subscriptions = subscriptions
-                .with_channel_observer(Arc::clone(job_triggers.coordinator())
-                    as Arc<dyn kian_superagent::ChannelEventObserver>);
+        if !self.job_trigger_channels.is_empty()
+            && let Some(observer) = self
+                .job_policy
+                .as_ref()
+                .and_then(|policy| policy.channel_observer())
+        {
+            subscriptions = subscriptions.with_channel_observer(observer);
         }
         let subscriptions = Arc::new(subscriptions);
         let subscription_metrics = Arc::new(crate::superagent::SubscriptionMetrics::default());
@@ -2419,10 +2298,7 @@ impl Plugin for SuperAgentPlugin {
             profile,
             subscriptions,
             mock_channels: self.mock_channels,
-            lark_channels: self.lark_channels,
             github_channels: self.github_channels,
-            wechat_channels: self.wechat_channels,
-            imessage_channels: self.imessage_channels,
             adapters,
             media: self.media_edge,
             worker_gate: self.worker_gate,
@@ -2451,12 +2327,8 @@ impl Plugin for SuperAgentPlugin {
             recall: recall_port,
             timers: self.timer_channels,
             watchdog: self.watchdog.clone(),
-            job_alerts,
         });
-        let trigger_disposer =
-            ctx.provide::<crate::job_runtime::JobTriggerAssembly>(job_triggers)?;
-        let services_disposer = ctx.provide::<crate::superagent::SuperAgentServices>(services)?;
-        Ok(trigger_disposer.extend(services_disposer))
+        ctx.provide::<crate::superagent::SuperAgentServices>(services)
     }
 }
 

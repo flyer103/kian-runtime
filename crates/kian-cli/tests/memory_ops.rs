@@ -9,8 +9,7 @@
 //! - a full dream turn landing `memory/note` events, and the
 //!   read-only `list`/`verify` verbs over the same sqlite file.
 
-mod common;
-
+use kian_testkit as common;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;

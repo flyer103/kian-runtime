@@ -22,6 +22,11 @@ Apple ID must stay awake running `kian-imessage-bridge`
 ([design/CHANNEL-IMESSAGE.md](../../design/CHANNEL-IMESSAGE.md),
 [docs/runbook-imessage.md](../../docs/runbook-imessage.md) §3 is the step-by-step).
 
+The transport itself is out of tree: an `imessage:` channel is extension-claimed, so only
+`kian-ext-host serve` assembles it — build that host from the `kian-ext` workspace once and run it
+against this `kian.yaml` ([ADR-103](../../design/decisions/ADR-103-imessage-transport-out-of-tree.md)).
+The kernel binary alone refuses the channel.
+
 | Need | Why |
 |---|---|
 | A Mac signed into the **bot** Apple ID | The message must land in that Mac's `chat.db`; signing the personal ID in means the Mac stops being your personal Messages device |
@@ -32,17 +37,20 @@ Apple ID must stay awake running `kian-imessage-bridge`
 ## Run it
 
 ```bash
+# in the kian-ext checkout, once:
+cargo build --release -p kian-ext-host
+
 export DEEPSEEK_API_KEY=...
 export KIAN_IMESSAGE_BRIDGE_TOKEN=...      # same secret as the bridge's token_file
 
 mkdir -p .state                            # the sqlite file's directory
-kian imessage check --config kian.yaml     # read-only preflight: protocol, imsg, gates, allowlist diff
-kian serve --config kian.yaml              # terminal 1
-./run.sh                                   # terminal 2: submit the charter, follow the stream
+kian-ext-host imessage check --config kian.yaml   # read-only preflight: protocol, imsg, gates, allowlist diff
+kian-ext-host serve --config kian.yaml            # terminal 1
+./run.sh                                          # terminal 2: submit the charter, follow the stream
 ```
 
 Edit `topics` in `kian.yaml` to the owner's handle (and keep the bridge's `watch.participants` a
-superset — `kian imessage check` diffs the two and fails closed on a mismatch).
+superset — `kian-ext-host imessage check` diffs the two and fails closed on a mismatch).
 
 Then, from the phone:
 
@@ -66,6 +74,9 @@ same over a `mock-im` channel, so the shape is testable without the phone leg:
     phone:
       type: mock-im
 ```
+
+With the `imessage:` channel block replaced, no extension-claimed channel remains, so the kernel
+binary is enough for this variant.
 
 ```bash
 mkdir -p .state

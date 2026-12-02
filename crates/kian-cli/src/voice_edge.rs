@@ -13,13 +13,13 @@
 
 use std::sync::Arc;
 
+use crate::media_wire::{DEFAULT_AUDIO_MEDIA_TYPE, base64_encode};
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use kian_core::seams::{
     ChannelAdapter, ChannelDelivery, ChannelError, ChannelEvent, SendReceipt, ToolCall,
     ToolProvider,
 };
-use kian_media::{MediaTools, base64_encode};
 use kian_store::ArtifactStore;
 use serde_json::{Value, json};
 
@@ -35,7 +35,7 @@ const SPEECH_TOOL: &str = "speech_synthesize";
 #[derive(Clone)]
 pub struct VoiceEdge {
     inner: Arc<dyn ChannelAdapter>,
-    tools: Arc<MediaTools>,
+    tools: Arc<dyn ToolProvider>,
     store: Arc<ArtifactStore>,
 }
 
@@ -45,7 +45,7 @@ impl VoiceEdge {
     /// artifact store.
     pub fn wrap(
         inner: Arc<dyn ChannelAdapter>,
-        tools: Arc<MediaTools>,
+        tools: Arc<dyn ToolProvider>,
         store: Arc<ArtifactStore>,
     ) -> Arc<dyn ChannelAdapter> {
         Arc::new(Self {
@@ -146,7 +146,7 @@ impl VoiceEdge {
         let media_type = artifact
             .get("media_type")
             .and_then(Value::as_str)
-            .unwrap_or(kian_media::DEFAULT_AUDIO_MEDIA_TYPE)
+            .unwrap_or(DEFAULT_AUDIO_MEDIA_TYPE)
             .to_string();
         Ok(Artifact { id, media_type })
     }
@@ -177,10 +177,8 @@ mod tests {
     use super::*;
     use futures::StreamExt;
     use futures::stream;
-    use kian_media::MediaToolsConfig;
+    use kian_core::seams::{ToolError, ToolResult, ToolSchema};
     use std::sync::Mutex;
-    use wiremock::matchers::{method, path};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     /// Records what the adapter was handed and answers every send.
     struct Recorder {
@@ -206,38 +204,82 @@ mod tests {
         }
     }
 
+    /// A synthesis provider stub: records calls, stores bytes, and either
+    /// answers with an artifact reference or reports a tool-level failure.
+    struct SynthTools {
+        calls: Mutex<Vec<ToolCall>>,
+        store: Arc<ArtifactStore>,
+        audio: Vec<u8>,
+        fail: bool,
+    }
+
+    impl ToolProvider for SynthTools {
+        fn schemas(&self) -> Vec<ToolSchema> {
+            Vec::new()
+        }
+
+        fn invoke(&self, call: ToolCall) -> BoxFuture<'static, Result<ToolResult, ToolError>> {
+            self.calls.lock().expect("calls").push(call.clone());
+            let call_id = call.id;
+            if self.fail {
+                return Box::pin(async move {
+                    Ok(ToolResult {
+                        call_id,
+                        output: json!({"error": "no tts"}),
+                        is_error: true,
+                        redactions: Vec::new(),
+                    })
+                });
+            }
+            let stored = self.store.put(&self.audio, "audio/mpeg").map(|reference| {
+                json!({"artifact": {
+                    "id": reference.id,
+                    "media_type": reference.media_type,
+                    "size": reference.size,
+                }})
+            });
+            let output = stored.map_err(|e| ToolError::Execution(format!("store: {e}")));
+            Box::pin(async move {
+                Ok(ToolResult {
+                    call_id,
+                    output: output?,
+                    is_error: false,
+                    redactions: Vec::new(),
+                })
+            })
+        }
+    }
+
     fn temp_dir() -> std::path::PathBuf {
         std::env::temp_dir().join(format!("kian-voice-edge-{}", uuid::Uuid::new_v4()))
     }
 
-    fn edge(server: &MockServer) -> (Arc<dyn ChannelAdapter>, Arc<Recorder>, Arc<ArtifactStore>) {
+    struct Harness {
+        edge: Arc<dyn ChannelAdapter>,
+        recorder: Arc<Recorder>,
+        tools: Arc<SynthTools>,
+    }
+
+    fn edge_with(audio: &[u8], fail: bool) -> Harness {
         let store = Arc::new(ArtifactStore::open(temp_dir()).expect("store"));
-        let tools = Arc::new(
-            MediaTools::new(
-                MediaToolsConfig {
-                    base_url: server.uri(),
-                    api_key: "test-key".to_string(),
-                    timeout_ms: 5_000,
-                    max_input_bytes: 1_048_576,
-                    default_voice: None,
-                    default_format: "mp3".to_string(),
-                },
-                Arc::clone(&store),
-            )
-            .expect("media tools"),
-        );
+        let tools = Arc::new(SynthTools {
+            calls: Mutex::new(Vec::new()),
+            store: Arc::clone(&store),
+            audio: audio.to_vec(),
+            fail,
+        });
         let recorder = Arc::new(Recorder {
             sent: Mutex::new(Vec::new()),
         });
-        (
-            VoiceEdge::wrap(
+        Harness {
+            edge: VoiceEdge::wrap(
                 Arc::clone(&recorder) as Arc<dyn ChannelAdapter>,
-                tools,
-                Arc::clone(&store),
+                Arc::clone(&tools) as Arc<dyn ToolProvider>,
+                store,
             ),
             recorder,
-            store,
-        )
+            tools,
+        }
     }
 
     fn delivery(content: Value) -> ChannelDelivery {
@@ -250,28 +292,16 @@ mod tests {
         }
     }
 
-    fn synthesis_ok(audio: &[u8]) -> ResponseTemplate {
-        ResponseTemplate::new(200).set_body_json(json!({
-            "audio": {"base64": base64_encode(audio), "media_type": "audio/mpeg"}
-        }))
-    }
-
     #[tokio::test]
     async fn a_voice_intent_arrives_as_bytes() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/tools/synthesize"))
-            .respond_with(synthesis_ok(b"ID3-audio"))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let (edge, recorder, _store) = edge(&server);
-        let receipt = edge
+        let harness = edge_with(b"ID3-audio", false);
+        let receipt = harness
+            .edge
             .send(delivery(json!({"voice": {"text": "hello"}})))
             .await
             .expect("send");
         assert_eq!(receipt.message_id, "mid-1");
-        let sent = recorder.sent.lock().expect("sent");
+        let sent = harness.recorder.sent.lock().expect("sent");
         assert_eq!(sent.len(), 1);
         let voice = &sent[0].content["voice"];
         assert_eq!(voice["text"], json!("hello"));
@@ -279,29 +309,36 @@ mod tests {
         assert_eq!(voice["audio"], json!(true));
         assert_eq!(voice["base64"], json!(base64_encode(b"ID3-audio")));
         assert_eq!(sent[0].target, json!({"handle": "+15550000001"}));
+        let calls = harness.tools.calls.lock().expect("calls");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "speech_synthesize");
+        assert_eq!(calls[0].arguments["text"], json!("hello"));
     }
 
     #[tokio::test]
     async fn a_text_delivery_passes_through_byte_identically() {
-        let server = MockServer::start().await;
-        let (edge, recorder, _store) = edge(&server);
+        let harness = edge_with(b"unused", false);
         let content = json!({"text": "plain"});
-        edge.send(delivery(content.clone())).await.expect("send");
-        assert_eq!(recorder.sent.lock().expect("sent")[0].content, content);
-        let requests = server.received_requests().await.expect("requests");
-        assert!(requests.is_empty(), "no voice intent means no synthesis");
+        harness
+            .edge
+            .send(delivery(content.clone()))
+            .await
+            .expect("send");
+        assert_eq!(
+            harness.recorder.sent.lock().expect("sent")[0].content,
+            content
+        );
+        assert!(
+            harness.tools.calls.lock().expect("calls").is_empty(),
+            "no voice intent means no synthesis"
+        );
     }
 
     #[tokio::test]
     async fn a_synthesis_failure_is_an_honest_delivery_failure() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/tools/synthesize"))
-            .respond_with(ResponseTemplate::new(500).set_body_string("no tts"))
-            .mount(&server)
-            .await;
-        let (edge, recorder, _store) = edge(&server);
-        let error = edge
+        let harness = edge_with(b"unused", true);
+        let error = harness
+            .edge
             .send(delivery(json!({"voice": {"text": "hello"}})))
             .await
             .expect_err("synthesis must fail");
@@ -311,14 +348,14 @@ mod tests {
             }
             other => panic!("unexpected error: {other:?}"),
         }
-        assert!(recorder.sent.lock().expect("sent").is_empty());
+        assert!(harness.recorder.sent.lock().expect("sent").is_empty());
     }
 
     #[tokio::test]
     async fn an_empty_text_is_refused_before_any_synthesis() {
-        let server = MockServer::start().await;
-        let (edge, recorder, _store) = edge(&server);
-        let error = edge
+        let harness = edge_with(b"unused", false);
+        let error = harness
+            .edge
             .send(delivery(json!({"voice": {"text": "   "}})))
             .await
             .expect_err("empty text must fail");
@@ -328,13 +365,7 @@ mod tests {
             }
             other => panic!("unexpected error: {other:?}"),
         }
-        assert!(recorder.sent.lock().expect("sent").is_empty());
-        assert!(
-            server
-                .received_requests()
-                .await
-                .expect("requests")
-                .is_empty()
-        );
+        assert!(harness.recorder.sent.lock().expect("sent").is_empty());
+        assert!(harness.tools.calls.lock().expect("calls").is_empty());
     }
 }

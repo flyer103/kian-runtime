@@ -529,46 +529,12 @@ fn is_deliver_target(target: &Value) -> bool {
     }
 }
 
-fn validate_channel_target(channel: &ChannelConfig, target: &Value) -> Result<(), String> {
-    match channel.channel_type.as_str() {
-        kian_superagent::IMESSAGE_CHANNEL_TYPE => nonempty_string_field(target, "handle")
-            .map(|_| ())
-            .ok_or_else(|| "imessage requires {\"handle\": \"<recipient>\"}".to_string()),
-        kian_superagent::WECHAT_CHANNEL_TYPE => nonempty_string_field(target, "user_id")
-            .map(|_| ())
-            .ok_or_else(|| "wechat requires {\"user_id\": \"<recipient>\"}".to_string()),
-        kian_superagent::LARK_CHANNEL_TYPE => {
-            let object = target
-                .as_object()
-                .ok_or_else(|| "lark requires an object target".to_string())?;
-            let ids = ["chat_id", "open_id", "union_id", "user_id", "email"]
-                .into_iter()
-                .filter(|key| {
-                    object
-                        .get(*key)
-                        .and_then(Value::as_str)
-                        .is_some_and(|value| !value.trim().is_empty())
-                })
-                .count();
-            if ids == 1 {
-                Ok(())
-            } else {
-                Err(
-                    "lark requires exactly one non-empty receive id: chat_id | open_id | union_id | user_id | email"
-                        .to_string(),
-                )
-            }
-        }
-        _ if is_deliver_target(target) => Ok(()),
-        _ => Err("target must be a non-empty object or string".to_string()),
+fn validate_channel_target(_channel: &ChannelConfig, target: &Value) -> Result<(), String> {
+    if is_deliver_target(target) {
+        Ok(())
+    } else {
+        Err("target must be a non-empty object or string".to_string())
     }
-}
-
-fn nonempty_string_field<'a>(target: &'a Value, key: &str) -> Option<&'a str> {
-    target
-        .get(key)
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
 }
 
 /// The config-context half of V16: every deliver target must resolve through
@@ -1305,17 +1271,6 @@ imessage:
     bridge_url: http://127.0.0.1:7420
     topics:
       "+1": imessage
-lark:
-  type: lark
-  lark:
-    topics:
-      chat-1: lark
-wechat:
-  type: wechat
-  wechat:
-    credentials_file: ./wechat.json
-    topics:
-      user-1: wechat
 mail:
   type: timer
   timer:
@@ -2162,24 +2117,29 @@ alerts:
 "#;
         assert!(error_text(resolve_typed(unknown_channel)).contains("(V31)"));
 
-        for (channel, target) in [
-            ("imessage", "{user_id: user-1}"),
-            ("wechat", "{handle: \"+1\"}"),
-            ("lark", "{topic: ops}"),
-        ] {
-            let yaml = format!(
-                r#"
+        // the imessage transport is out of tree (ADR-103): its target
+        // shape is no longer a kernel-side typed check, so a generic
+        // non-empty object passes config-context validation. The
+        // transport's own handle validation still applies at send time.
+        let extension_target = r#"
 jobs:
   - id: digest
-    plan: [{{id: fetch, prompt: gather}}]
+    plan: [{id: fetch, prompt: gather}]
 alerts:
-  - {{id: failed, on_failure_of: digest, channel: {channel}, target: {target}}}
-"#
-            );
-            let text = error_text(resolve_typed(&yaml));
-            assert!(text.contains("target is invalid for channel"), "{text}");
-            assert!(text.contains("(V31)"), "{text}");
-        }
+  - {id: failed, on_failure_of: digest, channel: imessage, target: {user_id: user-1}}
+"#;
+        assert!(resolve_typed(extension_target).is_ok());
+
+        let empty_target = r#"
+jobs:
+  - id: digest
+    plan: [{id: fetch, prompt: gather}]
+alerts:
+  - {id: failed, on_failure_of: digest, channel: imessage, target: {}}
+"#;
+        let text = error_text(resolve_typed(empty_target));
+        assert!(text.contains("target is invalid for channel"), "{text}");
+        assert!(text.contains("(V31)"), "{text}");
     }
 
     #[test]

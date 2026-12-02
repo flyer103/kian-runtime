@@ -672,7 +672,7 @@ fn severity_rank(severity: &str) -> u8 {
     }
 }
 
-pub(crate) fn end_reason_str(reason: &EndReason) -> &'static str {
+pub fn end_reason_str(reason: &EndReason) -> &'static str {
     match reason {
         EndReason::Completed => "completed",
         EndReason::Cancelled => "cancelled",
@@ -746,7 +746,7 @@ fn truncate(raw: &str) -> String {
     format!("{head}…")
 }
 
-pub(crate) fn iso(ms: u64) -> String {
+pub fn iso(ms: u64) -> String {
     let millis = i64::try_from(ms).unwrap_or(i64::MAX);
     match DateTime::<Utc>::from_timestamp_millis(millis) {
         Some(at) => at.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
@@ -754,7 +754,7 @@ pub(crate) fn iso(ms: u64) -> String {
     }
 }
 
-pub(crate) fn human_bytes(bytes: u64) -> String {
+pub fn human_bytes(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
     let raw = bytes as f64;
     if raw >= KIB * KIB * KIB {

@@ -147,7 +147,7 @@ control_plane: # P5 protocoled control plane
   confirmation: { mode: policy }
 
 plugins: # Cordis-inspired plugin loading
-  - name: lark-adapter
+  - name: github-adapter
     config: {... }
   - name: super-agent-router
     config: { im: { reply_units: 300 } }
@@ -210,7 +210,7 @@ is recorded in [overview.md](overview.md) §5.
   unknown keys); it runs offline against `--db` without a server, and it never writes, starts or
   stops execution. Content-bearing payloads are counted, never printed; every finding names the
   session and seq that evidence it.
-- Evidence pack: `kian self evidence --session <uuid> --seq <n> --out <dir>` names one anchor row
+- Evidence pack: `kian-ext-host self evidence --session <uuid> --seq <n> --out <dir>` names one anchor row
   and writes a handoff package a reviewer — human or agent — can read without the store: the raw
   envelope slice (±`--context` rows, default 10, refused above 200), `session.json` (projected
   state and the end writes), `repo.json` (checkout commit/branch/dirty and the crate map),
@@ -234,9 +234,10 @@ is recorded in [overview.md](overview.md) §5.
 ### 3.2 Operational actions
 - `kian` CLI: serve (single machine), session inspect/replay/export (`--with-event-ids`),
   wake-now, lease inspect, self inspect, self evidence, scripted replay (`--provider fake`),
-  recovery budget reset, cache-stats, usage-stats, cost, raise-budget, tickets, channel credentials
-  (`kian wechat login` — the QR flow writes the WeChat channel's credential file; no other channel
-  needs an interactive login).
+  recovery budget reset, cache-stats, usage-stats, cost, raise-budget, tickets. Channel credentials
+  live with their out-of-tree transport: `kian-ext-host wechat login` runs the WeChat QR flow that
+  writes the channel's credential file (no other channel needs an interactive login), and the
+  kernel binary carries no channel-specific subcommand ([ADR-102](../design/decisions/ADR-102-wechat-transport-out-of-tree.md)).
 - Endpoint: `kiand` daemon install/pair/heartbeat/reconnect.
 - Process lifecycle: `kian serve` handles `SIGTERM`/`SIGINT` as a release, not a crash — no new drain starts, in-flight drains are cut and each writes `session/ended{interrupted}`, and the process exits 0 once they release ownership (bounded at 5 s) — [ADR-077](../design/decisions/ADR-077-a-stop-releases-its-drain.md).
 
@@ -300,9 +301,9 @@ only status is recorded here.
 | Batching metrics (§7.2 shape) | `superagent.router_batching` series on `/metrics`: batch size, turn wall duration, amortized ms/input; metrics-off is behavior-identical | landed |
 | Ablation benchmark (§7.1 shape) | Deterministic with/without-passthrough comparison in kian's native units (Router judge turns + request bytes); directionality asserted, both configurations must complete | landed |
 | Untrusted-input marking | `"untrusted": true` in the provenance wrapper for configured channels (real channels default untrusted); judge-prompt and recall-hop hygiene | landed |
-| Real lark channel adapter | Feishu IM receive/send over the open APIs; env-only credentials (`KIAN_LARK_*`), fail-closed startup; default-untrusted | landed |
-| WeChat iLink channel | `type: wechat`, **best-effort by contract** ([CHANNEL-WECHAT.md](../design/CHANNEL-WECHAT.md), [ADR-018](../design/decisions/ADR-018-wechat-ilink-channel.md)): one long-poll loop per channel over Tencent's reverse-documented ClawBot iLink API (`getupdates` ~35 s hold), `message_id` → `event_id`, the config `topics` table as the receive allowlist, reply-only sends echoing the latest inbound `context_token`, QR-issued bot token in a `0600` credential file written by `kian wechat login` (no env var), `errcode -14` → pause + resume on file change, empty cursor with no position table, text-only/single-account phase 1, forced untrusted; reply tokens additionally persist **best-effort** in a TTL-bounded `0600` state file beside the credential file ([ADR-026](../design/decisions/ADR-026-wechat-context-token-state.md)) so a restart can still reply; no new surface, no new event kind | landed |
-| iMessage channel (macOS bridge) | `type: imessage`, **best-effort by construction** ([CHANNEL-IMESSAGE.md](../design/CHANNEL-IMESSAGE.md), [ADR-042](../design/decisions/ADR-042-imessage-channel.md)): iMessage has no API, so the channel long-polls a Mac-side `kian-imessage-bridge` (`imsg rpc` under Full Disk Access + Automation) over a loopback HTTP ABI; `guid` → `event_id`, `topics` is both allowlists, the bridge's `participants` is a privacy filter, text-bearing direct chats (attachment metadata is mapped into the payload; with `attachments: bytes` plus a `media:` section, image and audio bytes become OCR/ASR transcripts (an audio item records no MIME type, so the bridge infers it from the filename — [ADR-078](../design/decisions/ADR-078-imessage-inbound-voice-transcription.md)) — [ADR-064](../design/decisions/ADR-064-imessage-attachment-bytes.md); `voice: true` adds a spoken reply path — [ADR-067](../design/decisions/ADR-067-imessage-voice-io.md)), one channel per config, forced untrusted; sends are **not** reply-only (any allowlisted handle) with a deterministic `client_id` that makes the outbox retry effectively once; revoked Full Disk Access pauses receive but sends continue, `-1743` denies sends but receive continues; a multi-attachment row settles before admission, bounded by a five-second wait, and a row over the eight-item media cap loses the excess with an audit line ([ADR-070](../design/decisions/ADR-070-imessage-multi-attachment-settling.md)); no new surface, no new event kind, no kian-side position table. L1/L2 landed; a first live L3 round trip (real Mac + iPhone) is recorded 2026-11-20; the attachment-bytes path is L1/L2 ([ADR-064](../design/decisions/ADR-064-imessage-attachment-bytes.md)) | landed (L1/L2/L3) |
+| Real lark channel adapter (out of tree) | Feishu IM receive/send over the open APIs, shipped by the extension host in the `kian-ext` workspace ([ADR-101](../design/decisions/ADR-101-lark-transport-out-of-tree.md)): the kernel keeps the seam, admission/dedupe, the `channel/delivered` receipt and the outbox, treats the `lark:` section as opaque extension config ([ADR-100](../design/decisions/ADR-100-extension-channels.md)), and redacts the credentials through `ExtensionHost::secret_env_names`; env-only credentials (`KIAN_LARK_*`), fail-closed host assembly; default-untrusted | landed (out-of-tree transport) |
+| WeChat iLink channel (out of tree) | `type: wechat`, **best-effort by contract** ([CHANNEL-WECHAT.md](../design/CHANNEL-WECHAT.md), [ADR-018](../design/decisions/ADR-018-wechat-ilink-channel.md)): the transport runs in the extension host (`kian-ext-wechat`, `kian-ext` workspace, [ADR-102](../design/decisions/ADR-102-wechat-transport-out-of-tree.md)) while the kernel keeps admission/dedupe, the `channel/delivered` receipt and the outbox, and treats the `wechat:` section as opaque extension config ([ADR-100](../design/decisions/ADR-100-extension-channels.md)); one long-poll loop per channel over Tencent's reverse-documented ClawBot iLink API (`getupdates` ~35 s hold), `message_id` → `event_id`, the config `topics` table as the receive allowlist, reply-only sends echoing the latest inbound `context_token`, QR-issued bot token in a `0600` credential file written by `kian-ext-host wechat login` (no env var), `errcode -14` → pause + resume on file change, empty cursor with no position table, text-only/single-account phase 1, forced untrusted; reply tokens additionally persist **best-effort** in a TTL-bounded `0600` state file beside the credential file ([ADR-026](../design/decisions/ADR-026-wechat-context-token-state.md)) so a restart can still reply; no new surface, no new event kind | landed (out-of-tree transport) |
+| iMessage channel (macOS bridge) | `type: imessage`, **best-effort by construction** ([CHANNEL-IMESSAGE.md](../design/CHANNEL-IMESSAGE.md), [ADR-042](../design/decisions/ADR-042-imessage-channel.md)): the transport is shipped by the extension host (`kian-ext-imessage`, `kian-ext` workspace, [ADR-103](../design/decisions/ADR-103-imessage-transport-out-of-tree.md)) while the kernel keeps admission/dedupe, the `channel/delivered` receipt and the outbox and treats the `imessage:` section as opaque extension config ([ADR-100](../design/decisions/ADR-100-extension-channels.md)); iMessage has no API, so the channel long-polls a Mac-side `kian-imessage-bridge` (`imsg rpc` under Full Disk Access + Automation) over a loopback HTTP ABI; `guid` → `event_id`, `topics` is both allowlists, the bridge's `participants` is a privacy filter, text-bearing direct chats (attachment metadata is mapped into the payload; with `attachments: bytes` plus a `media:` section, image and audio bytes become OCR/ASR transcripts (an audio item records no MIME type, so the bridge infers it from the filename — [ADR-078](../design/decisions/ADR-078-imessage-inbound-voice-transcription.md)) — [ADR-064](../design/decisions/ADR-064-imessage-attachment-bytes.md); `voice: true` adds a spoken reply path — [ADR-067](../design/decisions/ADR-067-imessage-voice-io.md)), one channel per config, forced untrusted; sends are **not** reply-only (any allowlisted handle) with a deterministic `client_id` that makes the outbox retry effectively once; revoked Full Disk Access pauses receive but sends continue, `-1743` denies sends but receive continues; a multi-attachment row settles before admission, bounded by a five-second wait, and a row over the eight-item media cap loses the excess with an audit line ([ADR-070](../design/decisions/ADR-070-imessage-multi-attachment-settling.md)); no new surface, no new event kind, no kian-side position table. L1/L2 landed; a first live L3 round trip (real Mac + iPhone) is recorded 2026-11-20; the attachment-bytes path is L1/L2 ([ADR-064](../design/decisions/ADR-064-imessage-attachment-bytes.md)) | landed (out-of-tree transport; L1/L2/L3) |
 | Plugin SDK + Footprint Ladder | Static plugin system + Footprint Ladder landed across the capability sets; SDK extraction → the hosted set (below) | partial |
 | Audit export/replay tooling | `session export`/re-import (byte-identical) + delegation-audit replay assertions — demonstrated by earlier work, recorded here; no new work | **Demonstrated** |
 
@@ -319,7 +320,7 @@ the durable set stays 20.
 | Multi-replica lease/fencing | Conditional claim admission + unique holders, postgres LISTEN/NOTIFY advisory wake transport (notify-after-commit; sweep + startup scan bound loss) and exec row leases — [ADR-009](../design/decisions/ADR-009-multi-replica-claim-admission.md). **Demonstrated** by the env-gated e2e (`KIAN_PG_URL`, default CI excluded) | landed |
 | kian-sdk | The wire-only embedded SDK (frozen surface, typed methods, SSE helper, matchable errors, golden wire fixtures); **frozen additive-only** after — a breaking change requires a new design decision | landed |
 | GitHub adapter | Channel mapping + structured send (untrusted-by-default, env-only token) and the verified webhook receiver — a fourth server surface, verify-then-parse, admit-only ([ADR-011](../design/decisions/ADR-011-inbound-webhook-plane.md)) | landed |
-| dsh harness integration | The dsh SessionEvent → existing-kind mapping contract + conformance fixture ([ADR-010](../design/decisions/ADR-010-dsh-session-mapping.md)) and the `kian-dsh` bridge LoopDriver (`superagent.harness.dsh`, default off) | **demonstrated — fixture-proven; live leg executed (honest negative), the live leg stays open** (fixture-proven in CI; the live leg is env-gated on `KIAN_DSH_BIN`, ran against real dsh 0.2.1-rc.5 on 2026-11-01 and stopped at an honest `SoftFailed { reason: "peer never sent ready within 30s" }` — the stock dsh SDK app does not meet the [ADR-010](../design/decisions/ADR-010-dsh-session-mapping.md) contract-v0 bar — so the live leg stays open; not claimed as CI-proven, the fixture suites remain the CI proof, outcome recorded in the README run log) |
+| dsh harness integration | The dsh SessionEvent → existing-kind mapping contract + conformance fixture ([ADR-010](../design/decisions/ADR-010-dsh-session-mapping.md)) and the out-of-tree dsh bridge LoopDriver (`kian-ext-dsh` in the `kian-ext` workspace, `superagent.harness.dsh`, default off, contributed by the extension host) | **demonstrated — fixture-proven; live leg executed (honest negative), the live leg stays open** (fixture-proven in CI; the live leg is env-gated on `KIAN_DSH_BIN`, ran against real dsh 0.2.1-rc.5 on 2026-11-01 and stopped at an honest `SoftFailed { reason: "peer never sent ready within 30s" }` — the stock dsh SDK app does not meet the [ADR-010](../design/decisions/ADR-010-dsh-session-mapping.md) contract-v0 bar — so the live leg stays open; not claimed as CI-proven, the fixture suites remain the CI proof, outcome recorded in the README run log) |
 | Per-agent harness selection | One serve declares several harnesses (`superagent.harness.{dsh,claude,codex}`) and selects the worker inner loop per agent (`superagent.worker.harness` / `superagent.roster[].harness`: `kian` \| `dsh` \| `claude` \| `codex`); bridged agents own their tools (no `tools:`/`tools_allow`, no `exec_worker`), the `session/created.bridge` marker is per spawn, and a config with no selection keeps the legacy single-harness rules — [ADR-049](../design/decisions/ADR-049-per-agent-harness-selection.md), contract [HARNESS-BRIDGE](../design/HARNESS-BRIDGE.md) §6.1/§6.2 | **demonstrated** — L1 config matrix + tool-ownership refusals, L2 one serve / one Router entry spawning a kian-loop child and a Codex child with their distinct markers and classes, and a live local run (real Codex CLI 0.166 + a real model on the kian-side worker) recorded in the PR |
 | A2A boundaries | The exploration note below — no implementation | parked (note) |
 
@@ -366,12 +367,12 @@ artifact.** Semantics: DESIGN §4.7; operator surface: [advanced.md](advanced.md
 | Output-side speak-rules | The whether-to-send gate before output shaping: `superagent.speak_rules` over `always \| ack-first-only \| decision-needed \| result-ready \| outcome-only \| never`; suppression = honest tool error + audit + counter, no send; `SpeakTracker` ack-once memory rebuilt from the stream; `outcome-only` drops the dispatch acknowledgement from a per-hold slot (never persisted) | landed |
 | Follow-up ownership routing | Registry liveness projection (`live \| ended`); fan-out admits to live subscribers only; an all-ended topic releases to the Router (`reason=released_to_eval`, fresh Eval); `spawn_worker` refuses a live worker's topic naming the owner | landed |
 | Mandate (delegation authority scope) | Additive `mandate` object on the frozen delegation wrapper (immutable, verbatim in `thread/started`, model-visible as the worker's first message); single issuance at `spawn_worker`; revalidation before follow-up routing — [ADR-012](../design/decisions/ADR-012-delegation-mandate.md) | landed (ADR-012 landed) |
-| Thread/Correlation intake projection | Config-owned canonical thread keys `<channel>:<group>#<key>` used as routing topics; stream-derived read positions (lark/GitHub cursors) or honest idempotent re-poll — no position table; correlation adds context, never routes; fan-out grants no authority — [ADR-013](../design/decisions/ADR-013-thread-intake-projection.md) | landed (ADR-013 stays a draft record) |
+| Thread/Correlation intake projection | Config-owned canonical thread keys `<channel>:<group>#<key>` used as routing topics; stream-derived read positions (GitHub cursors in tree; the out-of-tree lark transport derives its own payload cursor) or honest idempotent re-poll — no position table; correlation adds context, never routes; fan-out grants no authority — [ADR-013](../design/decisions/ADR-013-thread-intake-projection.md) | landed (ADR-013 stays a draft record) |
 | Outbox+receipts bounded retry | Reuse audit verdict: the outbox is a disposable projection over `tool/call` intent + `channel/delivered` receipt plus a bounded driver — no new durable state; 2s→60s backoff, `max_attempts` 6 then parked honestly (`delivery-retry` stage, named on `kian tickets`); per-(ticket, conversation) ordering; additive `attempt`/`first_attempt_ms` on new receipts; park survives reboot ( +, plan) | landed |
 | Policy/prompt versioning + drift marking | `[policy <label>]` header added at render (template text untouched, persisted prompts replay byte-identically); boot-time drift marking (audit + counter, live sessions never rewritten); config-gated one-shot policy-changed marker input | landed |
 | Issue-watch multi-Ticket dogfood | GitHub poll-receive mode beside the webhook (`since` cursors, bounded backfill); the issue-watch v2 harness composes the whole stack — one Ticket per live issue, thread-keyed topics, mandate-bounded triagers, speak-rule deliveries through the outbox; v1 kept as the timer config | landed |
 | live validation | The eight-step validation protocol executed live against `flyer103/kian-runtime` (real DeepSeek + GitHub REST, `DRY_RUN=1`): steps 1, 4, 5, 6, 7, 8 PASS with captured evidence; steps 2–3 honest negatives (structural `spawn_topic` gap — no live topic binding), every claim cited by session id + seq; the gap report filed the gaps (the issue-watch run log §7) | executed (with honest negatives) |
-| gap fixes | The four gaps, all landed: the `User-Agent` stamp on every github/lark HTTP client + `flaky-proxy.py` delivery-leg fault mode; `spawn_topic` accepts the live spawn spellings — live topic binding, mandate strength and outbox ticket aliasing work live; outbox park rebuilt at boot and surfaced per-ticket on the stage board; exec secret hygiene — shared core redactor + env policy, `env` dumps never persist secrets (the one cross-bundle-fence commit, filed separately) | landed |
+| gap fixes | The four gaps, all landed: the `User-Agent` stamp on every in-tree HTTP client (github) + `flaky-proxy.py` delivery-leg fault mode; `spawn_topic` accepts the live spawn spellings — live topic binding, mandate strength and outbox ticket aliasing work live; outbox park rebuilt at boot and surfaced per-ticket on the stage board; exec secret hygiene — shared core redactor + env policy, `env` dumps never persist secrets (the one cross-bundle-fence commit, filed separately) | landed |
 | Multiagent delegation (session-internal + roster) | The multiagent contract: delegation = a **child session** via `Thread` (one mechanism, no lighter tier) with a derived spawn identity (`spawn_uid`) so a replay cannot mint a duplicate child, and a completion delivered as a **pair of writes** with a reconciliation rule; cross-session composition = existing Thread/Mandate/subscription/`agent.id` + a config agent roster over `AgentDef` (`superagent.roster`, selected only through a read-only `list_agents`); the board ruling — a disposable `task_board` view plus a control path recomputed from the primary, **never** a board entity and never a control read on the view; a closed nine-value task-outcome vocabulary (an empty answer is never a success) plus a separate two-value spawn outcome; config-only caps (`max_children` 4, `max_depth` 1). **Zero new event kinds, no new table/route/ops method/metrics key, no core change**; **no event-payload key set changes before P4** — P1 adds message content inside new delegation wrappers and new reports, P2 adds three `spawn_worker` arguments (one constraint-3 change), and the two additive `thread/*` audit key groups are a P4 owner gate — [MULTIAGENT-MODEL](../design/MULTIAGENT-MODEL.md), [ADR-029](../design/decisions/ADR-029-multiagent-delegation-and-board.md) | implemented P1–P4 (tests only — no live-run evidence) |
 
 Known deviations, kept visible (the honest v1 record): a kian **Ticket v1 = one worker
@@ -379,9 +380,11 @@ session** (one `thread/started`), not the prototype's full resumable lifecycle; 
 ticket resumes via fresh Eval** (release-to-Router, new accept, new mandate), not same-Mandate
 resume; **the panel is the CLI** (`kian tickets` — the stage board), not a web UI; and the
 **WeChat channel's credential is a QR-issued session token in a local `0600` credential file**
-(written by `kian wechat login`), not an env-var static secret — the one deliberate break from the
+(written by `kian-ext-host wechat login` in the out-of-tree transport), not an env-var static
+secret — the one deliberate break from the
 secrets discipline, bounded and recorded in
-[ADR-018](../design/decisions/ADR-018-wechat-ilink-channel.md).
+[ADR-018](../design/decisions/ADR-018-wechat-ilink-channel.md) and carried by
+[ADR-102](../design/decisions/ADR-102-wechat-transport-out-of-tree.md).
 
 ### Event-model enhancements
 
@@ -646,35 +649,118 @@ Non-goals recorded with the phase: no per-session quota, no reference counting (
 session enumeration API and compaction rewrites ranges), no server-side fetch in core. Export blob
 pinning and the serve GC ticker were deferred here and landed in P3b under ADR-059.
 
-### Client-side web tools (ADR-057, P2b landed)
+### Out-of-tree extension host (ADR-098, P1 landed)
 
-Scope: give the loop web search and URL reading as ordinary audited tool calls on the operator's own
-provider key — without adding a provider capability to core and without a second truth for page
-content.
+Scope: let a capability live outside the kernel without changing what it means. The kernel binary
+mounts the capabilities it ships; a capability crate it does not ship is installed by an
+**extension host** — an out-of-tree binary that links the assembly crate, contributes tool
+providers before the single tool slot is built (`Server::from_config_with`), and then serves. The
+kernel config carries the host's configuration in one opaque `extensions:` map (name -> host-owned
+block). The kernel validates only that every name is non-blank and that the block is a mapping; it
+keeps `deny_unknown_fields`, so a retired top-level section is refused at load instead of being
+silently ignored.
 
-Semantics: a `web:` block (protocol-only: `base_url`, `api_key_env`, `timeout_ms`,
-`search.max_results`, `search.need_content`) mounts two bundle tools, `web_search` and
-`web_fetch`, assembled from the `kian-web` crate. Every call is a normal `tool/call` +
-`tool/result`: the documented Search/Fetch request JSON is persisted before the request flies, the
-provider's response object is the result content, and a large page spills by reference through the
-ADR-056 path instead of being truncated. Failures are honest `is_error` results carrying the HTTP
-status and a bounded body (408/429/5xx marked retryable, nothing retried automatically);
-out-of-contract arguments are refused without a request. An absent `web:` block leaves the tool set
-and every request byte-identical; present, the key is read once at serve assembly and a missing
-value refuses boot. Returned pages are untrusted data and no provider-encrypted signature is
-retained.
+Semantics: a contributed provider is folded into the same provider assembly as the built-in ones,
+and its schema names are written into that process's runtime-only mounted list — so a contributed
+tool is callable exactly when it is contributed, and a tool the loop may not call is never mounted.
+A host that contributes nothing mounts nothing. No event kind, no wire method and no session byte
+changes: the seam is a library-level composition root, not a distributed execution protocol. The
+runtime never depends on an extension; a capability crate depends on `kian-abi` alone, and the host
+binary is the one place allowed to depend on the assembly crate.
 
-The normative decision record is [ADR-057](../design/decisions/ADR-057-client-side-web-tools.md);
-placement is [design/DESIGN.md](../design/DESIGN.md) §2.2/§7. Search/Fetch bill per successful
-request; the phase-0 cost projection prices model tokens only (request-count pricing is a later
-slice).
+Channels follow the same seam ([ADR-100](../design/decisions/ADR-100-extension-channels.md)):
+`ExtensionHost::channels` contributes named `ChannelAdapter`s plus the trusted and voice sets, and a
+`superagent.channels.<name>.type` the kernel does not know is a host-claimed channel whose block
+stays opaque to the kernel. Every channel semantic stays in the kernel — admission, the
+`chan:<channel>:<event_id>` dedupe identity, inbox rows, `channel/delivered` + `tool/result`
+receipts, outbox redrive and routing — so a contributed transport behaves byte-identically to an
+in-tree one. Assembly is fail-closed: an unclaimed extension type, an undeclared adapter, a shadowed
+built-in type, or contributed adapters without a `superagent:` section all refuse startup, so the
+kernel binary still rejects every unknown channel type. A contributed channel is untrusted unless
+the host asserts trust, and voice is an opt-in wrapper over the assembled media edge.
+
+The drain itself follows the same seam for the bundle's benefit
+([ADR-105](../design/decisions/ADR-105-out-of-tree-loop-drivers.md)): `ExtensionHost::loop_driver`
+returns an out-of-tree `ExtensionLoopDriver`, and the engine runs it through the object-safe
+`DrainAccess` port while keeping the claim, the fencing CAS, the single end write and the recovery
+outcome. The kernel host contributes none, a contribution and the `superagent:` bundle are refused
+together, and no event, wire, store or metrics surface changes.
+
+Harness bridges take a third, narrower contribution point
+([ADR-119](../design/decisions/ADR-119-harness-contribution-seam.md)): `ExtensionHost::harnesses`
+returns named `ExtensionLoopDriver`s, and the bundle mounts a contributed driver for a declared
+`superagent.harness` entry ahead of the in-tree adapter. The kernel keeps the harness vocabulary,
+selection, validation and the per-spawn `session/created.bridge` marker; a contributed name that
+is undeclared, unparseable or the built-in `kian` loop refuses assembly. The contribution is
+additive to the session-wide `loop_driver()` seam, which stays exclusive with the bundle: a named
+harness mount is one inner worker loop selected per roster entry or worker template, so a serve
+can run a bridged worker beside a built-in one.
+
+A bundle that needs to register plugins sees the same seam
+([ADR-107](../design/decisions/ADR-107-extension-assembly-plugins.md)): `ExtensionHost::contribute`
+receives an `AssemblyContext` — the plugin set, the typed `Ctx` registry and the opened event store —
+before activation, so a host can register an assembly plugin whose `Ctx` services the kernel's own
+bundle assembly resolves. The kernel host registers none, a host whose contribution errors refuses
+startup (fail-closed), and no `kian-plugin` change is needed: the generic `PluginSet::register` is
+public, so lending the set is sufficient.
+
+The seam is not only about values the host *contributes*; a seam the kernel implements and the
+bundle calls is kernel-owned
+([ADR-106](../design/decisions/ADR-106-kernel-owned-seams.md)): `SessionBootstrap` (creation-time
+memory injection, [ADR-038](../design/decisions/ADR-038-memory-injection-for-internal-sessions.md))
+moved into `kian-core::seams` while `kian-superagent` keeps a re-export, so the kernel never depends
+on a bundle crate for a trait it implements. The rule generalizes: a seam is kernel-owned when the
+kernel implements it and a bundle or host calls it; the bundle owns only the policy.
+
+The first capability to leave is the client-side web tools of
+[ADR-057](../design/decisions/ADR-057-client-side-web-tools.md): the `kian` binary no longer mounts
+`web_search` / `web_fetch`, and the separate `kian-ext` workspace (`kian-ext-web` + `kian-ext-host`)
+restores them through `extensions: web:`. The runnable shape is in
+[docs/advanced.md](../docs/advanced.md); the decision record is
+[ADR-098](../design/decisions/ADR-098-extension-host-composition-root.md).
+
+The client-side media tools followed ([ADR-104](../design/decisions/ADR-104-media-tools-out-of-tree.md)),
+but they needed a second contribution point instead of the tool slot: the provider needs the
+artifact store, which the kernel builds after the slot. `media:` therefore stays an opaque block, and
+`ExtensionHost::media` receives the assembled store and returns the provider, so `kian-ext-media`
+mounts `image_ocr` / `audio_transcribe` / `speech_synthesize` only in a host process while the kernel
+binary mounts none of them.
+
+The reference bundle followed the same rule: `kian-bundle` and the end-to-end suites that boot it live in the `kian-ext` workspace, the kernel binary links no bundle and refuses a `superagent:` config, and `kian-ext-host` serves the bundle and its operator verbs ([ADR-123](../design/decisions/ADR-123-reference-bundle-leaves-the-kernel-repo.md)).
+
+The super-agent policy library itself (`kian-superagent`) stays in this repository: the kernel *binary* is what is bundle-free, while the frozen read planes and the port traits the kernel implements compile against that library. Extraction would first need the `superagent:` grammar to become host-owned, the eight port traits to move into `kian-core::seams`, and the assembly glue out of `kian-cli` ([ADR-124](../design/decisions/ADR-124-superagent-policy-stays-in-the-kernel-repo.md)).
 
 | Phase | Module | Contents | Status |
 |-------|--------|----------|--------|
-| P2b | kian-web, kian-cli | `kian-web` bundle `ToolProvider` (`web_search`/`web_fetch` over the documented Search/Fetch HTTP APIs; honest classified failures; out-of-contract arguments refused without a request); `web:` config with boot validation and fail-closed key read; presence-locked mounting beside the local tools | landed |
+| P1 | kian-cli | `ExtensionHost` composition-root seam (`Server::from_config_with`); a host's tool providers folded into the single provider slot and into the runtime-only mounted list; one opaque `extensions:` config map; `KernelHost` as the default | landed |
+| P1 | kian-ext (separate workspace) | `kian-ext-web` (the web tools as a `kian-abi`-only `ToolProvider`) and `kian-ext-host` (the composition-root binary); the kernel drops the `kian-web` crate | landed |
+| P1 | kian-cli | `ExtensionHost::channels` + `ChannelContribution`; an unknown channel `type:` claimed at assembly over an opaque block; contributed adapters ride the existing registry, consumer, receipts and outbox path; untrusted by default, voice opt-in | landed |
+| P1 | kian-cli | `ExtensionHost::media`, a contribution point over the assembled artifact store (built after the tool slot); `media:` becomes an opaque host-owned block whose presence still gates shaping and the channel edge | landed |
+| P1 | kian-ext (separate workspace) | `kian-ext-media` (the OCR/ASR/TTS tools as a `kian-abi`-only `ToolProvider`); the kernel drops the `kian-media` crate | landed |
+| P2 (prerequisite) | kian-core, kian-orchestrator, kian-cli | `DrainAccess` / `ExtensionLoopDriver` in the narrow waist, the `ExtensionLoop` adapter, `ExtensionHost::loop_driver` and `ServeLoopDriver::External`; the engine keeps claim, fencing, end write and recovery, and a contribution plus the `superagent:` bundle refuses assembly | landed |
+| P2 (prerequisite) | kian-core, kian-superagent | `SessionBootstrap` owned by `kian-core::seams` and re-exported by the bundle; the kernel implements a seam the bundle calls without depending on a bundle crate | landed |
+| P2 | kian-cli | `ExtensionHost::contribute` + `AssemblyContext` (plugin set, `Ctx`, opened event store) before activation; the kernel host registers nothing and a failed contribution refuses assembly | landed |
+| P2 (prerequisite) | kian-orchestrator, kian-cli | `SharedDriver`, an object-safe `LoopDriver` wrapper over `Arc<dyn LoopDriver<Ctx = DrainCtx>>`; assembly resolves the concrete driver, wraps the memory router, then erases once before `Engine::new`, so no kernel engine handle names a bundle driver type | landed |
+| P2 (prerequisite) | kian-cli | `BundleRuntime`, the kernel's only surface for an assembled bundle (`metrics_fragment`, mock-channel injection, GitHub ingest, `as_any` for the owning caller); `Server` stores `Arc<dyn BundleRuntime>` and names no bundle type | landed |
+| P2 (prerequisite) | kian-cli | `BundleAssembly` + `ExtensionHost::assemble`: the host owns the bundle's two-phase assembly (plugins before activation, driver/inbox/server fields/rotation/start after the engine exists); the kernel keeps every durable semantic and refuses a `superagent:` config with no bundle | landed |
+| P2 (prerequisite) | kian-cli, kian-testkit | the kernel holds no bundle assembly: the reference assembly (`BundleHost`) lives in the `kian-ext` workspace and an extension host links it, and a `superagent:` config whose host returns no `BundleAssembly` is refused at startup (`ServeError::Assembly`); kernel plan observation is read-only (`views_maintenance_armed`, `views_plan_board_enabled`, `child_inactivity_ticker_armed`) and in-process e2e boots through `kian-testkit::assemble` / `assemble_file`, which boot the kernel host ([ADR-123](../design/decisions/ADR-123-reference-bundle-leaves-the-kernel-repo.md)) | landed |
+| P3.1 | reference bundle | the cron policy loop (1s ticker, resident/worktree dispatchers, `kian-ext-host cron` verbs) is the reference bundle's, armed by `BundleAssembly::start`; `kian-cli` keeps only the `superagent.cron` config surface and `kian-store` keeps the schedule/firing tables and cursor — no event, wire, store or metric change (ADR-115) | landed |
+| P3.2 | reference bundle | the job trigger coordinator's install, one-time `initialize` and 1s `pass()` ticker move to the reference bundle (`BundleAssembly::initialize` + `start`); `BundleServerFields` drops the job catalog and the kernel's `serve` arms no job ticker — trigger admission, fired rows and the job read planes are unchanged (ADR-116) | landed |
+| P3.2 | kian-cli, reference bundle | the job conductor wiring, its ports and the trigger coordinator move behind the kernel-owned `JobBundlePolicy` seam: both apply paths mount what the policy wires and an absent policy keeps the honest unmounted path, while the job-status/metrics/cost read planes and every event, wire, store and config shape stay unchanged (ADR-117) | landed |
+| P3.3 | reference bundle | the job CLI verbs (`kian-ext-host job run/resume/cancel/status/list`) and the self-evidence/self-verify verbs move to the reference bundle; `kian-cli` keeps the job-status/metrics/cost read planes, the `superagent.jobs` config surface and `kian self inspect`, and every event, wire, store and config shape is unchanged | landed |
+| P3.4 | reference bundle | the conductor's store/port adapters (`job_runtime`: the drain run port, the alert/child-cancel/run-lookup ports, the trigger assembly and the clock) move to the reference bundle; the kernel keeps the whole-`superagent` default directory and the honest unmounted-run verdict, and no event, wire, store or config shape changes | landed |
+| P3.5 | reference bundle | the publish tool and its worker tool scope (`selfdev_publish`, `selfdev_tool`) move to the reference bundle behind a `JobBundlePolicy::tool_scope` hook; the kernel mounts what the policy contributes and names no selfdev type, and no event, wire, store or config shape changes | landed |
+| P3.6 (harness seam) | kian-cli, reference bundle | `ExtensionHost::harnesses` + `HarnessContribution`: named out-of-tree harness drivers, validated against the declared `superagent.harness` sections and mounted ahead of the in-tree adapter (`WorkerInnerDriver::Host`); selection, the `session/created.bridge` marker, the config grammar and every event, wire and store shape stay unchanged ([ADR-119](../design/decisions/ADR-119-harness-contribution-seam.md)) | landed |
+| P3.7 (harness ownership) | reference bundle | the harness request-capture proxy (`capture`) and the bridge `tool/pre` port (`harness_hooks`) move to the reference bundle; the kernel keeps the `superagent.harness.capture` grammar, `CaptureSettings`, the `request_bytes` classification and the `session/created.bridge` marker, and no event, wire, store or config shape changes ([ADR-120](../design/decisions/ADR-120-bundle-owned-capture-and-tool-pre-port.md)) | landed |
+| P3.8 (harness launch plans) | kian-cli, reference bundle | the kernel config resolves adapter-neutral launch plans (`BridgeMountSpec`/`BridgeLaunch`/`BridgeApprovalPolicy`/`DshMountSpec`) and the extension host converts them into its `kian-ext-claude`/`kian-ext-codex`/`kian-ext-dsh` configs; `kian-cli` production dependencies drop the four adapter crates, while the grammar, validation messages, selection, markers and every event, wire and store shape stay unchanged ([ADR-121](../design/decisions/ADR-121-adapter-neutral-harness-launch-plans.md)) | landed |
+| P3.9 (harness out of tree) | kian-cli, reference bundle | the bridge adapters leave the kernel: `kian-harness`, `kian-claude`, `kian-codex` and `kian-dsh` move to the `kian-ext` workspace as `kian-ext-harness`/`kian-ext-claude`/`kian-ext-codex`/`kian-ext-dsh`, together with the request-capture proxy and the bridge `tool/pre` port; the kernel keeps the `superagent.harness.*` grammar, the adapter-neutral plans, the per-assignee selection, the assembly validation and the `session/created.bridge` marker, the reference bundle reconciles declared names against the host's contributed drivers (fail-closed both ways), and the in-tree `kian` binary refuses a declared harness at assembly; no event, wire, store or config shape changes ([ADR-122](../design/decisions/ADR-122-harness-bridges-out-of-tree.md)) | landed |
+| P1 (closure) | kian-cli, kian-store | the read model, cost/economics and the off-peak deferral stay kernel semantics: the serving form over the event stream, the frozen job-status/metrics read plane, and the inbox eligibility gate that commits with the admitted row. An extension builds its own projections from the export/SSE surface instead ([ADR-118](../design/decisions/ADR-118-read-model-cost-and-off-peak-stay-in-the-kernel.md)) | landed |
+| P4 (reference bundle out of tree) | kian-ext (separate workspace) | `kian-bundle` and `kian-testkit` move to the `kian-ext` workspace; `kian` becomes kernel-only and `kian serve` refuses a `superagent:` config; the bundle operator verbs (`job`, `cron`, `self evidence`, `self verify`) are served by `kian-ext-host`; the bundle-booting end-to-end suites move with them; no event, wire, store or config shape changes ([ADR-123](../design/decisions/ADR-123-reference-bundle-leaves-the-kernel-repo.md)) | landed |
 
-Non-goals recorded with the phase: no server-side web tools in core, no citation/signature
-retention, no automatic retry loop, no request-count cost in the phase-0 projection.
+Non-goals recorded with the phase: no plugin replacement (a plugin contributes typed `Ctx`
+services, not tool slots or routes), no wire method per capability, no per-extension config schema in
+the kernel, no dynamic-library ABI, and no lifecycle-bound host services, routes or ops wrapping, and no contributed channel CLI verb or
+HTTP route, until a later phase specifies their shutdown discipline.
 
 ### Context compaction (ADR-058, P3 landed)
 
@@ -759,24 +845,32 @@ Non-goals recorded with the phase: no second scheduler or per-row timer, no defe
 interactive inputs or steering, no job deferral, no `overlap`/queue policy change, no cost
 guarantee from deferring.
 
-### Client-side media tools (ADR-061, P5a landed)
+### Client-side media tools (ADR-061, P5a landed; provider out of tree in ADR-104)
 
-Scope: OCR, speech-to-text and text-to-speech as client-side bundle tools over documented HTTP
-shapes, with every input and output byte flowing through the content-addressed artifact store. This
-is the ingest half of the media capability: an image or a recording becomes model-addressable
-without bytes ever entering the prompt, and an operator can turn a local file into an artifact —
-before a channel adapter that can deliver media exists (that is P5b).
+Scope: OCR, speech-to-text and text-to-speech as client-side tools over documented HTTP shapes, with
+every input and output byte flowing through the content-addressed artifact store. This is the ingest
+half of the media capability: an image or a recording becomes model-addressable without bytes ever
+entering the prompt, and an operator can turn a local file into an artifact — before a channel
+adapter that can deliver media exists (that is P5b). The provider is an out-of-tree capability:
+`kian-ext-media` contributes it through `ExtensionHost::media`, and the kernel binary mounts none of
+the three tools.
 
-Semantics: `media:` mounts `image_ocr`, `audio_transcribe` and `speech_synthesize` beside the local tools
-and requires `artifacts:` (boot refuses without it); an absent section keeps the mounted tool set
-byte-identical. `image_ocr` takes `{"artifact","media_type"?,"prompt"?}` and returns `{"text"}`;
-`audio_transcribe` takes `{"artifact","media_type"?,"language"?}` and returns `{"text"}`;
-`speech_synthesize` takes `{"text","format"?,"voice"?}` and writes the audio blob into the artifact
-store, returning `{"artifact":{"id","size","media_type"}}`. A missing artifact (aged out) or an input
-above `media.max_input_bytes` is refused before any request. Provider failures are honest error results
-with a bounded body; 408/429/5xx are retryable, a 4xx is not. `kian artifacts put <path>` writes a local
-file into the same store and prints the reference. Tool descriptions and result text mark OCR/ASR
-output as untrusted data, never instructions.
+Semantics: `media:` is opaque host configuration with one kernel-visible property — its presence,
+which gates shaping and the channel edge. A host that supplies the media provider parses the block,
+requires `artifacts:`, reads the key named by `api_key_env` once, and refuses startup when the block
+is malformed or the key is missing; then it mounts `image_ocr`, `audio_transcribe` and
+`speech_synthesize` beside the local tools. A process whose host contributes no media provider (the
+kernel binary) refuses a `media:` block at assembly — the block is a claim on a provider the kernel
+does not ship — and a `media:` block without the `artifacts:` store it writes to refuses too. `image_ocr` takes `{"artifact","media_type"?,"prompt"?}`
+and returns `{"text"}`; `audio_transcribe` takes `{"artifact","media_type"?,"language"?}` and returns
+`{"text"}`; `speech_synthesize` takes `{"text","format"?,"voice"?}` and writes the audio blob into the
+artifact store, returning `{"artifact":{"id","size","media_type"}}`. A missing artifact (aged out) or
+an input above the host-validated `media.max_input_bytes` is refused before any request. Provider
+failures are honest error results with a bounded body; 408/429/5xx are retryable, a 4xx is not. An
+absent `media:` block leaves the mounted tool set and every request byte-identical.
+`kian artifacts put <path>` (kernel CLI) writes a local file into the same store and prints the
+reference. Tool descriptions and result text mark OCR/ASR output as untrusted data, never
+instructions.
 
 The provider protocol is the client-side HTTP adapter described in
 [ADR-061](../design/decisions/ADR-061-client-side-media-tools.md); the blob contract is ADR-056; the
@@ -784,11 +878,11 @@ placement is [design/DESIGN.md](../design/DESIGN.md) §2.2.
 
 | Phase | Module | Contents | Status |
 |-------|--------|----------|--------|
-| P5a | kian-media, kian-cli | the `kian-media` bundle tools (OCR, ASR, TTS) over the artifact store, the `media:` config section with boot validation, and `kian artifacts put` ingest | landed |
+| P5a | kian-ext-media, kian-cli | the `kian-ext-media` tools (OCR, ASR, TTS) over the artifact store contributed through `ExtensionHost::media`; `media:` as opaque host configuration; `kian artifacts put` ingest stays in the kernel | landed (out-of-tree provider) |
 
 Non-goals recorded with the phase: no channel media delivery (P5b), no vision content parts
 (P5c), no media pricing in the cost projection, no media persisted as an event, no server-side
-media tool in the core.
+media tool in the core, and no kernel-side media provider.
 
 ### Channel-edge media (ADR-062, P5b landed)
 
@@ -800,7 +894,8 @@ Semantics: the assembly's channel pump (`kian-cli`) runs one optional edge befor
 `SubscriptionService::handle_event`. An adapter event whose payload carries the additive `media`
 array — items `{"kind":"image"|"audio","media_type","base64"[,"language"]}`, absent from every
 text event so existing payload bytes are unchanged — is processed item by item: the bytes are written
-to the artifact store (ADR-056), `image_ocr` / `audio_transcribe` (ADR-061) produce the transcript, and
+to the artifact store (ADR-056), `image_ocr` / `audio_transcribe` (ADR-061; the provider is
+host-contributed, ADR-104) produce the transcript, and
 the item is rewritten to `{"kind","media_type","artifact","size","transcript"}` or
 `{"kind","media_type","error"}`. Transcripts are appended to the payload's `text` under
 `[image transcript]` / `[voice message transcript]` markers, in item order. Base64 never re-enters the
@@ -829,9 +924,9 @@ ADR-061; the blobs are ADR-056; the placement is [design/DESIGN.md](../design/DE
 | Phase | Module | Contents | Status |
 |-------|--------|----------|--------|
 | P5b | kian-cli | the channel-pump media edge: the typed inbound media envelope, artifact-backed OCR/ASR transcripts appended to the admitted text, honest per-item failures | landed |
-| P5b | kian-superagent | whole-row attachment settling on the iMessage adapter: a mid-commit row parks the read position for a bounded window instead of admitting an attachment prefix, the per-row media cap is eight, and both the expired wait and the truncation are audited ([ADR-070](../design/decisions/ADR-070-imessage-multi-attachment-settling.md)) | landed (L1/L2) |
-| P5b | kian-cli, kian-imessage-bridge | the outbound voice path: `imessage.voice` mounts `reply_voice`, the channel-edge voice decorator synthesizes and rewrites the delivery, and the bridge sends it as a native voice message or an audio attachment ([ADR-067](../design/decisions/ADR-067-imessage-voice-io.md)) | landed (L1/L2) |
-| P5b | kian-superagent, kian-imessage-bridge | inbound voice notes: a voice attachment records no MIME type, so the bridge types it from the filename and `/v1/attachment` serves `audio/*` as the original bytes, which lets the media edge transcribe it ([ADR-078](../design/decisions/ADR-078-imessage-inbound-voice-transcription.md)) | landed (L1/L2) |
+| P5b | kian-ext-imessage (out of tree) | whole-row attachment settling on the iMessage adapter: a mid-commit row parks the read position for a bounded window instead of admitting an attachment prefix, the per-row media cap is eight, and both the expired wait and the truncation are audited ([ADR-070](../design/decisions/ADR-070-imessage-multi-attachment-settling.md)) | landed (L1/L2) |
+| P5b | kian-cli, kian-superagent, kian-ext-imessage (out of tree), kian-ext-imessage-bridge (out of tree) | the outbound voice path: `imessage.voice` mounts `reply_voice`, the channel-edge voice decorator synthesizes and rewrites the delivery, and the bridge sends it as a native voice message or an audio attachment ([ADR-067](../design/decisions/ADR-067-imessage-voice-io.md)) | landed (L1/L2) |
+| P5b | kian-cli, kian-ext-imessage (out of tree), kian-ext-imessage-bridge (out of tree) | inbound voice notes: a voice attachment records no MIME type, so the bridge types it from the filename and `/v1/attachment` serves `audio/*` as the original bytes, which lets the media edge transcribe it ([ADR-078](../design/decisions/ADR-078-imessage-inbound-voice-transcription.md)) | landed (L1/L2) |
 
 Non-goals recorded with the phase: no real-adapter media ingestion in phase 5b itself (WeChat CDN
 download remains that channel's phase 2; the iMessage attachment-bytes path landed separately as
@@ -1022,9 +1117,9 @@ engine, no new event kinds. The normative contract is
 
 | Phase | Module | Contents | Status |
 |-------|--------|----------|--------|
-| P0 | kian-cron, kian-store, kian-cli | Five-field/`@`-alias grammar with IANA zones and DST gap/overlap rules; durable `cron_schedules`/`cron_firings` (sqlite + postgres, migration v7); claim-before-dispatch cursor; `kian cron list\|run-now\|logs\|rm`; config-only declarations, fail-closed at load | landed |
+| P0 | kian-cron, kian-store, kian-cli | Five-field/`@`-alias grammar with IANA zones and DST gap/overlap rules; durable `cron_schedules`/`cron_firings` (sqlite + postgres, migration v7); claim-before-dispatch cursor; `kian-ext-host cron list\|run-now\|logs\|rm`; config-only declarations, fail-closed at load | landed |
 | P1 | kian-cli | Worktree-backed firings: detached per-firing git tree, harness invocation, diff/stderr capture, `keep_on_failure`, free-space floor and total-cap GC; catch-up coalescing; one JSON tick report per decision; per-schedule isolation repos; **firing settlement** (the worktree arm's known outcome, the resident arm's recorded-session sweep) so `cron list`/`cron logs` answer "did it run"; **frozen-target firing-session succession** (a recurring resident schedule keeps running after its plain target ends, one deterministic session per slot, recorded on the firing row); the resident arm's `skip` overlap judgement (`Engine::has_open_work`); **non-blocking worktree dispatch** (a spawned turn, a global ceiling `superagent.cron.max_concurrent` default 4, outcomes drained on a later tick) | landed |
-| P2 | kian-cli, kian-store | Config-writing `kian cron add`, store-scoped schedules, per-firing `sandbox.*` knobs, `queue`/`kill-previous` overlap enforcement (refused at load in v1), durable worktree detail (diff/stdout beyond `state`/`path`/`error`) | designed |
+| P2 | kian-cli, kian-store | Config-writing `kian-ext-host cron add`, store-scoped schedules, per-firing `sandbox.*` knobs, `queue`/`kill-previous` overlap enforcement (refused at load in v1), durable worktree detail (diff/stdout beyond `state`/`path`/`error`) | designed |
 
 No new event kinds: a **resident** firing is an ordinary admitted turn. The admitted input carries
 the additive, non-context `cron` key plus a `cron:<firing_id>` idempotency key, so the model
@@ -1045,7 +1140,7 @@ table, no second scheduler, no new event kinds. The normative contract is
 
 | Phase | Module | Contents | Status |
 |-------|--------|----------|--------|
-| P0 | kian-superagent, kian-cli | The four axes (trigger / plan / placement / evidence); a run is an ordinary session whose stateless conductor parks (so a run may wait hours without ending); the plan frozen into the admitted row with its digest; capability-only step declarations with placement computed once per attempt; a step attempt is an ordinary child thread; delivery as a conductor action over the channel adapter; one run verdict as the outcome record; alerts as deliver-only runs; `kian job list\|status\|run\|cancel` | landed |
+| P0 | kian-superagent, kian-cli | The four axes (trigger / plan / placement / evidence); a run is an ordinary session whose stateless conductor parks (so a run may wait hours without ending); the plan frozen into the admitted row with its digest; capability-only step declarations with placement computed once per attempt; a step attempt is an ordinary child thread; delivery as a conductor action over the channel adapter; one run verdict as the outcome record; alerts as deliver-only runs; `kian-ext-host job list\|status\|run\|cancel` | landed |
 | P1 | kian-superagent | The kernel: dependency-ordered readiness, per-attempt retries with a bounded backoff, the effect gate (`needs_operator` for an unknown write), text artifacts by reference with a cap breach as a failure, the run deadline, the outcome lattice | landed |
 | P2 | kian-superagent, kian-cli, kian-sdk | Worker binding view, versioned HTTP/JSON-RPC/SSE status, sweep-side alerting, one-shot `resume --assume-no-effect`, structured-output checks, keyed channel delivery, and shared config/inline/Router plan admission | landed |
 | P3 | kian-superagent, kian-cli | Binary artifacts by content-addressed reference, parent-enforced step timeouts with terminal child-cancel intent, and per-attempt/step/run token and estimated-cost reporting | landed |
@@ -1083,7 +1178,7 @@ state. Binary produces name an explicit child tool receipt and reference a dispo
 content-addressed blob; a missing or ambiguous receipt or missing blob is `artifact_unavailable`,
 never empty bytes or success, and binary artifacts initially feed delivery only. Each attempt,
 step and run reports known token components, unknown/unpriced request counts, coverage, priced
-subtotal and a total estimate only when complete, through `kian job status --json`. The parent-
+subtotal and a total estimate only when complete, through `kian-ext-host job status --json`. The parent-
 enforced timeout and terminal child cancellation (ADR-091), the binary artifact path (ADR-092) and
 the cost projection (ADR-093) are landed.
 
@@ -1112,12 +1207,12 @@ key on the admitted row. The normative contract is
 
 | Phase | Contents | Status |
 |-------|----------|--------|
-| S1 propose | `kian job run --pack <dir>` verifies the pack before admitting, the `job.selfdev` key, the `patch_paths_allowed` surface check, the `consecutive_failures` breaker, the proposal delivered as artifacts on the run | landed |
+| S1 propose | `kian-ext-host job run --pack <dir>` verifies the pack before admitting, the `job.selfdev` key, the `patch_paths_allowed` surface check, the `consecutive_failures` breaker, the proposal delivered as artifacts on the run | landed |
 | S2a publish-local | a publish step is an agent step declaring `publish_ok`; its child calls the mounted publish tool, which prepares one derived worktree and branch at the frozen base, applies and commits the patch artifact with the audit trailers, and re-runs the configured scoped gates inside the worktree — no credential | landed |
 | S2b publish-remote | one non-forced push of that branch and one pull request whose body carries the audit chain, with the credential read from the environment at publish time | landed |
-| S3 land | the owner merges the reviewed pull request; `kian self verify <run>` recomputes the audit chain (read-only) and `--merged` reports the merge | landed |
+| S3 land | the owner merges the reviewed pull request; `kian-ext-host self verify <run>` recomputes the audit chain (read-only) and `--merged` reports the merge | landed |
 
-A symptom is packaged by `kian self evidence` (§3.1). A proposal's `succeeded` means "a reviewable
+A symptom is packaged by `kian-ext-host self evidence` (§3.1). A proposal's `succeeded` means "a reviewable
 patch exists inside the declared surface", never "the defect is fixed": the patch is evidence, and
 the merge is the owner's decision on the pull request.
 
@@ -1138,7 +1233,7 @@ tool derives both from committed events and the operator's configuration
 
 S2a lands that sequence with no credential and no network write: the child receipt carries the
 branch, the commit and the gate's exit code; the step's `publish_ok` check judges it and
-`kian self verify` recomputes the chain from it. An operator whose configuration has no
+`kian-ext-host self verify` recomputes the chain from it. An operator whose configuration has no
 `selfdev.publish` section never mounts the tool, so the step fails its check instead of writing
 anything, and the gate is the operator's configuration — a plan cannot choose the evidence that
 judges its own proposal. A worktree already on disk, or an intent whose receipt was never written,
@@ -1149,10 +1244,10 @@ S2b carries that receipt to the code host: one non-forced push of `selfdev/<run_
 pull request whose body carries the audit chain, with the credential read from
 `selfdev.publish.token_env` at publish time and exported only into the tool's git processes. A
 push that landed while its pull request failed settles `needs_operator` with the branch on the
-remote; the child receipt and `kian self verify` carry `pushed` and the pull request URL alongside
+remote; the child receipt and `kian-ext-host self verify` carry `pushed` and the pull request URL alongside
 the commit.
 
-S3 keeps the merge with the owner: no `land` verb, no auto-merge, no credential. `kian self verify
+S3 keeps the merge with the owner: no `land` verb, no auto-merge, no credential. `kian-ext-host self verify
 <run>` reads the run streams and the local repository and recomputes the chain — the frozen plan,
 the artifact bytes, the commit's parent, diff and `Kian-*` trailers, the branch — and `--merged`
 reports whether the commit is in the base branch's history. It writes nothing and never fetches; a

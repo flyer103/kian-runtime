@@ -5,8 +5,7 @@
 //! in the durable event stream — not in the `tool/result`, not in any
 //! later `step/request` transcript envelope that replays it.
 
-mod common;
-
+use kian_testkit as common;
 use std::sync::Arc;
 use std::time::Duration;
 

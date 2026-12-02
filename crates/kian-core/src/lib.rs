@@ -19,6 +19,9 @@
 //! - [`budget`] — the session token budget projection (ADR-055)
 //! - [`memory`] — the `memory/note` fold: fail-closed payload parsing, the
 //!   latest-per-subject projection and range verification (MEMORY-MODEL §3)
+//! - [`hook`] — the hook-plugin contract (PLUGIN-SPEC §4, ADR-028): the seven
+//!   interception ports, the §3.2 payload views, the wire bounds and the §9
+//!   session-set guard seam; the contract a driver or an extension depends on
 //! - [`invariants`] — the six semantic invariants + NoHalfTerminated as assertion predicates
 //! - [`seams`] — seam trait definitions (DESIGN §6.2); impl crates re-export
 
@@ -28,6 +31,7 @@ pub mod context;
 pub mod control;
 pub mod events;
 pub mod fs;
+pub mod hook;
 pub mod invariants;
 pub mod memory;
 pub mod model;

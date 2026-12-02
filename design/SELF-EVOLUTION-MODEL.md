@@ -13,7 +13,7 @@ where this document and the job contract disagree, the job contract wins.
 |---|---|
 | what a run is, how it is driven, what a verdict is | JOB-MODEL.md |
 | the event envelope, the kind catalog, the payload schemas | EVENT-MODEL.md |
-| the evidence pack format and its verification | docs/SPEC.md §3.1, crates/kian-cli/src/self_evidence.rs |
+| the evidence pack format and its verification | docs/SPEC.md §3.1, kian-ext/crates/kian-bundle/src/self_evidence.rs |
 | the wire, metrics keys, operator routes | API-CONTRACT.md |
 | **who may propose what, with what authority, against which denial surface** | this document |
 
@@ -28,7 +28,7 @@ Two rules bind every paragraph below:
 ## 1. What self-evolution is, and what it is not
 
 A **symptom** is a real failure of this runtime that a reader can point at: one session and one event
-sequence number, usually already packaged by `kian self evidence` (docs/SPEC.md §3.1). A
+sequence number, usually already packaged by `kian-ext-host self evidence` (docs/SPEC.md §3.1). A
 **self-dev run** turns a symptom into a **proposal**: a minimal patch, confined to a declared
 surface, that a human can review and apply. The run's product is evidence.
 
@@ -64,15 +64,15 @@ symptom (pack) —► trigger (manual) —► job run (frozen plan, conductor)
 * **The job is an ordinary declaration** in `jobs.jobs` (crates/kian-cli/src/job_config.rs:51).
   The denial surface lives inside the plan as a check parameter (§5.4), so it is covered by
   `plan_digest` and cannot be edited by a run.
-* **No new verb for "evolve".** `kian job run` (crates/kian-cli/src/job_cli.rs:158) gains flags
-  (§15); `kian job status` already renders the run.
+* **No new verb for "evolve".** `kian-ext-host job run` (kian-ext/crates/kian-bundle/src/job_cli.rs:158) gains flags
+  (§15); `kian-ext-host job status` already renders the run.
 
 ### 2.1 Terms
 
 | Term | Definition |
 |---|---|
 | **symptom** | A committed failure identified by `(session, seq)` and packaged as an evidence pack. |
-| **evidence pack** | The five-file package `kian self evidence` writes: `events.ndjson`, `session.json`, `repo.json`, `inspect.json`, `manifest.json`, with the manifest's digests. |
+| **evidence pack** | The five-file package `kian-ext-host self evidence` writes: `events.ndjson`, `session.json`, `repo.json`, `inspect.json`, `manifest.json`, with the manifest's digests. |
 | **proposal** | The run's output: a diagnosis artifact, a patch artifact, and the run's verdict. |
 | **patch artifact** | A unified diff in the producing attempt's committed final message, capped by `produces.max_bytes`. |
 | **declared surface** | The `allow`/`deny` path lists of a `patch_paths_allowed` check, frozen in the plan. |
@@ -127,7 +127,7 @@ an input.
 
 ### 4.1 The trigger verifies before it admits
 
-`kian job run <job> --pack <dir>` calls `verify_pack` (crates/kian-cli/src/self_evidence.rs:568)
+`kian-ext-host job run <job> --pack <dir>` calls `verify_pack` (kian-ext/crates/kian-bundle/src/self_evidence.rs:568)
 before any inbox row exists. A pack that fails verification — wrong `format_version`, a missing
 file, a byte-length or sha256 mismatch, an aggregate digest mismatch, an `events.ndjson` line that
 is not an `Event` — is **refused with exit 2 and no admission**. There is no "admit anyway": a run
@@ -259,7 +259,7 @@ jobs:
           content:
             text: |
               A self-dev proposal is ready in the kian stream — NOT MERGED.
-              Read it with `kian job status <the run id the trigger printed>`;
+              Read it with `kian-ext-host job status <the run id the trigger printed>`;
               the patch is an artifact on the run, not a message.
           verify:
             - {check: delivery_receipt, channel: imessage, target: {handle: "+8613800000000"}}
@@ -272,7 +272,7 @@ What the declaration makes explicit:
 * delivery is `optional: true` with `on_failure: continue` (V28 requires the pairing) so a channel failure cannot erase a proposal that exists (§9.3);
 * the delivery is a nudge, not the record: `DeliverContent.text` is literal today
   (`crates/kian-superagent/src/job/plan.rs:355`), so the message cannot name the run — the trigger
-  prints the run id and `kian job status` is the record. A channel is not a review surface, and
+  prints the run id and `kian-ext-host job status` is the record. A channel is not a review surface, and
   `from_artifact` delivery does not exist yet (`crates/kian-superagent/src/job/conduct.rs:1345` fails
   it), so no diff is ever sent through a channel.
 
@@ -407,7 +407,7 @@ once, and the tool re-derives every coordinate from the committed streams.
 
 **S3 is the owner's merge, verified rather than executed.** The review gate is the pull request and
 the merge is the owner's act; S3 adds no `land` verb, no auto-merge and no new write authority
-(ADR-075). What it adds is evidence: `kian self verify <run>` recomputes every link of the audit
+(ADR-075). What it adds is evidence: `kian-ext-host self verify <run>` recomputes every link of the audit
 chain from the run streams and the local repository, and `--merged` reports whether the merge
 happened and whether it preserved the proposal's commit. Landing stays a human decision on the pull
 request; the runtime only makes the record checkable. The merge shape is normative (§18.2): a merge
@@ -453,7 +453,7 @@ the pull request body rather than in a verdict written later (§11).
 | the scoped gates fail | step verdict, gate `step:publish` | attempt `failed`, the gate's exit code and bounded output tail |
 | publish is not configured (frozen plan), or the deployment mounts no publish tool | step verdict, gate `step:publish` | frozen: attempt `failed`, reason `publish is not configured`; tool-based: attempt `failed`, the step never called the publish tool |
 | no worker declares `repo.kian` | run-level verdict | run `failed`, reason `no_candidate` |
-| breaker open at admission | nothing written | exit 2 from `kian job run` (§10) |
+| breaker open at admission | nothing written | exit 2 from `kian-ext-host job run` (§10) |
 | admitted, conductor never ran | no run verdict | the sweep settles `failed` (existing rule) |
 
 Rows that name `step:publish` are facts of the publish step. For a tool-based plan they are the
@@ -492,7 +492,7 @@ single-writer because it is the owner's action (SE1).
 
 Delivery is the conductor's own action (JOB-MODEL §13.1) with the existing receipt rule (J14). A run
 whose delivery cannot land still ends with its verdict: the proposal exists on the stream, and the
-owner can read it with `kian job status`. A failed delivery is recorded on an `optional` step so
+owner can read it with `kian-ext-host job status`. A failed delivery is recorded on an `optional` step so
 it cannot erase the proposal's outcome (JOB-MODEL §7.2).
 
 ### 9.4 The publish tool, step by step
@@ -570,7 +570,7 @@ successful receipt is written.
 
 The frozen conductor path, retained for plans frozen before the retirement, is the same sequence
 written by the conductor into the run stream: a `job.publish` tool/call pair whose call id is
-`job:publish:<step>:<attempt>`. `kian self verify` reads that pair for a frozen plan and the
+`job:publish:<step>:<attempt>`. `kian-ext-host self verify` reads that pair for a frozen plan and the
 child's `publish` tool pair for a tool-based plan (§18).
 
 ### 9.5 The gate command
@@ -603,7 +603,7 @@ A job limit, `consecutive_failures` (default 3, 0 disables it, 10 is the maximum
 ```text
 admit(job, manual):
   if job.limits.consecutive_failures > 0
-     and the last N settled runs of this job (through the projection `kian job list` uses)
+     and the last N settled runs of this job (through the projection `kian-ext-host job list` uses)
          are all in {failed, needs_operator}:
        refuse: selfdev_circuit_open — nothing is written, exit 2
   unless --force: admit once and record circuit_overridden: true in job.selfdev
@@ -636,13 +636,13 @@ patch sha256 ──────────┘              │
   survives outside the database.
 * The publish receipt is the child stream's tool/result, linked to the run through the run's dispatch
   record (JOB-MODEL §8.4). For a frozen plan it is instead the run stream's `job.publish` pair.
-  Both are read by `kian self verify`; neither adds a state of its own.
+  Both are read by `kian-ext-host self verify`; neither adds a state of its own.
 * The merge commit is the one link this repository does not write, which is the point of SE1: the
   owner's merge writes it, and S3 verifies it instead of performing it (§18).
-* Reading the chain is a read: `kian job status <run>` renders the run and a frozen plan's
+* Reading the chain is a read: `kian-ext-host job status <run>` renders the run and a frozen plan's
   run-stream publish receipt, while a tool-based receipt is the child stream's pair that
-  `kian self verify` reads. The pack is re-verifiable with the same verifier `kian self evidence`
-  uses. `kian self verify <run>` recomputes the chain link by link — the frozen plan, the artifact
+  `kian-ext-host self verify` reads. The pack is re-verifiable with the same verifier `kian-ext-host self evidence`
+  uses. `kian-ext-host self verify <run>` recomputes the chain link by link — the frozen plan, the artifact
   bytes, the commit's parent, diff and trailers, and with `--merged` the merge — without writing an
   event, a row or a ref. No new reader state is introduced.
 
@@ -658,7 +658,7 @@ patch sha256 ──────────┘              │
 | after the commit, before the gates | same: `needs_operator` with the tool's refusal in the detail; the worktree and branch stay as evidence | the receipt exists only once the gates pass; an unresolved write is not a pass |
 | S2b: after the push, before the pull request | the tool reports `Partial`; the attempt settles `needs_operator`; the branch exists on the remote and the owner can open the pull request by hand | the push is per-branch and never forced; a landed push is never repeated |
 | frozen plan: after the run's `job.publish` `tool/call`, before its `tool/result` | the conductor sees the intent with no receipt and settles `needs_operator`; nothing is deleted | retained replay path (`design/decisions/ADR-084`); the same rule |
-| S3: after the owner merges, before the verifier runs | nothing to recover; the merge exists in git and `kian self verify --merged` reports it | the verifier is read-only and writes no state |
+| S3: after the owner merges, before the verifier runs | nothing to recover; the merge exists in git and `kian-ext-host self verify --merged` reports it | the verifier is read-only and writes no state |
 | after the step verdict, before the run verdict | the run verdict is written once before the final outcome; a re-drive sees it and does not rewrite | the last `run` verdict wins (§11.1), so a settled outcome is stable |
 | after the run verdict, before `session/ended` | the engine's end write is atomic (constraint 4); the sweep settles from the verdict | settlement never reads the bare end reason |
 | delivery fails after the proposal exists | the deliver step is `optional`; the run still ends with its verdict | the proposal is not lost (§9.3) |
@@ -668,7 +668,7 @@ patch sha256 ──────────┘              │
 | # | Surface | Shape | Writer | Reader |
 |---|---|---|---|---|
 | A11 | `input/admitted.job.selfdev` | `{pack {dir, manifest_sha256, files_sha256}, base_commit, kian_version, circuit_overridden?}` | the manual trigger | the conductor (validation), the child task builder, the status projection |
-| A12 | `kian job run --pack <dir> [--base <commit>] [--force]` | flags on the existing verb | operator | — |
+| A12 | `kian-ext-host job run --pack <dir> [--base <commit>] [--force]` | flags on the existing verb | operator | — |
 | A13 | check `patch_paths_allowed{artifact, allow, deny}` | a job-owned check in `verify` | the plan | the conductor's evaluator |
 | A14 | limit `consecutive_failures` | `u32`, default 3, at most 10 | the plan's `limits` | the manual trigger |
 | A15 | step action `publish` and its field `publish {base?, gates?, push?, pull_request?}` | a frozen plan shape only; new plans are refused by JOB-MODEL V32 and the field serializes only when present, so an existing plan's digest does not move | the frozen plan | the conductor (replay), validation |
@@ -676,13 +676,13 @@ patch sha256 ──────────┘              │
 | A17 | check `publish_ok` | a job-owned check in `verify`; current plans declare it on the publish agent step (JOB-MODEL V33), frozen plans declare it on the retired publish action | the plan | the conductor's evaluator, the verifier |
 | A18 | config `selfdev.publish` | `{repo, base, remote, gate, target_dir, author {name, email}, token_env, gates, push, pull_request}`; `gates` defaults true, `push` and `pull_request` default false, and `push` requires `token_env` while `pull_request` requires `push`; absent means a publish step fails honestly | the operator | the publish tool |
 | A19 | the remote half of the receipt | `push {remote, ref}`, `pull_request {base, head, url?}` and the credential's environment variable name; no new route and no new verb | the operator's config | the publish tool |
-| A20 | verb `kian self verify <run> [--merged] [--base <branch>] [--config <path>] [--json]` | a read-only chain check: exit 0 when every link holds, exit 2 naming the broken link; no event, no row, no ref write | — | the operator |
+| A20 | verb `kian-ext-host self verify <run> [--merged] [--base <branch>] [--config <path>] [--json]` | a read-only chain check: exit 0 when every link holds, exit 2 naming the broken link; no event, no row, no ref write | — | the operator |
 | A21 | the landing record | the owner's merge commit: the artifact commit is a parent, so the trailers and the pull request reference stay in history; the runtime adds no trailer and no event | the owner's merge | the verifier (`--merged`) |
 | A22 | the publish tool | a `ToolProvider` named `publish`, mounted through a session-scoped `ToolScope`; it takes no arguments and advertises no capability | the deployment's tool scope | the worker loop |
 | A23 | child-stream pair `tool/call` / `tool/result` with `name: "publish"` | the loop's own call id, arguments `{}`; result `{ok, step, attempt, result {branch, worktree, commit, gate, push?, pull_request?}}` or `{ok: false, error}`; the first successful pair is the run's publish receipt | the publish tool (through the loop) | the `publish_ok` check, the verifier's tool path |
 | A24 | `kian-loop` `ToolScope` | `tools_for(session) -> Arc<dyn ToolProvider>`, resolved once per drive; absent means the statically configured tools | the deployment | the ReAct loop |
 | A25 | the publish-step validation rule | JOB-MODEL V33: `publish_ok` only on an agent step with exactly one declared input and `retries: 0`, at most one per plan | the plan | validation |
-| A26 | the verifier's tool path | `kian self verify` reads the child stream's publish pair for a tool-based plan and the run stream's `job.publish` pair for a frozen one | — | the operator |
+| A26 | the verifier's tool path | `kian-ext-host self verify` reads the child stream's publish pair for a tool-based plan and the run stream's `job.publish` pair for a frozen one | — | the operator |
 
 Not added, explicitly: no event kind, no table, no HTTP route, no JSON-RPC method, no SSE frame, no
 new crate in the narrow waist, and no change to a job verdict's shared shape. The verifier (A20)
@@ -707,7 +707,7 @@ not repeated as a self-dev rule id here.
 | V23 | `patch_paths_allowed` names a produced artifact, declares a non-empty `allow` and a non-empty `deny`, and its entries are repository-relative globs without `..` or a leading `/`; at most one such check per step | invalid surface |
 | V24 | a job whose plan declares any `patch_paths_allowed` check must be admitted with `job.selfdev` (`--pack` is required for such a job) | selfdev job requires an evidence pack |
 | V25 | `consecutive_failures <= 10` | invalid breaker |
-| V26 | `kian job run --pack` verifies before admitting; a mismatch, a missing file, an unreadable `repo.json` commit with no `--base`, or an over-long `dir` refuses with exit 2 and writes nothing | evidence pack does not verify: <reason> |
+| V26 | `kian-ext-host job run --pack` verifies before admitting; a mismatch, a missing file, an unreadable `repo.json` commit with no `--base`, or an over-long `dir` refuses with exit 2 and writes nothing | evidence pack does not verify: <reason> |
 | V27 | a `publish` step names exactly one input that resolves to a produced artifact, sets `retries: 0`, `effect: write`, `idempotent: false`, declares none of `prompt`, `requires`, `pin`, `prefer`, `allow_offline`, `produces`, `channel`, `target`, `content`, and names its producer in `depends_on` | invalid publish step |
 | V28 | at most one `publish` step per plan | invalid publish step |
 | V29 | a plan with a `publish` step declares at least one `patch_paths_allowed` check over the same artifact | publish requires a declared surface |
@@ -725,16 +725,16 @@ already exists (§18).
 
 | Verb | Behaviour |
 |---|---|
-| `kian job run <job> --pack <dir> [--base <commit>] [--slot <token>] [--force] [--json]` | verifies the pack, checks the breaker, admits one run, prints the run id |
-| `kian job status <run> [--json]` | unchanged; a self-dev run renders like any other run, with a publish step's `publish_ok` verdict, and a frozen plan additionally renders its run-stream receipt's branch, commit and gate |
-| `kian self evidence --session <uuid> --seq <n> --out <dir>` | unchanged; the producer of the pack |
-| `kian self verify <run> [--merged] [--base <branch>] [--config <path>] [--json]` | recomputes the audit chain of one self-dev run from its streams and the local repository; read-only, exit 0/2 (§18.3) |
+| `kian-ext-host job run <job> --pack <dir> [--base <commit>] [--slot <token>] [--force] [--json]` | verifies the pack, checks the breaker, admits one run, prints the run id |
+| `kian-ext-host job status <run> [--json]` | unchanged; a self-dev run renders like any other run, with a publish step's `publish_ok` verdict, and a frozen plan additionally renders its run-stream receipt's branch, commit and gate |
+| `kian-ext-host self evidence --session <uuid> --seq <n> --out <dir>` | unchanged; the producer of the pack |
+| `kian-ext-host self verify <run> [--merged] [--base <branch>] [--config <path>] [--json]` | recomputes the audit chain of one self-dev run from its streams and the local repository; read-only, exit 0/2 (§18.3) |
 
-Parsing follows the hand-rolled shape in crates/kian-cli/src/job_cli.rs:158 (the same `next_value`
-discipline); `kian self verify` lives beside `kian self inspect` and `kian self evidence` in
-crates/kian-cli/src/main.rs, opens the store read-only and touches the repository only through
-`cron_worktree::git_command()`. The verb appears in `USAGE` beside the other `kian self` lines,
-and `kian job run`'s `--json` `run_id` field is unchanged.
+Parsing follows the hand-rolled shape in kian-ext/crates/kian-bundle/src/job_cli.rs:158 (the same `next_value`
+discipline); `kian-ext-host self verify` lives beside `kian self inspect` and `kian-ext-host self evidence` in
+crates/kian-bin/src/main.rs, opens the store read-only and touches the repository only through
+`git_command::git_command()`. The verb appears in `USAGE` beside the other `kian-ext-host self` lines,
+and `kian-ext-host job run`'s `--json` `run_id` field is unchanged.
 
 ## 16. Phases and acceptance
 
@@ -753,7 +753,7 @@ Acceptance, by level:
   with its reason in the detail; `--pack` refuses a tampered pack before admitting and writes no row
   (asserted by reopening the store); the breaker refuses the fourth consecutive failure and records
   `circuit_overridden` under `--force`; V23–V26 refuse as written.
-* **L2** — a real store seeded with a self-dev run: `kian job run --pack <verified pack>` admits,
+* **L2** — a real store seeded with a self-dev run: `kian-ext-host job run --pack <verified pack>` admits,
   the conductor reaches `deliver`, and the run verdict is `succeeded`; a tampered pack is refused by
   the trigger with exit 2 and leaves no run row, service side unchanged.
 * **L3** — one real proposal over a real failure from a local `kian serve`, reviewed by a human.
@@ -812,7 +812,7 @@ for a tool-based plan (§18).
   because the artifact commit is unreachable; a deleted local branch still verifies when the
   commit is reachable from the base.
 * **L3** — one real proposal published by S2b, reviewed and merged by the owner, then
-  `kian self verify --merged` over this repository.
+  `kian-ext-host self verify --merged` over this repository.
 
 ## 17. Non-goals and open questions
 
@@ -846,7 +846,7 @@ Open questions, each with the fact that would answer it:
 | Is the plan the right home for the test-only rule? | Whether S1 review sees code patches that "fix" tests; if so, the rule becomes structural rather than a check parameter. |
 | Should iterations be allowed to accumulate into a series? | S2 data on proposals that needed a second run to be reviewable. |
 | Does the breaker need a window rather than a streak? | Whether real failures alternate with successes often enough that a streak is the wrong shape. |
-| Should the verifier run as part of `kian job status`? | Whether reviewers actually run it by hand before or after a merge, and how often a broken chain is found late. |
+| Should the verifier run as part of `kian-ext-host job status`? | Whether reviewers actually run it by hand before or after a merge, and how often a broken chain is found late. |
 | Should `--merged` query the pull request state through `gh`? | Whether the merge-commit requirement is the only fact git cannot answer locally; the verifier currently keeps its no-network rule. |
 | Is an assisted `land` verb worth its authority after all? | S2 numbers: proposal volume, review time, regression rate — the facts this phase deliberately does not have. |
 
@@ -857,7 +857,7 @@ Open questions, each with the fact that would answer it:
 The owner merges. No run, no conductor and no kian CLI verb writes the base branch, calls
 `gh pr merge` or tags a release; S3 adds no approval mechanism and no second merge channel. The
 review gate is the pull request review (§8.2), and the merge is its outcome. A proposal is landed
-when the owner merges it; `kian self verify` reports that fact, it does not create it.
+when the owner merges it; `kian-ext-host self verify` reports that fact, it does not create it.
 
 ### 18.2 The merge shape
 
@@ -870,7 +870,7 @@ copy no longer matches the artifact bytes. `--merged` therefore reports a squash
 merge commit or accepts that the record lives only in the pull request. No trailer is added to the
 merge commit: the chain is already complete on its parent.
 
-### 18.3 `kian self verify <run>`
+### 18.3 `kian-ext-host self verify <run>`
 
 The verb takes a run id, the usual `--config`, an optional `--base <branch>` (default
 `selfdev.publish.base`) and `--merged`. It reads the run stream, the producer stream the artifact

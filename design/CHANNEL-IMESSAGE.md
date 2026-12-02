@@ -1,9 +1,11 @@
 # Kian — iMessage Channel (normative)
 
 > **Status: normative; phase 1a landed (2026-11-19); first live L3 run 2026-11-20.** The contract,
-> the adapter (`kian-superagent::imessage`), the macOS-side `kian-imessage-bridge` crate, the
-> config/CLI surfaces, the L1/L2 suites and a real Mac + dedicated Apple ID + iPhone round trip are
-> in place: §12 records the L3 evidence and §13 keeps the items still unverified. Rationale:
+> the transport (`kian-ext-imessage`, out of tree in the `kian-ext` workspace,
+> [ADR-103](decisions/ADR-103-imessage-transport-out-of-tree.md)), the macOS-side bridge crate
+> (`kian-ext-imessage-bridge`, also out of tree, [ADR-099](decisions/ADR-099-imessage-bridge-out-of-tree.md)),
+> the host config/CLI surfaces, the L1/L2 suites and a real Mac + dedicated Apple ID + iPhone round trip
+> are in place: §12 records the L3 evidence and §13 keeps the items still unverified. Rationale:
 > [ADR-042](decisions/ADR-042-imessage-channel.md); operator setup:
 > [runbook-imessage](../docs/runbook-imessage.md).
 >
@@ -21,6 +23,7 @@
 |---|---|
 | What an iMessage inbound event is, how it is mapped, allowlisted, deduped, delivered | this file |
 | Why a Mac-side bridge instead of an in-process adapter, and why not BlueBubbles/pypush | [ADR-042](decisions/ADR-042-imessage-channel.md) |
+| Where the transport lives (crate, seam contribution, section parsing, CLI verb) | [ADR-103](decisions/ADR-103-imessage-transport-out-of-tree.md); [ADR-100](decisions/ADR-100-extension-channels.md) |
 | The `ChannelAdapter` seam (`ChannelEvent`, `ChannelDelivery`, `SendReceipt`, `ChannelError`) and its default-false delivery-idempotency capability | [DESIGN](DESIGN.md) §6.2; `kian-core::seams` |
 | Logical delivery-key negotiation and iMessage `client_id` mapping | this file §5; [ADR-089](decisions/ADR-089-channel-delivery-idempotency.md) |
 | Bundle placement, output policies, outbox, untrusted marking | [DESIGN](DESIGN.md) §4.2 |
@@ -41,7 +44,7 @@ graph LR
   APPLE -->|push| MSG[Messages.app<br/>signed-in Mac]
   MSG -->|writes| DB[(~/Library/Messages/chat.db)]
   DB -->|read: Full Disk Access| BR[imessage bridge<br/>LaunchAgent, imsg rpc]
-  BR -->|"GET /v1/updates (long-poll)<br/>GET /v1/attachment<br/>POST /v1/send"| A[imessage adapter<br/>kian-superagent]
+  BR -->|"GET /v1/updates (long-poll)<br/>GET /v1/attachment<br/>POST /v1/send"| A[imessage adapter<br/>kian-ext-imessage (out of tree)]
   A -->|ChannelEvent| ADMIT[Admit: one durable inbox row]
   ADMIT --> DRAIN[drain: Router / Worker]
   DRAIN -->|ChannelDelivery| A
@@ -51,7 +54,8 @@ graph LR
 ```
 
 The bridge is **not** kian: it is a small standalone daemon (shipped as
-`kian-imessage-bridge`) that owns the macOS integration. Kian sees only its HTTP ABI (§3).
+`kian-imessage-bridge`, built from the out-of-tree `kian-ext-imessage-bridge` crate) that owns the
+macOS integration. Kian sees only its HTTP ABI (§3).
 A future bridge implementation (a macOS VM, a hosted Mac, a different reader) can replace it
 without touching this channel's contract, provided the ABI is honoured.
 
@@ -235,8 +239,9 @@ Frozen semantics the bridge relies on:
 
 ### 3.1 Placement, configuration, state
 
-- **Process**: `kian-imessage-bridge`, a standalone Rust binary (its own crate; not linked into
-  `kian`/`kiand`). Installed at a stable absolute path (the TCC grant is per path) and started by a
+- **Process**: `kian-imessage-bridge`, a standalone Rust binary (the out-of-tree
+  `kian-ext-imessage-bridge` crate; links no kian crate, not linked into `kian`/`kiand` —
+  [ADR-099](decisions/ADR-099-imessage-bridge-out-of-tree.md)). Installed at a stable absolute path (the TCC grant is per path) and started by a
   user **LaunchAgent** with `RunAtLoad` + `KeepAlive`.
 - **Config**: `~/.config/kian/imessage-bridge.json`, mode `0600`:
 
@@ -315,7 +320,7 @@ All requests carry `Authorization: Bearer <token>`. Bodies are JSON; every respo
   goes out as an audio attachment, and `voice.detail` says why (SIP enabled, bridge not running).
 - `instance_id` = random UUID per bridge process boot; `database.generation` = a UUID rotated when
   the bridge observes a different `chat.db` (inode change, or a rowid regression past the cursor).
-- `watch.participants` = the effective read filter; `kian imessage check` diffs it against the
+- `watch.participants` = the effective read filter; `kian-ext-host imessage check` diffs it against the
   configured `topics` (§7) so a silent-drop mismatch is visible.
 - HTTP `200` whenever the bridge process itself is alive; `503` only for a poisoned child (no
   restartable `imsg rpc`). `database.ready: false` covers a database that becomes unreadable after
@@ -356,10 +361,12 @@ long-poll until at least one row arrives or `wait_ms` elapses:
  "service": "iMessage", "is_from_me": false, "is_group": false, "is_reaction": false}
 ```
 
-The sample row is checked in as
-`crates/kian-imessage-bridge/tests/fixtures/row-with-attachment.json`; the bridge's emitter and the
-adapter's parser each assert against that one file, so a field renamed on either side fails a test
-instead of disappearing from a model's view.
+The sample row ships on both sides of the ABI:
+`crates/kian-ext-imessage-bridge/tests/fixtures/row-with-attachment.json` in the `kian-ext`
+workspace and `crates/kian-ext-imessage/tests/fixtures/row-with-attachment.json` beside the
+transport (both out of tree, ADR-103); the bridge's
+emitter and the adapter's parser each assert against their copy of that one sample, so a field
+renamed on either side fails a test instead of disappearing from a model's view.
 
 - `attachments[]` is the row's projection (`[]` when there are none): `attachment_id`
   (`{rowid}:{index}`), `filename` (the basename of the original path), `mime_type`,
@@ -586,7 +593,7 @@ Drop rules — each produces `None` plus one audit line and a counter, never a s
 5. `sender` empty/absent → drop (no identity, no allowlist decision).
 6. `normalize(sender)` is not a key of `topics` → drop. Unknown sender is an **honest drop with an
    audit line**, never a fallback topic. (The bridge's `watch.participants` filter is a second,
-   upstream layer; a mismatch between the two lists is a silent drop that `kian imessage check`
+   upstream layer; a mismatch between the two lists is a silent drop that `kian-ext-host imessage check`
    surfaces — §7.1).
 7. `guid` missing or empty → drop (no idempotency key ⇒ no admission).
 
@@ -688,12 +695,18 @@ superagent:
 ```
 
 The same secret as the bridge's `token_file` is read from **`KIAN_IMESSAGE_BRIDGE_TOKEN`** by
-assembly (never from `kian.yaml`, never logged). A configured `type: imessage` channel without it
-refuses startup (fail-closed), exactly like `KIAN_GITHUB_TOKEN`.
+the extension host at assembly (never from `kian.yaml`, never logged; the host also lists it in
+`secret_env_names()` so the kernel's redactor scrubs it). A configured `type: imessage` channel
+without it refuses startup (fail-closed), exactly like `KIAN_GITHUB_TOKEN`.
+
+The `imessage:` block is host-owned: `type: imessage` is extension-claimed, so the kernel
+validates only the generic channel shape (a non-empty `type`, unique names, cross-references by
+channel name) and the host parses the block as `ImessageSection` (`deny_unknown_fields`, ADR-103).
+An unknown key inside it, a missing block, or an invalid value refuses startup at assembly.
 
 | Rule | Behavior |
 |---|---|
-| `KNOWN_CHANNEL_TYPES` | `imessage` is a known type; `type: imessage` without the `imessage:` section refuses |
+| placement | `type: imessage` is extension-claimed: the kernel validates the generic channel shape and the host parses the `imessage:` block; the host refuses startup when the block is missing, carries unknown keys, or its values (timeouts, service, attachments/voice prerequisites) fail validation ([ADR-103](decisions/ADR-103-imessage-transport-out-of-tree.md)) |
 | single channel | at most one `type: imessage` per config (one bridge = one Messages account in phase 1) |
 | `bridge_url` | required; an `http(s)://` URL with a non-empty host; `https` is allowed for a future TLS bridge, plain `http` is the loopback/tunnel norm |
 | `topics` | required, non-empty; keys normalize (§6) to distinct handles; values are routing topics |
@@ -717,7 +730,7 @@ as the WeChat sentence.
 ### 7.1 CLI contract
 
 ```
-kian imessage check [--config <path>] [--channel <name>] [--json]
+kian-ext-host imessage check [--config <path>] [--channel <name>] [--json]
 ```
 
 There is no login flow on the kian side (the Mac is already signed in; the operator action is
@@ -738,7 +751,7 @@ Exit code is non-zero on any failed gate with one clear message; `--json` prints
 object (`{ok, channel, bridge_url, protocol, bridge_version, imsg_version, imsg_rpc,
 database_ready, database_path, automation, participants, topics, topics_only, participants_only,
 failures, warnings}`, no token). Verified L1 against a scripted bridge mock and L2 against a real
-`kian imessage check` process.
+`kian-ext-host imessage check` process.
 
 ## 8. Trust boundary
 
@@ -746,7 +759,7 @@ failures, warnings}`, no token). Verified L1 against a scripted bridge mock and 
   recipient allowlist (§5). A prompt-injected reply can only target an operator-approved handle.
 - **Privacy filter at the source.** The bridge's `watch.participants` keeps non-allowlisted
   conversations from leaving the Mac at all (§3.3). Kian's allowlist remains the authority; the
-  bridge filter is defence in depth, and `kian imessage check` compares the two so a mismatch is an
+  bridge filter is defence in depth, and `kian-ext-host imessage check` compares the two so a mismatch is an
   operator-visible warning instead of a silent drop.
 - **Untrusted by default, forced.** The channel joins the assembly's forced untrusted set; every
   admitted input carries `"untrusted": true` and the judge/reasoner treats the text as data.
@@ -830,9 +843,11 @@ failures, warnings}`, no token). Verified L1 against a scripted bridge mock and 
 | Shutdown | SIGINT/SIGTERM | abort the in-flight request, no half-written state (adapter has none to write) | — |
 
 No degradation path turns into a `completed` session or a silent swallow: every one is an audit line
-plus an honest error at the seam. A paused receive loop is also a status surface: `/metrics`
-carries `superagent.channels.imessage.<name>` with `paused` and `paused_reason`, read from the live
-adapter, so an operator polling health sees the pause without grepping logs.
+plus an honest error at the seam. A paused receive loop is a status surface owned by the
+transport: the `/metrics` projection `superagent.channels.imessage.<name>` left with the transport
+(ADR-103 — the kernel does not project a loop it no longer runs), and the pause is visible in the
+transport's own logs and audit lines; a future host-side status surface is the transport's choice,
+not a kernel contract.
 
 ## 11. Non-goals (phase 2)
 
@@ -856,9 +871,9 @@ the pixels while a blind target keeps reading the transcript.
 
 ## 12. Acceptance
 
-**L1 — default-green, no Mac, no network** (landed: `crates/kian-superagent/tests/imessage_channel.rs`,
-the bridge crate's unit tests, and the config unit tests in `crates/kian-cli/src/config.rs`): a
-scripted in-process bridge mock (axum, the `wechat_channel.rs` shape).
+**L1 — default-green, no Mac, no network** (landed: `crates/kian-ext-imessage/tests/imessage_channel.rs`
+and the crate's config unit tests, plus the bridge crate's unit tests — all in the `kian-ext`
+workspace, ADR-103): a scripted in-process bridge mock (axum, the `wechat_channel.rs` shape).
 
 - Adapter: the §4 mapping table row by row; the payload's attachment metadata and its absence on a
   text-only row (a checked-in golden bridge row is the shared ABI fixture); every drop rule (§4
@@ -885,12 +900,13 @@ scripted in-process bridge mock (axum, the `wechat_channel.rs` shape).
   filename and a row outside the participant filter, and redacted `503` failures); the client's
   retry policy (a transient failure three times with doubling backoff, a refusal never repeated).
 
-**L2 — real `Server` + sqlite + mock bridge over loopback** (landed:
-`crates/kian-cli/tests/imessage_cli.rs`): one inbound message → exactly one
+**L2 — real `kian-ext-host serve` + sqlite + mock bridge over loopback** (landed:
+`kian-ext-host/tests/imessage_cli.rs` in the `kian-ext` workspace, [ADR-103](decisions/ADR-103-imessage-transport-out-of-tree.md); the
+kernel keeps channel semantics coverage through the mock channel): one inbound message → exactly one
 admission; a restart replay of the same `guid` → still exactly one; a channel failure (bridge
 paused, failed send) leaves the session's state and stream untouched; the token never appears in a
 log line, config file or fixture; `NO_PROXY=127.0.0.1,localhost` for the local legs (macOS system
-proxy); `kian imessage check` fails closed on a missing token and on a bridge that answers
+proxy); `kian-ext-host imessage check` fails closed on a missing token and on a bridge that answers
 `database.ready:false`, and warns on a `watch.participants`/`topics` mismatch.
 
 **L3 — owner-run on the real Mac, executed 2026-11-20.** Setup: macOS 27.2; a dedicated bot Apple ID
@@ -1019,7 +1035,8 @@ question — they stay in §13.
 **1a (the slice, all that phase 1 claims) — landed 2026-11-19; L3 verified 2026-11-20 (§12).** The bridge crate
 (`status`/`messages.after`/`send` over `imsg rpc`,
 cursor file, `client_id` cache, loopback + token, LaunchAgent packaging); the `imessage` adapter
-(§4 receive, §5 send, §6 normalization); config + validation + assembly + `kian imessage check`;
+(§4 receive, §5 send, §6 normalization); config (the host-owned `imessage:` section) + assembly +
+`kian-ext-host imessage check`;
 the router-target sentence; L1 + L2 suites; this document, ADR-042, the runbook, the SPEC row, the
 README entries and one release-note entry. Text-only direct chats, iMessage service only, one channel;
 an attachment row carries its marker text plus metadata (§3.2, §4); its bytes are slice 2a.

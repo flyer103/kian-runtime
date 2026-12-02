@@ -17,10 +17,6 @@ kian-core.workspace = true
 # and consumes the provider/slot machinery from kian-llm.
 kian-llm.workspace = true
 kian-orchestrator.workspace = true
-# PLUGIN-SPEC §4 row (b)-(f): the loop consults the hook bus at its
-# five ReAct sites. The bus instance is injected at construction — the
-# loop never builds one (ADR-028 D4's one allowed new edge).
-kian-plugin.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -31,3 +27,10 @@ futures.workspace = true
 
 [dev-dependencies]
 kian-store.workspace = true
+# PLUGIN-SPEC §4 row (b)-(f): the loop's five ReAct sites consult a hook
+# port injected at construction. The port trait and the §3.2 views live in
+# `kian_core::hook` (the narrow waist) — the loop never names the bus, so
+# the bus crate is only a test-time dependency for the integration tests
+# that exercise a real `HookBus`. (Before P0 the loop hard-depended on
+# `kian-plugin`, ADR-028 D4's one allowed new edge; ADR-097 narrows it.)
+kian-plugin.workspace = true

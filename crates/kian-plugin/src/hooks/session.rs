@@ -28,6 +28,7 @@ use super::digest;
 use super::resolve::{self, Resolution, SidecarConfig};
 use super::sidecar::manifest::Manifest;
 use super::views::FrameInfo;
+use kian_core::hook::SessionSetGuard;
 
 /// The per-session resolved set, memoized for the process lifetime:
 /// the digest, the member names, each member's per-plugin segment
@@ -339,19 +340,6 @@ pub(crate) enum SessionState {
     Quarantined,
     /// The session's resolved member set.
     Set(Arc<ResolvedSet>),
-}
-
-/// The §9 guard surface a drain boundary calls: implemented by
-/// [`HookBus`](super::bus::HookBus) and injected where the loop drivers
-/// know the session's identity. This is **not** an eighth interception
-/// port (§4's seven are frozen); it is the consistency guard's own
-/// seam, called at drain/claim boundaries, never mid-turn.
-pub trait SessionSetGuard: Send + Sync {
-    /// §9.2 steps 1–4 for one drain begin: record at first sight,
-    /// recompute and compare after. (The method name avoids the
-    /// `drain_` prefix the superagent iron-rule grep forbids in bundle
-    /// sources.)
-    fn session_begin(&self, frame: FrameInfo);
 }
 
 /// The install-once holder the bus carries. `RwLock<Option<..>>`

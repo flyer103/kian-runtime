@@ -49,6 +49,7 @@ use kian_loop::evidence::EvidenceGateConfig;
 use kian_loop::react::ReActLoop;
 use kian_orchestrator::{DrainCtx, Engine, WakeOutcome};
 use kian_store::EventStore;
+use kian_superagent::directory::{MemberView, WorkerDirectoryError, WorkerDirectoryPort};
 use kian_superagent::{
     AdmitReceipt, InboxWriteError, InboxWriter, LineagePlan, MockChannel, PassthroughRegistry,
     PortFor, RouterDriver, RouterInbox, RouterMetrics, RouterProfile, StreamPort, StreamPortError,
@@ -96,7 +97,7 @@ pub fn record_rebuild_done(order: &StartupOrder) {
 /// filled exactly once by [`crate::server::Server::from_config`] before
 /// the first wake can fire.
 pub struct EngineInbox {
-    engine: OnceLock<Arc<Engine<ServeLoopDriver>>>,
+    engine: OnceLock<Arc<Engine<SharedLoopDriver>>>,
     /// (ADR-049) The per-spawn `session/created` class marker (HARNESS-BRIDGE §4.7): the default
     /// worker template's harness marker plus one per roster assignee. Unset = the historical `{}`.
     markers: OnceLock<BridgeMarkers>,
@@ -115,7 +116,7 @@ impl EngineInbox {
     /// engine needs the driver, the driver needs the subscription
     /// service), so it resolves the handle at call time like the inbox
     /// does.
-    pub fn engine_handle(&self) -> Option<Arc<Engine<ServeLoopDriver>>> {
+    pub fn engine_handle(&self) -> Option<Arc<Engine<SharedLoopDriver>>> {
         self.engine.get().cloned()
     }
 
@@ -129,8 +130,8 @@ impl EngineInbox {
     /// already installed — exactly one engine per port, ever.
     pub fn install(
         &self,
-        engine: Arc<Engine<ServeLoopDriver>>,
-    ) -> Result<(), Arc<Engine<ServeLoopDriver>>> {
+        engine: Arc<Engine<SharedLoopDriver>>,
+    ) -> Result<(), Arc<Engine<SharedLoopDriver>>> {
         self.engine.set(engine)
     }
 }
@@ -976,6 +977,13 @@ impl ToolProvider for RefusingFsTool {
 // The assembled driver
 // ---------------------------------------------------------------------------
 
+/// The erased driver handle the assembled `Engine` runs (`Engine<D>` keeps
+/// `Arc<D>`, and `Arc<D>: LoopDriver` delegates). Assembly resolves a concrete
+/// [`ServeLoopDriver`] variant, wraps the dream router when a `memory:` section
+/// is configured, then erases - so no engine handle in the kernel names a
+/// bundle-owned driver type (ADR-105/ADR-108).
+pub type SharedLoopDriver = kian_orchestrator::SharedDriver;
+
 /// The driver every assembled engine runs: the built-in plain loop, or
 /// the super-agent three-way router (built-in behavior with the bundle
 /// mounted), or the dream-routing memory assembly (a `memory:` section;
@@ -984,200 +992,33 @@ impl ToolProvider for RefusingFsTool {
 pub enum ServeLoopDriver {
     /// built-in: one loop, the default agent (unchanged behavior).
     Plain(Arc<ReActLoop>),
-    /// Super-agent: resident Router / spawned workers / plain sessions.
-    SuperAgent(Arc<SuperAgentDriver>),
     /// Agent memory (round 8): plain sessions unchanged, the dreamer
     /// agent's DreamDriver for sessions carrying a dream request.
     Memory(Arc<crate::memory::MemoryLoopDriver>),
+    /// Out-of-tree: the host's extension loop through the drain port
+    /// (ADR-105). The kernel owns assembly, fencing and recovery; the host
+    /// owns the inner control flow only.
+    External(Arc<kian_orchestrator::ExtensionLoop>),
+    /// The assembled bundle's own driver, erased by the composition root
+    /// (ADR-112). The kernel names no bundle driver type: it keeps one
+    /// object-safe drain port and hands it to the engine like any other.
+    Host(Arc<dyn kian_core::seams::LoopDriver<Ctx = DrainCtx>>),
 }
 
 // ---------------------------------------------------------------------------
-// the dsh bridge mount — the DshCtx port over the real DrainCtx
+// the worker template's config-gated inner loop
 // ---------------------------------------------------------------------------
 
-/// Assembly's [`kian_dsh::DshCtx`] over the engine's `DrainCtx`: the
-/// fenced append path, the safe-boundary input take, and the read-only
-/// stream — the bridge reaches nothing else (no store, no end write).
-/// A newtype because the orphan rule puts the port impl in the crate
-/// that owns neither side's foreign halves — this one owns the
-/// wrapper.
-pub struct DrainDshCtx(DrainCtx);
-
-impl kian_dsh::DshCtx for DrainDshCtx {
-    fn session(&self) -> SessionId {
-        self.0.session()
-    }
-
-    fn epoch(&self) -> kian_core::model::Epoch {
-        self.0.epoch()
-    }
-
-    fn in_turn(&self) -> bool {
-        self.0.in_turn()
-    }
-
-    fn events(&self) -> BoxFuture<'_, Result<Vec<Event>, kian_dsh::DshCtxError>> {
-        let fut = self.0.events_vec();
-        Box::pin(async move {
-            fut.await
-                .map_err(|e| kian_dsh::DshCtxError::Failure(e.to_string()))
-        })
-    }
-
-    fn append(
-        &self,
-        kind: EventKind,
-        bytes: serde_json::Value,
-    ) -> BoxFuture<'_, Result<Event, kian_dsh::DshCtxError>> {
-        let fut = self.0.append(kind, bytes);
-        Box::pin(async move {
-            fut.await
-                .map_err(|e| kian_dsh::DshCtxError::Failure(e.to_string()))
-        })
-    }
-
-    fn begin_turn(
-        &self,
-        bytes: serde_json::Value,
-    ) -> BoxFuture<'_, Result<Event, kian_dsh::DshCtxError>> {
-        let fut = self.0.begin_turn_with(bytes);
-        Box::pin(async move {
-            fut.await
-                .map_err(|e| kian_dsh::DshCtxError::Failure(e.to_string()))
-        })
-    }
-
-    fn end_turn(
-        &self,
-        bytes: serde_json::Value,
-    ) -> BoxFuture<'_, Result<Event, kian_dsh::DshCtxError>> {
-        let fut = self.0.end_turn_with(bytes);
-        Box::pin(async move {
-            fut.await
-                .map_err(|e| kian_dsh::DshCtxError::Failure(e.to_string()))
-        })
-    }
-
-    fn take_eligible_inputs(
-        &self,
-    ) -> BoxFuture<'_, Result<Vec<kian_core::model::InputRow>, kian_dsh::DshCtxError>> {
-        let fut = self.0.take_eligible_inputs();
-        Box::pin(async move {
-            fut.await.map_err(|e| match e {
-                kian_orchestrator::EngineError::NotAtSafeBoundary { .. } => {
-                    kian_dsh::DshCtxError::NotAtSafeBoundary
-                }
-                other => kian_dsh::DshCtxError::Failure(other.to_string()),
-            })
-        })
-    }
-
-    fn has_eligible_inputs(&self) -> BoxFuture<'_, Result<bool, kian_dsh::DshCtxError>> {
-        let fut = self.0.has_eligible_inputs();
-        Box::pin(async move {
-            fut.await
-                .map_err(|e| kian_dsh::DshCtxError::Failure(e.to_string()))
-        })
-    }
-
-    // interrupt_requested: the engine's interrupt flag is not visible
-    // from DrainCtx; v1 relies on the engine honoring it at outcome
-    // boundaries (the mounted bridge never forwards an `interrupt`
-    // control frame mid-episode). The contract frame itself is
-    // exercised by the kian-dsh driver suite.
-}
-
-/// The `kian_harness::BridgeCtx` impl over the real `DrainCtx` (HARNESS-BRIDGE §4): the shared
-/// skeleton's drain port, mirroring the dsh port above.
-pub struct DrainBridgeCtx(pub DrainCtx);
-
-impl kian_harness::BridgeCtx for DrainBridgeCtx {
-    fn session(&self) -> SessionId {
-        self.0.session()
-    }
-
-    fn epoch(&self) -> kian_core::model::Epoch {
-        self.0.epoch()
-    }
-
-    fn in_turn(&self) -> bool {
-        self.0.in_turn()
-    }
-
-    fn events(&self) -> BoxFuture<'_, Result<Vec<Event>, kian_harness::BridgeCtxError>> {
-        let fut = self.0.events_vec();
-        Box::pin(async move {
-            fut.await
-                .map_err(|e| kian_harness::BridgeCtxError::Failure(e.to_string()))
-        })
-    }
-
-    fn append(
-        &self,
-        kind: EventKind,
-        bytes: serde_json::Value,
-    ) -> BoxFuture<'_, Result<Event, kian_harness::BridgeCtxError>> {
-        let fut = self.0.append(kind, bytes);
-        Box::pin(async move {
-            fut.await
-                .map_err(|e| kian_harness::BridgeCtxError::Failure(e.to_string()))
-        })
-    }
-
-    fn begin_turn(
-        &self,
-        bytes: serde_json::Value,
-    ) -> BoxFuture<'_, Result<Event, kian_harness::BridgeCtxError>> {
-        let fut = self.0.begin_turn_with(bytes);
-        Box::pin(async move {
-            fut.await
-                .map_err(|e| kian_harness::BridgeCtxError::Failure(e.to_string()))
-        })
-    }
-
-    fn end_turn(
-        &self,
-        bytes: serde_json::Value,
-    ) -> BoxFuture<'_, Result<Event, kian_harness::BridgeCtxError>> {
-        let fut = self.0.end_turn_with(bytes);
-        Box::pin(async move {
-            fut.await
-                .map_err(|e| kian_harness::BridgeCtxError::Failure(e.to_string()))
-        })
-    }
-
-    fn take_eligible_inputs(
-        &self,
-    ) -> BoxFuture<'_, Result<Vec<kian_core::model::InputRow>, kian_harness::BridgeCtxError>> {
-        let fut = self.0.take_eligible_inputs();
-        Box::pin(async move {
-            fut.await.map_err(|e| match e {
-                kian_orchestrator::EngineError::NotAtSafeBoundary { .. } => {
-                    kian_harness::BridgeCtxError::NotAtSafeBoundary
-                }
-                other => kian_harness::BridgeCtxError::Failure(other.to_string()),
-            })
-        })
-    }
-
-    fn has_eligible_inputs(&self) -> BoxFuture<'_, Result<bool, kian_harness::BridgeCtxError>> {
-        let fut = self.0.has_eligible_inputs();
-        Box::pin(async move {
-            fut.await
-                .map_err(|e| kian_harness::BridgeCtxError::Failure(e.to_string()))
-        })
-    }
-}
-
-/// The worker template's inner loop, config-gated: the built-in
-/// ReAct loop (default), the dsh bridge when `superagent.harness.dsh`
-/// is on, or the shared bridge driver when `harness.claude`/`harness.codex`
-/// is on. The decorator (`WorkerLoopDriver`) and the plain/router sides
-/// are unchanged either way.
+/// The worker template's inner loop, config-gated: the built-in ReAct loop
+/// (default) or a declared harness mount erased behind the out-of-tree drain
+/// port (ADR-119). The bundle builds the adapter and its narrow drain-port
+/// shim; the kernel keeps fencing, the end write and recovery. The decorator
+/// (WorkerLoopDriver) and the plain/router sides are unchanged.
 pub enum WorkerInnerDriver {
     React(Arc<ReActLoop>),
-    Dsh(Arc<kian_dsh::DshDriver>),
-    Bridge(Arc<kian_harness::BridgeDriver>),
+    /// A declared harness mount: the same drain-scoped port the kernel's own
+    /// extension loop uses, so the adapter lives out of tree.
+    Host(Arc<kian_orchestrator::ExtensionLoop>),
 }
 
 impl LoopDriver for WorkerInnerDriver {
@@ -1186,12 +1027,7 @@ impl LoopDriver for WorkerInnerDriver {
     fn drive(&self, ctx: DrainCtx) -> BoxStream<'static, LoopOutcome> {
         match self {
             Self::React(loop_) => loop_.drive(ctx),
-            Self::Dsh(driver) => {
-                driver.drive(Arc::new(DrainDshCtx(ctx)) as Arc<dyn kian_dsh::DshCtx>)
-            }
-            Self::Bridge(driver) => {
-                driver.drive(Arc::new(DrainBridgeCtx(ctx)) as Arc<dyn kian_harness::BridgeCtx>)
-            }
+            Self::Host(driver) => driver.drive(ctx),
         }
     }
 }
@@ -1230,16 +1066,15 @@ impl BridgeMarkers {
 /// external harness, the default worker template's choice and each roster entry's choice.
 #[derive(Clone)]
 pub struct HarnessMounts {
-    /// Every declared non-dsh bridge driver, keyed by the harness the templates select.
-    pub bridges:
-        std::collections::BTreeMap<crate::config::HarnessKey, Arc<kian_harness::BridgeDriver>>,
-    /// The declared dsh driver (shared across every side that selects it).
-    pub dsh: Option<Arc<kian_dsh::DshDriver>>,
+    /// Every declared harness driver, keyed by the configured name (ADR-119): the bundle
+    /// erases its in-tree adapters and the host contributions into one table of handles,
+    /// so the kernel names no adapter type.
+    pub drivers: std::collections::BTreeMap<String, Arc<dyn kian_core::seams::ExtensionLoopDriver>>,
     /// The default worker template's inner loop.
     pub worker: crate::config::HarnessKey,
     /// Each roster entry's inner loop, keyed by entry id.
     pub assignees: std::collections::BTreeMap<String, crate::config::HarnessKey>,
-    /// The per-spawn class markers riding `session/created`.
+    /// The per-spawn class markers riding session/created.
     pub markers: BridgeMarkers,
     /// Whether any selection was explicit (per-agent mode; absent = the legacy single-harness
     /// shape, byte-compatible).
@@ -1247,25 +1082,20 @@ pub struct HarnessMounts {
 }
 
 impl HarnessMounts {
-    /// The external harness inner loop for one choice; `None` = the built-in kian loop (the
-    /// caller supplies the per-side `ReActLoop`).
+    /// The external harness inner loop for one choice; None = the built-in kian loop (the
+    /// caller supplies the per-side ReActLoop).
     #[must_use]
     pub fn bridged_inner(&self, key: crate::config::HarnessKey) -> Option<WorkerInnerDriver> {
-        match key {
-            crate::config::HarnessKey::Kian => None,
-            crate::config::HarnessKey::Dsh => Some(WorkerInnerDriver::Dsh(Arc::clone(
-                self.dsh
-                    .as_ref()
-                    .expect("a selected dsh harness has a build mount"),
-            ))),
-            crate::config::HarnessKey::Claude | crate::config::HarnessKey::Codex => {
-                Some(WorkerInnerDriver::Bridge(Arc::clone(
-                    self.bridges
-                        .get(&key)
-                        .expect("a selected bridge has a built mount"),
-                )))
-            }
+        if key == crate::config::HarnessKey::Kian {
+            return None;
         }
+        let driver = self
+            .drivers
+            .get(key.config_key())
+            .unwrap_or_else(|| panic!("a selected harness {} has a built mount", key.config_key()));
+        Some(WorkerInnerDriver::Host(Arc::new(
+            kian_orchestrator::ExtensionLoop::new(Arc::clone(driver)),
+        )))
     }
 }
 
@@ -1275,8 +1105,9 @@ impl LoopDriver for ServeLoopDriver {
     fn drive(&self, ctx: DrainCtx) -> BoxStream<'static, LoopOutcome> {
         match self {
             Self::Plain(loop_) => loop_.drive(ctx),
-            Self::SuperAgent(driver) => driver.drive(ctx),
             Self::Memory(driver) => driver.drive(ctx),
+            Self::External(driver) => driver.drive(ctx),
+            Self::Host(driver) => driver.as_ref().drive(ctx),
         }
     }
 }
@@ -1516,7 +1347,7 @@ impl LoopDriver for SuperAgentDriver {
                     .map(|marker| marker.plan_digest);
                 return match job {
                     Some(side) => side.drive(ctx).boxed(),
-                    None => crate::job_runtime::unmounted_run(ctx, digest),
+                    None => unmounted_run(ctx, digest),
                 };
             }
             if session == router {
@@ -2236,10 +2067,6 @@ pub struct SuperAgentRuntime {
     /// Channel name → mock adapter (the injection surface; v1 only
     /// mock channels exist).
     pub channels: BTreeMap<String, Arc<MockChannel>>,
-    /// iMessage adapters by configured name — read by `/metrics` to
-    /// publish each channel's receive pause, which is otherwise only
-    /// an audit line.
-    pub imessage_channels: BTreeMap<String, Arc<kian_superagent::ImessageChannel>>,
     /// The worker's evidence gate (shared counters = the verdict
     /// metrics surface).
     pub worker_gate: EvidenceGateConfig,
@@ -2345,22 +2172,6 @@ impl SuperAgentRuntime {
             })
         });
 
-        // A paused receive loop is otherwise only an audit line: the
-        // adapter's own state is the surface (no event exists yet).
-        let imessage_channels = self
-            .imessage_channels
-            .iter()
-            .map(|(name, channel)| {
-                (
-                    name.clone(),
-                    serde_json::json!({
-                        "paused": channel.paused(),
-                        "paused_reason": channel.paused_reason(),
-                    }),
-                )
-            })
-            .collect::<serde_json::Map<String, serde_json::Value>>();
-
         serde_json::json!({
             "router_session": self.router.load().0,
             "evidence_verdicts": {
@@ -2381,9 +2192,6 @@ impl SuperAgentRuntime {
             "watchdog": watchdog,
             "worker_membership": worker_membership,
             "async_bridge": self.async_metrics.as_ref().map(|m| m.snapshot()),
-            "channels": {
-                "imessage": imessage_channels,
-            },
         })
     }
 }
@@ -2410,23 +2218,10 @@ pub struct SuperAgentServices {
     pub subscriptions: Arc<SubscriptionService>,
     /// Mock channels by configured name (injection surface).
     pub mock_channels: BTreeMap<String, Arc<MockChannel>>,
-    /// Lark channels by configured name — the real Feishu
-    /// adapters, registered alongside the mocks.
-    pub lark_channels: BTreeMap<String, Arc<kian_superagent::LarkChannel>>,
     /// GitHub channels by configured name — the webhook-fed
     /// adapters. The receiver plane (server.rs) hands verified
     /// deliveries to the single channel through this map.
     pub github_channels: BTreeMap<String, Arc<kian_superagent::GitHubChannel>>,
-    /// WeChat channels by configured name — the iLink long-poll
-    /// adapters (phase 1: single account). Exposed for observability
-    /// (paused/stale counters); the receive drivers self-start with
-    /// the subscription consumers.
-    pub wechat_channels: BTreeMap<String, Arc<kian_superagent::WechatChannel>>,
-    /// iMessage channels by configured name — the macOS-bridge
-    /// adapters (phase 1: single account). Exposed for observability
-    /// (paused/gap/uncertain-send counters); the receive drivers
-    /// self-start with the subscription consumers.
-    pub imessage_channels: BTreeMap<String, Arc<kian_superagent::ImessageChannel>>,
     /// Adapters in config order (consumer spawn order).
     pub adapters: Vec<Arc<dyn ChannelAdapter>>,
     /// ADR-062: the channel-edge media processor, mounted only when
@@ -2488,10 +2283,6 @@ pub struct SuperAgentServices {
     /// configured — the drift notice admits through the mounted inbox
     /// a parked resident polls.
     pub watchdog_inbox: Option<Arc<RouterInbox>>,
-    /// §13.3's alert port: the conductor admits one alert row per failed
-    /// run through it. Mounted empty by the plugin; the config-resolved
-    /// catalogue is installed here at boot by [`crate::server::Server::from_config`].
-    pub job_alerts: Arc<crate::job_runtime::JobAlertPort>,
 }
 
 /// The Router-free job runtime: the same conductor/worker/plain routing
@@ -2503,8 +2294,6 @@ pub struct JobOnlyServices {
     pub inbox: Arc<EngineInbox>,
     /// The job-step spawner.
     pub spawner: Arc<WorkerSpawner>,
-    /// The alert port, filled with the resolved catalog at boot.
-    pub job_alerts: Arc<crate::job_runtime::JobAlertPort>,
     /// Remote-exec services, when endpoints or workers are configured.
     pub remote: Option<Arc<crate::plugins::RemoteExecServices>>,
     /// Keeps the remote-worker heartbeat task alive for the process.
@@ -2516,7 +2305,7 @@ pub struct JobOnlyServices {
 pub async fn start_job_services(
     services: Arc<JobOnlyServices>,
     store: EventStore,
-    session_bootstrap: Option<Arc<dyn kian_superagent::SessionBootstrap>>,
+    session_bootstrap: Option<Arc<dyn kian_core::seams::SessionBootstrap>>,
 ) -> Result<(), String> {
     if let Some(bootstrap) = session_bootstrap.as_ref() {
         services.spawner.install_bootstrap(Arc::clone(bootstrap));
@@ -2570,10 +2359,10 @@ pub async fn start_job_services(
 /// **after** the inbox rebuild returned; every step lands in `order`.
 pub async fn start_services(
     services: Arc<SuperAgentServices>,
-    engine: Arc<Engine<ServeLoopDriver>>,
+    engine: Arc<Engine<SharedLoopDriver>>,
     store: EventStore,
     order: StartupOrder,
-    session_bootstrap: Option<Arc<dyn kian_superagent::SessionBootstrap>>,
+    session_bootstrap: Option<Arc<dyn kian_core::seams::SessionBootstrap>>,
     rotation: Option<crate::rotation::BootRotation>,
 ) -> Result<SuperAgentRuntime, String> {
     let router = services.profile.session;
@@ -3001,7 +2790,6 @@ pub async fn start_services(
     Ok(SuperAgentRuntime {
         router: Arc::clone(&services.router_binding),
         channels: services.mock_channels.clone(),
-        imessage_channels: services.imessage_channels.clone(),
         worker_gate: clone_gate(&services.worker_gate),
         subscription_metrics: Arc::clone(&services.subscription_metrics),
         router_metrics: Arc::clone(&services.router_metrics),
@@ -3031,6 +2819,47 @@ pub fn clone_gate(gate: &EvidenceGateConfig) -> EvidenceGateConfig {
 // Unit tests (pure pieces only — the wiring is exercised by
 // tests/superagent_serve.rs over the real engine)
 // ---------------------------------------------------------------------------
+
+impl crate::bundle::BundleRuntime for SuperAgentRuntime {
+    fn metrics_fragment<'a>(&'a self, store: &'a EventStore) -> BoxFuture<'a, serde_json::Value> {
+        Box::pin(self.metrics_report(store))
+    }
+
+    fn mock_channels(&self) -> Vec<String> {
+        self.channels.keys().cloned().collect()
+    }
+
+    fn inject_mock(
+        &self,
+        channel: &str,
+        topic: Option<&str>,
+        payload: serde_json::Value,
+    ) -> Option<crate::bundle::InjectedMock> {
+        let mock = self.mock_channel(channel)?;
+        let event = mock.inject(topic, payload);
+        Some(crate::bundle::InjectedMock {
+            event_id: event.event_id.clone(),
+            channel: channel.to_string(),
+            topic: topic.map(str::to_string),
+        })
+    }
+
+    fn ingest_github(
+        &self,
+        event_type: &str,
+        delivery_id: &str,
+        body: &serde_json::Value,
+    ) -> Result<usize, String> {
+        let Some(channel) = self.github_channels.values().next() else {
+            return Err("github webhook delivered but no github channel is configured".into());
+        };
+        Ok(channel.ingest_delivery(event_type, delivery_id, body))
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -3306,32 +3135,40 @@ mod tests {
             }
         }
 
-        let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::method("POST"))
-            .and(wiremock::matchers::path("/v1/tools/ocr"))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"text": "Total 42"})),
-            )
-            .mount(&server)
-            .await;
+        /// Answers every OCR call with the canned transcript; the HTTP
+        /// transport itself is covered by the `kian-ext-media` crate.
+        struct OcrStub;
+
+        impl kian_core::seams::ToolProvider for OcrStub {
+            fn schemas(&self) -> Vec<kian_core::seams::ToolSchema> {
+                Vec::new()
+            }
+
+            fn invoke(
+                &self,
+                call: kian_core::seams::ToolCall,
+            ) -> futures::future::BoxFuture<
+                'static,
+                Result<kian_core::seams::ToolResult, kian_core::seams::ToolError>,
+            > {
+                let call_id = call.id;
+                Box::pin(async move {
+                    Ok(kian_core::seams::ToolResult {
+                        call_id,
+                        output: serde_json::json!({"text": "Total 42"}),
+                        is_error: false,
+                        redactions: Vec::new(),
+                    })
+                })
+            }
+        }
+
         let dir = std::env::temp_dir().join(format!("kian-pump-media-{}", uuid::Uuid::new_v4()));
         let store = Arc::new(kian_store::ArtifactStore::open(dir).unwrap());
-        let tools = Arc::new(
-            kian_media::MediaTools::new(
-                kian_media::MediaToolsConfig {
-                    base_url: server.uri(),
-                    api_key: "test-key".into(),
-                    timeout_ms: 5_000,
-                    max_input_bytes: 1_048_576,
-                    default_voice: None,
-                    default_format: "mp3".into(),
-                },
-                Arc::clone(&store),
-            )
-            .unwrap(),
-        );
-        let edge = Arc::new(crate::media_edge::MediaEdge::new(tools, store));
+        let edge = Arc::new(crate::media_edge::MediaEdge::new(
+            Arc::new(OcrStub) as Arc<dyn kian_core::seams::ToolProvider>,
+            store,
+        ));
 
         let channel = Arc::new(kian_superagent::MockChannel::new("mock-im"));
         let rules = SubscriptionRuleSet::new(vec![SubscriptionRule {
@@ -4160,4 +3997,58 @@ mod assignee_selection_tests {
             InboxWriteError::SessionTerminal { session }
         );
     }
+}
+/// A deployment with no worker catalogue: every placement refuses with
+/// `no_capable_worker` — never a guessed worker, never a silent local
+/// fallback (JOB-MODEL §9.2).
+pub struct EmptyDirectory;
+
+impl WorkerDirectoryPort for EmptyDirectory {
+    fn known_ids(&self) -> BoxFuture<'static, Result<Vec<String>, WorkerDirectoryError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn members(&self) -> BoxFuture<'static, Result<Vec<MemberView>, WorkerDirectoryError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn member(
+        &self,
+        _id: &str,
+    ) -> BoxFuture<'static, Result<Option<MemberView>, WorkerDirectoryError>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+/// The stream a run gets when the conductor is not mounted in this process
+/// (a bundle without job deps, or a test server).
+///
+/// It records the honest failure and then settles the run: a run whose steps
+/// were never dispatched must not look like a run that succeeded, and it must
+/// not fall back onto a plain agent loop over the marker payload either.
+pub fn unmounted_run(
+    ctx: DrainCtx,
+    plan_digest: Option<String>,
+) -> BoxStream<'static, LoopOutcome> {
+    futures::stream::once(async move {
+        let payload = kian_superagent::job::status::run_verdict_payload(
+            None,
+            kian_superagent::job::outcome::RunOutcome::Failed,
+            plan_digest.as_deref().unwrap_or(""),
+            &[],
+            None,
+            Some("effect_unknown"),
+        );
+        if let Err(error) = ctx.append(EventKind::EvidenceVerdict, payload).await {
+            tracing::warn!(
+                session = %ctx.session().0,
+                %error,
+                "job run: cannot record the unmounted verdict"
+            );
+        }
+        LoopOutcome::SoftFailed {
+            reason: "job runs are not mounted in this process".to_string(),
+        }
+    })
+    .boxed()
 }

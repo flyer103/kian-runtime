@@ -33,16 +33,15 @@ use crate::api::{
     BudgetWireOutcome, ConfirmWireOutcome, ControlError, ControlPlane, EventStreamMetrics,
     JobStatusError, PendingView,
 };
-use crate::config::{DshHarnessConfig, ServeConfig};
-use crate::cron_engine::EngineTurn;
+use crate::bundle::BundleRuntime;
+use crate::config::ServeConfig;
+use crate::host::HostChannels;
 use crate::memory::{MemoryAssembly, MemoryLoopDriver, render_transcript};
 use crate::ops::{
     DreamAdmitReceipt, MockSendReceipt, OpsError, OpsPlane, ResetReceipt, WakeReceipt,
 };
-use crate::plugins::{
-    LocalToolsPlugin, OpenAiCompatPlugin, ReActPlugin, RemoteExecPlugin, SuperAgentPlugin,
-};
-use crate::superagent::{JobOnlyServices, ServeLoopDriver, SuperAgentRuntime, SuperAgentServices};
+use crate::plugins::{LocalToolsPlugin, OpenAiCompatPlugin, ReActPlugin, RemoteExecPlugin};
+use crate::superagent::ServeLoopDriver;
 use crate::webhook::{WebhookError, WebhookLimits, WebhookPlane};
 use crate::worker_release::ReleaseWorkerReceipt;
 
@@ -65,14 +64,9 @@ pub enum ServeError {
     Engine(#[from] EngineError),
 }
 
-enum AssembledServices {
-    Super(Arc<SuperAgentServices>),
-    JobOnly(Arc<JobOnlyServices>),
-}
-
 /// The assembled single-machine server.
 pub struct Server {
-    engine: Arc<Engine<ServeLoopDriver>>,
+    engine: Arc<Engine<crate::superagent::SharedLoopDriver>>,
     store: EventStore,
     /// The config-declared default agent budgets pinned into every
     /// `session/created` this server creates (ADR-055): the projection's
@@ -90,9 +84,11 @@ pub struct Server {
     /// [`Server::serve`]. `None` under sqlite (no transport — the
     /// in-process wake registry is the whole story).
     pg_pool: Option<sqlx::postgres::PgPool>,
-    /// The super-agent runtime (present iff the `superagent:` section
-    /// is configured): mock channels, metrics surfaces, watchdog.
-    superagent: Option<Arc<SuperAgentRuntime>>,
+    /// The assembled bundle runtime (present iff the `superagent:`
+    /// section is configured): mock channels, metrics surfaces, the
+    /// webhook hand-off. The kernel names no bundle type -
+    /// [`BundleRuntime`] is the only surface it keeps (ADR-109).
+    bundle: Option<Arc<dyn BundleRuntime>>,
     /// The assembled agent-memory plan (present iff a `memory:`
     /// section is configured): the scope, the caps and the shared
     /// dream driver the `memory_dream` ops method and the `memory`
@@ -102,7 +98,7 @@ pub struct Server {
     /// (resident boot, worker spawn, cron dispatch). `None` when no
     /// memory section is configured — every creator then runs
     /// byte-identically.
-    session_bootstrap: Option<Arc<dyn kian_superagent::SessionBootstrap>>,
+    session_bootstrap: Option<Arc<dyn kian_core::seams::SessionBootstrap>>,
     /// The webhook receiver secret (present iff a `type: github`
     /// channel is configured — the route is configured). Env-only:
     /// `KIAN_GITHUB_WEBHOOK_SECRET`, fail-closed at assembly.
@@ -133,21 +129,6 @@ pub struct Server {
     /// cron schedule declaring defer: off_peak at load time, and changes
     /// no admission bytes.
     defer: Option<DeferRuntime>,
-    /// The resolved `superagent.cron` schedules (CRON-MODEL §3): empty iff
-    /// no cron section is configured (or none resolved). [`Server::serve`]
-    /// spawns the cron ticker only when this is non-empty — feature-off
-    /// arms no timer at all (M8).
-    cron_schedules: Vec<crate::config::CronRuntimeSchedule>,
-    /// The §5.4 process-wide worktree concurrency ceiling (global config).
-    cron_max_concurrent: u32,
-    /// The resolved job catalog (JOB-MODEL §7.1): present iff
-    /// `superagent.jobs` resolved at arm time. The cron ticker mounts it on
-    /// the resident dispatcher, which is the only reader — a job firing
-    /// admits one input row carrying the frozen plan, and the conductor
-    /// never consults this config again (§4 J2).
-    job_catalog: Option<Arc<crate::job_config::JobCatalog>>,
-    /// The one parent/channel/session trigger coordinator.
-    job_triggers: Option<Arc<crate::job_runtime::JobTriggerAssembly>>,
     /// The child inactivity maintenance plan (MULTIAGENT-MODEL §5.3:587,
     /// plan pin P5): present iff the superagent bundle configures
     /// `superagent.multiagent` limits. [`Server::serve`] spawns its
@@ -259,18 +240,72 @@ struct WorkerReleaseMaintenance {
     after_ms: u64,
 }
 
-/// Reads one lark credential from the environment, treating blank as
-/// absent (a blank KIAN_LARK_APP_ID is a missing credential, not an
-/// empty-string app id).
-fn lark_env(key: &str) -> Option<String> {
-    env_credential(key)
-}
-
-/// Reads one credential from the environment, treating blank as
-/// absent (a blank value is a missing credential, never an
-/// empty-string secret).
-fn env_credential(key: &str) -> Option<String> {
-    std::env::var(key).ok().filter(|v| !v.trim().is_empty())
+/// ADR-100: reconcile the host's channel contribution with the declared
+/// channels, fail-closed in every direction.
+///
+/// * every declared extension type must be claimed (the kernel host claims
+///   none, so the kernel binary refuses an extension type at startup);
+/// * a host may not shadow an in-tree adapter type;
+/// * every contributed adapter must be declared, so routing, consumers and the
+///   untrusted set have a configured name to hang on.
+fn claim_host_channels(
+    superagent: Option<&crate::config::SuperAgentConfig>,
+    contribution: crate::host::ChannelContribution,
+) -> Result<HostChannels, ServeError> {
+    let Some(sa) = superagent else {
+        if contribution.adapters.is_empty() {
+            return Ok(HostChannels::default());
+        }
+        return Err(ServeError::Assembly(
+            "the extension host contributes channels but the config has no `superagent:` section (channels are a super-agent bundle capability)".into(),
+        ));
+    };
+    for (name, channel) in &sa.channels {
+        let extension_type =
+            !crate::config::KNOWN_CHANNEL_TYPES.contains(&channel.channel_type.as_str());
+        if contribution.adapters.contains_key(name) {
+            if !extension_type {
+                return Err(ServeError::Assembly(format!(
+                    "the extension host contributes channel `{name}`, which the config declares as in-tree type `{}` (a host may not shadow an in-tree adapter)",
+                    channel.channel_type
+                )));
+            }
+        } else if extension_type {
+            return Err(ServeError::Assembly(format!(
+                "superagent.channels `{name}` declares extension type `{}` but the extension host does not provide it (the kernel binary claims no extension channel types)",
+                channel.channel_type
+            )));
+        }
+    }
+    for name in contribution.adapters.keys() {
+        if !sa.channels.contains_key(name) {
+            return Err(ServeError::Assembly(format!(
+                "the extension host contributes channel `{name}` but `superagent.channels` does not declare it (a channel is configured before it is mounted)"
+            )));
+        }
+    }
+    // ADR-103: an extension channel type may only carry the answer surface
+    // when its host declares the type answer-capable. The kernel knows its own
+    // types; everything else is the host's statement to make.
+    for name in &sa.confirm_answers.channels {
+        let Some(channel) = sa.channels.get(name) else {
+            // Config validation already rejects an undeclared answer channel.
+            continue;
+        };
+        let extension_type =
+            !crate::config::KNOWN_CHANNEL_TYPES.contains(&channel.channel_type.as_str());
+        if extension_type && !contribution.answer_types.contains(&channel.channel_type) {
+            return Err(ServeError::Assembly(format!(
+                "superagent.confirm_answers references channel `{name}` of extension type `{}`, but the extension host does not declare it answer-capable",
+                channel.channel_type
+            )));
+        }
+    }
+    Ok(HostChannels {
+        adapters: contribution.adapters,
+        trusted: contribution.trusted,
+        voice: contribution.voice,
+    })
 }
 
 impl Server {
@@ -292,6 +327,53 @@ impl Server {
     /// started before `startup_rebuild` returned (asserted by
     /// `tests/superagent_serve.rs` via [`Server::startup_order`]).
     pub async fn from_config(config: ServeConfig) -> Result<Self, ServeError> {
+        Self::from_config_with(config, Arc::new(crate::host::KernelHost)).await
+    }
+
+    /// Full assembly with an out-of-tree extension host (ADR-098).
+    ///
+    /// The host contributes tool providers before the single tool slot is
+    /// built; the mounted tool list of every compiled agent is derived from
+    /// their schemas, so a contributed tool is always reachable. Every other
+    /// step is identical to [`Self::from_config`], which is this function with
+    /// [`crate::host::KernelHost`].
+    pub async fn from_config_with(
+        config: ServeConfig,
+        host: Arc<dyn crate::host::ExtensionHost>,
+    ) -> Result<Self, ServeError> {
+        // ADR-098: the host's schemas drive the mounted tool list, so a host
+        // cannot advertise a tool the loop may not call.
+        let mut config = config;
+        let host_tools = host.tools(&config)?;
+        let mut extension_tools = Vec::new();
+        for tools in &host_tools {
+            for schema in tools.schemas() {
+                if !extension_tools.contains(&schema.name) {
+                    extension_tools.push(schema.name);
+                }
+            }
+        }
+        config.extension_tools = extension_tools;
+        // ADR-100: the host's channel adapters are claimed below, once the
+        // super-agent section is in hand (every contributed name must be
+        // declared there).
+        let host_channels = host.channels(&config)?;
+
+        // ADR-105: a host may own the drain through the narrow port. A
+        // session has exactly one driver, so the contribution and the
+        // built-in bundle are mutually exclusive — never a silent preference.
+        let host_loop = host.loop_driver(&config)?;
+        if host_loop.is_some() && config.superagent.is_some() {
+            return Err(ServeError::Assembly(
+                concat!(
+                    "the extension host contributes an external loop driver, but the ",
+                    "config declares the `superagent:` bundle — a session has exactly ",
+                    "one driver; remove the section or the host contribution"
+                )
+                .into(),
+            ));
+        }
+
         // The startup-order log for THIS assembly (test hook).
         let startup_order = crate::superagent::new_startup_order();
 
@@ -320,13 +402,8 @@ impl Server {
         // -- 2. plugin activation (ADR-004: static, compile-time) --------
         let policy = Arc::new(config.policy()?.table());
         let superagent_cfg = config.superagent.as_ref();
+        let host_channels = claim_host_channels(superagent_cfg, host_channels)?;
         let has_remote = !config.endpoints.is_empty() || config.workers.is_some();
-
-        // the webhook receiver's env-only secret + limits (filled
-        // by the github arm below; present iff the route is
-        // configured, consumed by the Server construction below).
-        let mut webhook_secret: Option<String> = None;
-        let mut webhook_limits = WebhookLimits::default();
 
         // The exec store opens before activation (plugin apply is sync).
         // one server, one database — under `event_store: postgres`
@@ -402,7 +479,7 @@ impl Server {
             .collect();
         secret_env_names.push("KIAN_GITHUB_TOKEN".into());
         secret_env_names.push("KIAN_GITHUB_WEBHOOK_SECRET".into());
-        secret_env_names.push("KIAN_LARK_APP_SECRET".into());
+        secret_env_names.extend(host.secret_env_names(&config));
         if let Some(pg) = config.storage.postgres.as_ref() {
             secret_env_names.push(pg.url_env.clone());
         }
@@ -472,52 +549,52 @@ impl Server {
             None => None,
         };
         // Bundle-edge tools mounted beside the local tools. ADR-056: the
-        // artifact reader when spill is on. ADR-057 (P2b): the client-side
-        // web tools when `web:` is on — the provider key is read here,
-        // once, and a missing value refuses boot. ADR-061 (P5a): the media
-        // tools when `media:` is on, under the same key discipline.
-        // ADR-062 (P5b): the media tools instance is kept beside the
-        // mounted provider so the channel-edge processor can call the same
-        // OCR/ASR surface the model can call.
-        let mut media_tools_ref: Option<Arc<kian_media::MediaTools>> = None;
+        // artifact reader when spill is on. ADR-098: the tools the extension
+        // host contributes (an out-of-tree host reads its own config entries).
+        // ADR-104: the media tools are host-contributed too. They need the
+        // content-addressed store the spill path built, so they arrive through
+        // the dedicated `media` contribution rather than `tools`. ADR-062
+        // (P5b): the provider is kept beside the mounted one so the
+        // channel-edge processor can call the same OCR/ASR surface the model
+        // can call.
+        let mut media_tools_ref: Option<Arc<dyn kian_core::seams::ToolProvider>> = None;
         let mut bundle_tools: Vec<Arc<dyn kian_core::seams::ToolProvider>> = Vec::new();
         if let Some(store) = artifact_store.as_ref() {
             bundle_tools.push(Arc::new(crate::artifacts::ArtifactReadTool::new(
                 Arc::clone(store),
             )));
         }
-        if let Some(web) = config.web.as_ref() {
-            let api_key = web.api_key().map_err(ServeError::Assembly)?;
-            let web_tools = kian_web::WebTools::new(kian_web::WebToolsConfig {
-                base_url: web.base_url.clone(),
-                api_key,
-                timeout_ms: web.timeout_ms,
-                max_results: web.search.max_results,
-                need_content: web.search.need_content,
-            })
-            .map_err(|e| ServeError::Assembly(format!("web: {e}")))?;
-            bundle_tools.push(Arc::new(web_tools));
+        bundle_tools.extend(host_tools);
+        // ADR-104: the host mounts its media tools provider against the store
+        // assembled above; the provider's schemas join the agent tool list
+        // exactly like the kernel's own `media:` mount did.
+        let host_media = match artifact_store.as_ref() {
+            Some(store) => host.media(&config, Arc::clone(store))?,
+            None => None,
+        };
+        // ADR-104: `media:` is a claim on a provider the kernel does not ship.
+        // A process whose host supplies none (the kernel binary) cannot honor
+        // it, so assembly refuses rather than silently serving without the
+        // media edge the block promised.
+        if config.media.is_some() {
+            if artifact_store.is_none() {
+                return Err(ServeError::Assembly(
+                    "media: is configured but the config has no `artifacts:` section: the media provider stores its blobs in the artifact store".into(),
+                ));
+            }
+            if host_media.is_none() {
+                return Err(ServeError::Assembly(
+                    "media: is configured but no media tools provider was contributed — the kernel binary ships none; serve through an extension host that implements ExtensionHost::media, or remove the block".into(),
+                ));
+            }
         }
-        // ADR-061 (P5a): the client-side media tools. They read and write the
-        // same content-addressed store the spill path uses; the provider key is
-        // read here, once, and a missing value refuses boot.
-        if let (Some(media), Some(store)) = (config.media.as_ref(), artifact_store.as_ref()) {
-            let api_key = media.api_key().map_err(ServeError::Assembly)?;
-            let media_tools = kian_media::MediaTools::new(
-                kian_media::MediaToolsConfig {
-                    base_url: media.base_url.clone(),
-                    api_key,
-                    timeout_ms: media.timeout_ms,
-                    max_input_bytes: media.max_input_bytes,
-                    default_voice: media.default_voice.clone(),
-                    default_format: media.default_format.clone(),
-                },
-                Arc::clone(store),
-            )
-            .map_err(|e| ServeError::Assembly(format!("media: {e}")))?;
-            let media_tools = Arc::new(media_tools);
-            let mounted: Arc<dyn kian_core::seams::ToolProvider> = media_tools.clone();
-            bundle_tools.push(mounted);
+        if let Some(media_tools) = host_media {
+            for schema in media_tools.schemas() {
+                if !config.extension_tools.contains(&schema.name) {
+                    config.extension_tools.push(schema.name);
+                }
+            }
+            bundle_tools.push(Arc::clone(&media_tools));
             media_tools_ref = Some(media_tools);
         }
         let mut plugins = kian_plugin::kian_plugins![
@@ -560,563 +637,44 @@ impl Server {
             Some(pool) => EventStore::from_pg_pool(pool.clone()).await?,
             None => EventStore::open(&config.storage.sqlite).await?,
         };
-        // (R15-C5): the delegation bounds — converted once,
-        // fail-closed (a zero bound or a wrong key spelling refuses
-        // to boot), consumed by the bundle assembly below and the
-        // child inactivity plan arming after the Server builds.
-        // `None` (absent block) = the delegation feature is off (M8).
-        let multiagent_limits = superagent_cfg
-            .map(|sa| sa.multiagent_config())
-            .transpose()
-            .map_err(ServeError::Config)?
-            .flatten();
-        // (R17-C6, pin P4-1): the class-A emission switch — converted
-        // once beside the bounds (the block is C4's; this is wiring
-        // only). `false` (absent block or absent key) keeps every
-        // event payload at its P3 bytes; `true` arms the two key
-        // groups (the config parse refuses `gating: true` without the
-        // `multiagent` block — §7.1:737-741).
-        let board_gating = superagent_cfg
-            .map(|sa| {
-                sa.board_config()
-                    .map(|board| kian_superagent::BoardGating(board.gating))
+        // ADR-113: the extension host owns the reference bundle assembly; the
+        // kernel refuses a superagent: section that no host assembles.
+        let rearm_store = store.clone();
+        let rotation_stream: Arc<crate::bundle::RotationStreamFn> = Arc::new(move |session| {
+            Box::pin(crate::rotation::resident_stream(
+                rearm_store.clone(),
+                session,
+            ))
+        });
+        let mut bundle: Option<Box<dyn crate::bundle::BundleAssembly>> = if superagent_cfg.is_some()
+        {
+            // ADR-119: the harness mounts are the host's contribution; the
+            // kernel keeps the grammar, the selection and the marker bytes.
+            let host_harnesses = host.harnesses(&config, &hooks)?;
+            host.assemble(crate::bundle::BundleSeamInput {
+                config: &config,
+                store: &store,
+                artifact_store: artifact_store.as_ref(),
+                media_edge: media_edge.as_ref(),
+                hooks: &hooks,
+                startup_order: &startup_order,
+                channels: &host_channels,
+                redactor: &memory_redactor,
+                plugins: &mut plugins,
+                ctx: &mut ctx,
+                rotation_stream: &rotation_stream,
+                harnesses: Some(&host_harnesses),
             })
-            .transpose()
-            .map_err(ServeError::Config)?
-            .unwrap_or_default();
-        // (R17-C1): the roster — converted once, fail-closed (an
-        // entry naming no configured `agents:` id, a widening
-        // `tools_allow` or an out-of-subset `output_schema` refuses
-        // to boot, naming the key). `None` (absent/empty) = the
-        // roster feature is off (pin P2-6).
-        let roster = config.roster_config().map_err(ServeError::Config)?;
-        // (R17-C3) a snapshot for the per-entry AgentDef resolution
-        // below (the plugin consumes `roster` by value).
-        let roster_snapshot = roster.clone();
-        // the child inactivity plan (C6's ticker): filled inside the
-        // superagent arm once the re-arm walk resolves the live
-        // Router session (pin P5's walk root).
-        let mut child_timeout_plan: Option<(
-            Arc<kian_superagent::ResidentBinding>,
-            kian_superagent::MultiagentLimits,
-        )> = None;
-        // ADR-040 phase 0: the boot-time rotation, if one happened.
-        // Captured here (the plugin assembles before the engine exists)
-        // and handed to `start_services`, which admits the migrated rows
-        // and the handoff AFTER the memory index and BEFORE the judge
-        // prompt.
-        let mut boot_rotation: Option<crate::rotation::BootRotation> = None;
-        let superagent_services: Option<()> = if let Some(sa) = superagent_cfg {
-            let router_enabled = !sa.router.is_disabled();
-            // Super-agent mode: the bundle plugin builds all three
-            // loops (router/worker/plain); `react-loop` is absent.
-            let router_agent = if router_enabled {
-                config
-                    .named_agent_def(&sa.router.agent)
-                    .ok_or_else(|| ServeError::Assembly("router agent missing".into()))?
-            } else {
-                config.agent_def()
-            };
-            let worker_agent = config
-                .named_agent_def(&sa.worker.agent)
-                .ok_or_else(|| ServeError::Assembly("worker agent missing".into()))?;
-            // the async pair mounts on BOTH profiles, config-gated
-            // (default off — the AgentDefs are untouched when off).
-            let mut router_agent = router_agent;
-            let mut worker_agent = worker_agent;
-            kian_superagent::mount_async_tools(&mut router_agent, sa.async_tools);
-            kian_superagent::mount_async_tools(&mut worker_agent, sa.async_tools);
-            // the recall toolpack — default on for the Router
-            // profile, opt-in per worker template (config-gated).
-            kian_superagent::mount_recall_tools(&mut router_agent, sa.recall.router);
-            kian_superagent::mount_recall_tools(&mut worker_agent, sa.recall.worker);
-            let worker_gate = config
-                .named_agent(&sa.worker.agent)
-                .map(|agent| agent.evidence_gate.clone())
-                .ok_or_else(|| ServeError::Assembly("worker agent missing".into()))?;
-            let router_session = if router_enabled {
-                kian_core::model::SessionId(
-                    uuid::Uuid::parse_str(&sa.router.session_id).map_err(|_| {
-                        ServeError::Assembly("router session id is not a uuid".into())
-                    })?,
-                )
-            } else {
-                kian_core::model::SessionId(uuid::Uuid::nil())
-            };
-            // the boot-time re-arm walk. A resident Router that
-            // ended terminally (session/ended{completed|cancelled} —
-            // e.g. The loop's lifetime iteration budget exhausting) is
-            // frozen; the consumed bootstrap row can never re-wake it.
-            // The walk resolves the live session down the deterministic
-            // successor chain (uuid5) and assembly binds THAT session
-            // everywhere the pinned id used to go. Soft-failed sessions
-            // project idle and stay generation 0 — the next admitted
-            // input re-opens them, no successor needed.
-            let (router_session, router_re_arm) = if router_enabled {
-                let router_pinned = router_session;
-                let mut router_re_arm = kian_superagent::rearm::resolve_re_arm(router_pinned, {
-                    let store = store.clone();
-                    move |session| {
-                        Box::pin(crate::rotation::resident_stream(store.clone(), session))
-                    }
-                })
-                .await
-                .map_err(|e| {
-                    ServeError::Assembly(format!(
-                        "router re-arm resolution (pinned {}): {e}",
-                        router_pinned.0
-                    ))
-                })?;
-                if sa.router.rotate_after_events.is_some() {
-                    let rotation = crate::rotation::rotate_at_boot(
-                        &store,
-                        sa.router.rotate_after_events,
-                        router_re_arm.live,
-                        &config.drain.holder,
-                        config.drain.lease_ttl_ms,
-                        &memory_redactor,
-                    )
-                    .await
-                    .map_err(ServeError::Assembly)?;
-                    if rotation.is_some() {
-                        router_re_arm = kian_superagent::rearm::resolve_re_arm(router_pinned, {
-                            let store = store.clone();
-                            move |session| {
-                                Box::pin(crate::rotation::resident_stream(store.clone(), session))
-                            }
-                        })
-                        .await
-                        .map_err(|e| {
-                            ServeError::Assembly(format!(
-                                "router re-arm resolution after rotation (pinned {}): {e}",
-                                router_pinned.0
-                            ))
-                        })?;
-                        boot_rotation = rotation;
-                    }
-                }
-                (router_re_arm.live, router_re_arm.ended)
-            } else {
-                (router_session, Vec::new())
-            };
-            // (ADR-065) The flag is configuration, but the live Router's
-            // target is session state: a session created before the flag
-            // (or before the profile declared `vision`) keeps its
-            // text-only binding — ADR-006 forbids a runtime swap, so the
-            // only honest recovery is rotation (ADR-040).
-            if router_enabled && sa.shaping.as_ref().is_some_and(|shaping| shaping.vision) {
-                let missing = match store.rebuild(router_session).await {
-                    Ok(events) => kian_llm::slots::SessionSlots::replay(router_session, &events)
-                        .ok()
-                        .and_then(|slots| {
-                            slots
-                                .binding(&kian_core::model::SlotName(sa.router.slot.clone()))
-                                .ok()
-                                .map(|binding| {
-                                    !binding
-                                        .target
-                                        .profile
-                                        .as_ref()
-                                        .is_some_and(|profile| profile.vision)
-                                })
-                        }),
-                    Err(_) => None,
-                };
-                if missing == Some(true) {
-                    tracing::warn!(
-                        session = %router_session.0,
-                        slot = %sa.router.slot,
-                        "superagent: shaping.vision is on but the resident Router's live slot binding carries no vision profile — image references are dropped until the Router rotates (superagent.router.rotate_after_events, ADR-040/ADR-065)"
-                    );
-                }
-            }
-            // ADR-040 phase 1: one binding shared by every router-facing
-            // surface (driver routing, the mounted inbox, the spawner's
-            // parent, completion reports, the router route, the tools,
-            // the recall reader and the child-timeout root). Phase 1
-            // never stores; phase 2's rotation re-points it.
-            let router_binding = kian_superagent::ResidentBinding::new(router_session);
-            // (R15-C5): with the block present, the child inactivity
-            // plan carries the live Router session (pin P5's walk
-            // root) and the converted bounds.
-            if router_enabled && let Some(limits) = multiagent_limits {
-                child_timeout_plan = Some((Arc::clone(&router_binding), limits));
-            }
-            if router_enabled && !router_re_arm.is_empty() {
-                tracing::info!(
-                    pinned = %sa.router.session_id,
-                    live = %router_session.0,
-                    ended = router_re_arm.len(),
-                    "superagent: resident Router re-armed onto a successor session"
-                );
-            }
-            // the resident watchdog binding (optional). The agent
-            // is worker-template shaped; the read/intervene surface
-            // mounts on it the same way the async/recall pairs mount.
-            let mut watchdog = match &sa.watchdog {
-                Some(watchdog) => {
-                    let pinned = kian_core::model::SessionId(
-                        uuid::Uuid::parse_str(&watchdog.session_id).map_err(|_| {
-                            ServeError::Assembly("watchdog session id is not a uuid".into())
-                        })?,
-                    );
-                    // the same re-arm walk for the resident
-                    // watchdog (it can terminally end exactly like the
-                    // Router; the timer rule's Route::Session target
-                    // becomes the resolved live session).
-                    let re_arm = kian_superagent::rearm::resolve_re_arm(pinned, {
-                        let store = store.clone();
-                        move |session| {
-                            Box::pin(crate::rotation::resident_stream(store.clone(), session))
-                        }
-                    })
-                    .await
-                    .map_err(|e| {
-                        ServeError::Assembly(format!(
-                            "watchdog re-arm resolution (pinned {}): {e}",
-                            pinned.0
-                        ))
-                    })?;
-                    if re_arm.is_succession() {
-                        tracing::info!(
-                            pinned = %watchdog.session_id,
-                            live = %re_arm.live.0,
-                            ended = re_arm.ended.len(),
-                            "superagent: resident watchdog re-armed onto a successor session"
-                        );
-                    }
-                    let mut agent = config
-                        .named_agent_def(&watchdog.agent)
-                        .ok_or_else(|| ServeError::Assembly("watchdog agent missing".into()))?;
-                    kian_superagent::mount_watchdog_tools(&mut agent, true);
-                    let mut profile = kian_superagent::WatchdogProfile::new(re_arm.live, agent);
-                    profile.re_arm = re_arm.ended;
-                    Some(profile)
-                }
-                None => None,
-            };
-            let rules = sa.subscription_rules().map_err(ServeError::Config)?;
-            let classes = sa.admission_classes().map_err(ServeError::Config)?;
-            // the configured policy version (`superagent.policy
-            // .version`), fingerprinted over the resident prompt
-            // templates; `None` = today's bytes, byte-identical.
-            let policy_version = sa.policy_version();
-            if let Some(watchdog_profile) = watchdog.as_mut() {
-                watchdog_profile.policy_version = policy_version.clone();
-            }
-            // +: the configured list plus every lark-typed
-            // channel (real channels are untrusted by default).
-            let untrusted_channels = sa.runtime_untrusted_set().map_err(ServeError::Config)?;
-            let inbox = crate::superagent::EngineInbox::new();
-            // (ADR-049) the class marker is per spawn: the default worker template's harness plus
-            // each roster entry's own choice (a kian-loop child writes the historical `{}`).
-            let harness_markers = sa.harness_markers().map_err(ServeError::Config)?;
-            inbox.set_bridge_markers(harness_markers.clone());
-
-            // Mock channels by configured name; lark channels read
-            // their credentials from the environment here (fail-closed:
-            // a lark channel without KIAN_LARK_APP_ID/KIAN_LARK_APP_SECRET
-            // refuses to start — tokens never live in kian.yaml).
-            let mut mock_channels = std::collections::BTreeMap::new();
-            let mut lark_channels = std::collections::BTreeMap::new();
-            // the webhook-fed github channels (config
-            // validation caps them at one — the single receiver route
-            // feeds exactly one).
-            let mut github_channels = std::collections::BTreeMap::new();
-            // the wechat iLink channels (config validation caps them
-            // at one — phase 1 is single-account). The credential file
-            // is loaded fail-closed here: a missing/unreadable/
-            // malformed file refuses startup naming
-            // `kian wechat login` (the token never lives in
-            // kian.yaml and never in an env var — ADR-018).
-            let mut wechat_channels = std::collections::BTreeMap::new();
-            // the imessage channels (config validation caps them at
-            // one — phase 1 is single-account). The bridge token is
-            // env-only at assembly: a configured channel without
-            // KIAN_IMESSAGE_BRIDGE_TOKEN refuses startup (the token
-            // never lives in kian.yaml — CHANNEL-IMESSAGE §7).
-            let mut imessage_channels = std::collections::BTreeMap::new();
-            // the channels that opted into outbound voice (ADR-067): each
-            // is registered behind the voice edge and mounts `reply_voice`
-            // — the set stays empty unless a channel says `voice: true`.
-            let mut voice_channels = std::collections::BTreeSet::new();
-            // the timer input sources (a channel like any other —
-            // the system clock times the cadence).
-            let mut timer_channels: Vec<Arc<kian_superagent::TimerChannel>> = Vec::new();
-            for (name, channel) in &sa.channels {
-                match channel.channel_type.as_str() {
-                    "mock-im" => {
-                        mock_channels.insert(
-                            name.clone(),
-                            Arc::new(kian_superagent::MockChannel::new(name.clone())),
-                        );
-                    }
-                    "github" => {
-                        let section = channel.github.as_ref().ok_or_else(|| {
-                            ServeError::Config(crate::config::ConfigError::Invalid(format!(
-                                "superagent.channels `{name}` (type github) requires a `github:` section"
-                            )))
-                        })?;
-                        // Send token env-only: `send: true` without
-                        // KIAN_GITHUB_TOKEN refuses to start
-                        // (fail-closed, never a degraded send);
-                        // receive-only needs none.
-                        let runtime = section
-                            .to_runtime(name, env_credential("KIAN_GITHUB_TOKEN"))
-                            .map_err(ServeError::Config)?;
-                        let adapter = kian_superagent::GitHubChannel::new(name.clone(), runtime)
-                            .map_err(|e| {
-                                ServeError::Assembly(format!("github channel `{name}`: {e}"))
-                            })?;
-                        webhook_limits = section.webhook_limits();
-                        github_channels.insert(name.clone(), Arc::new(adapter));
-                    }
-                    "timer" => {
-                        let section = channel.timer.as_ref().ok_or_else(|| {
-                            ServeError::Config(crate::config::ConfigError::Invalid(format!(
-                                "superagent.channels `{name}` (type timer) requires a `timer:` section"
-                            )))
-                        })?;
-                        let runtime = section.to_runtime(name).map_err(ServeError::Config)?;
-                        timer_channels.push(Arc::new(kian_superagent::TimerChannel::new(
-                            name.clone(),
-                            runtime,
-                            Arc::new(kian_superagent::SystemTurnClock),
-                        )));
-                    }
-                    "lark" => {
-                        let section = channel.lark.as_ref().ok_or_else(|| {
-                            ServeError::Config(crate::config::ConfigError::Invalid(format!(
-                                "superagent.channels `{name}` (type lark) requires a `lark:` section"
-                            )))
-                        })?;
-                        let runtime = section
-                            .to_runtime(
-                                name,
-                                lark_env("KIAN_LARK_APP_ID"),
-                                lark_env("KIAN_LARK_APP_SECRET"),
-                            )
-                            .map_err(ServeError::Config)?;
-                        let adapter = kian_superagent::LarkChannel::new(name.clone(), runtime)
-                            .map_err(|e| {
-                                ServeError::Assembly(format!("lark channel `{name}`: {e}"))
-                            })?;
-                        lark_channels.insert(name.clone(), Arc::new(adapter));
-                    }
-                    "wechat" => {
-                        let section = channel.wechat.as_ref().ok_or_else(|| {
-                            ServeError::Config(crate::config::ConfigError::Invalid(format!(
-                                "superagent.channels `{name}` (type wechat) requires a `wechat:` section"
-                            )))
-                        })?;
-                        // Fail-closed on the credential file (the
-                        // error names `kian wechat login`); the
-                        // adapter adopts a re-issued token later by
-                        // watching the file's mtime — no restart.
-                        let runtime = section.to_runtime(name).map_err(ServeError::Config)?;
-                        let adapter = kian_superagent::WechatChannel::new(name.clone(), runtime)
-                            .map_err(|e| {
-                                ServeError::Assembly(format!("wechat channel `{name}`: {e}"))
-                            })?;
-                        wechat_channels.insert(name.clone(), Arc::new(adapter));
-                    }
-                    "imessage" => {
-                        let section = channel.imessage.as_ref().ok_or_else(|| {
-                            ServeError::Config(crate::config::ConfigError::Invalid(format!(
-                                "superagent.channels `{name}` (type imessage) requires an `imessage:` section"
-                            )))
-                        })?;
-                        // Fail-closed on the env-only bridge token (the
-                        // error names the variable); the token is never
-                        // logged and never in kian.yaml.
-                        let runtime = section
-                            .to_runtime(
-                                name,
-                                env_credential(kian_superagent::IMESSAGE_BRIDGE_TOKEN_ENV),
-                            )
-                            .map_err(ServeError::Config)?;
-                        let adapter = kian_superagent::ImessageChannel::new(name.clone(), runtime)
-                            .map_err(|e| {
-                                ServeError::Assembly(format!("imessage channel `{name}`: {e}"))
-                            })?;
-                        if section.voice {
-                            voice_channels.insert(name.clone());
-                        }
-                        imessage_channels.insert(name.clone(), Arc::new(adapter));
-                    }
-                    // Unknown types were rejected at parse time.
-                    _ => {}
-                }
-            }
-
-            // a webhook-**receiving** github channel configures the
-            // webhook receiver route — and a configured route without
-            // its env-only secret refuses to start (fail-closed, the
-            // secrets discipline: never a signature-less receiver,
-            // never a secret in kian.yaml). a poll-only channel
-            // (`webhook_receive: false`) mounts no receiver route and
-            // needs no secret — poll mode is beside the webhook
-            // surface, and a deployment that receives no webhooks
-            // mounts no signature-verifying route.
-            let webhook_fed = sa.channels.values().any(|channel| {
-                channel.channel_type == kian_superagent::GITHUB_CHANNEL_TYPE
-                    && channel
-                        .github
-                        .as_ref()
-                        .is_some_and(|section| section.webhook_receive)
-            });
-            if webhook_fed {
-                webhook_secret = Some(
-                    env_credential(crate::webhook::GITHUB_WEBHOOK_SECRET_ENV).ok_or_else(|| {
-                        ServeError::Assembly(format!(
-                            "superagent.channels declares a `type: github` channel (the \
-                                 POST /webhooks/github route is configured) but `{}` is \
-                                 absent/blank in the environment — webhook secrets never live \
-                                 in kian.yaml",
-                            crate::webhook::GITHUB_WEBHOOK_SECRET_ENV
-                        ))
-                    })?,
-                );
-            }
-
-            let mut capture_hub: Option<std::sync::Arc<crate::capture::CaptureHub>> = None;
-            if let Some(settings) = sa.harness.capture_settings() {
-                capture_hub = Some(
-                    crate::capture::CaptureHub::start(settings)
-                        .await
-                        .map_err(ServeError::Assembly)?,
-                );
-            }
-            let harness_mounts =
-                assemble_harness_mounts(sa, capture_hub.as_ref(), &hooks, harness_markers.clone())?;
-            plugins.register(SuperAgentPlugin {
-                router_enabled: !sa.router.is_disabled(),
-                router_binding: Arc::clone(&router_binding),
-                router_rotate_after_events: sa.router.rotate_after_events,
-                router_agent,
-                worker_agent,
-                vision_budget: sa
-                    .shaping
-                    .as_ref()
-                    .map(|shaping| shaping.vision_budget())
-                    .unwrap_or_default(),
-                max_request_bytes: config.request_byte_bounds(),
-                default_agent: config.agent_def(),
-                // (ADR-015): the worker template's and the default
-                // agent's permission tables ride their loops; the judge
-                // loops (router/watchdog) refuse a table at validation.
-                worker_permissions: config
-                    .named_agent(&sa.worker.agent)
-                    .map(|a| a.permissions.clone())
-                    .unwrap_or_default(),
-                default_permissions: config.agent.permissions.clone(),
-                router_session,
-                router_rearm: router_re_arm,
-                router_slot: sa.router.slot.clone(),
-                speculation: sa
-                    .router
-                    .speculation
-                    .as_ref()
-                    .map(|s| s.to_policy())
-                    .transpose()
-                    .map_err(ServeError::Config)?,
-                speak: sa.speak_policy().map_err(ServeError::Config)?,
-                im: sa.im_policy().map_err(ServeError::Config)?,
-                followup_ownership: sa.followup_ownership,
-                policy_version,
-                policy_notify_live: sa.policy.notify_live,
-                mandate: sa.mandate_policy(),
-                outbox: sa.outbox_config().map_err(ServeError::Config)?,
-                // (R15-C5): the delegation bounds; `None` (absent
-                // block) = feature off, byte-identical (M8, §8.1).
-                multiagent: multiagent_limits,
-                // (R17-C6, pin P4-1): the class-A key-emission
-                // switch (`superagent.board.gating`).
-                board_gating,
-                // (R17-C1): the roster; `None` (absent/empty) = the
-                // roster feature is off (pin P2-6).
-                roster,
-                // (R17-C3, pin P2-1 — wiring only): the per-entry
-                // resolved AgentDefs the per-assignee sides are built
-                // from (`named_agent_def`, never the default agent).
-                roster_agent_defs: roster_snapshot
-                    .as_ref()
-                    .map(|r| {
-                        r.entries
-                            .iter()
-                            .filter_map(|entry| {
-                                config
-                                    .named_agent_def(&entry.agent)
-                                    .map(|def| (entry.id.clone(), def))
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                // /ADR-013: the thread-key derivations (validated at
-                // parse; converted again here — one shape, both gates).
-                thread_keys: sa
-                    .intake
-                    .to_runtime(&sa.channels.keys().cloned().collect())
-                    .map_err(ServeError::Config)?,
-                selfdev_publish: config
-                    .selfdev
-                    .as_ref()
-                    .and_then(|selfdev| selfdev.publish.clone()),
-                max_iterations: config.drain.max_iterations,
-                policy: Arc::clone(&policy),
-                rules,
-                classes,
-                job_channels: sa.channels.clone(),
-                job_trigger_channels: sa
-                    .jobs
-                    .triggers
-                    .iter()
-                    .filter_map(|trigger| {
-                        let Some(kian_superagent::job::trigger::EventTriggerDef::Channel {
-                            channel,
-                            ..
-                        }) = trigger.event.as_ref()
-                        else {
-                            return None;
-                        };
-                        (trigger.kind.as_deref() == Some("event")).then(|| channel.clone())
-                    })
-                    .collect(),
-                shaping: sa
-                    .shaping
-                    .as_ref()
-                    .map(|shaping| shaping.to_runtime())
-                    .unwrap_or_default(),
-                untrusted_channels,
-                // (CONFIRMATION-MODEL §14d phase 3a) the answer
-                // surface's channels (validated fail-closed at load)
-                // plus the TTL its codes live under — empty = no
-                // interceptor, no tool, byte-identical prefix.
-                confirm_answers: crate::superagent::ConfirmAnswerMount {
-                    channels: sa.confirm_answer_channels().map_err(ServeError::Config)?,
-                    ttl_ms: config.confirmation.ttl_ms,
-                },
-                mock_channels,
-                lark_channels,
-                github_channels,
-                wechat_channels,
-                imessage_channels,
-                timer_channels,
-                watchdog,
-                worker_gate,
-                default_gate: config.agent.evidence_gate.clone(),
-                inbox: Arc::clone(&inbox),
-                has_remote,
-                async_tools: sa.async_tools,
-                recall: sa.recall.clone(),
-                harness_mounts,
-                event_store: store.clone(),
-                artifact_store: artifact_store.as_ref().map(Arc::clone),
-                media_edge,
-                voice_channels,
-            });
-            None // services resolve from the Ctx after activation
+            .await?
         } else {
+            None
+        };
+        if superagent_cfg.is_some() && bundle.is_none() {
+            return Err(ServeError::Assembly(
+                "the config declares the superagent: bundle but the extension host supplies no bundle assembly".into(),
+            ));
+        }
+        if superagent_cfg.is_none() {
             // built-in mode: exactly the loop plugin.
             plugins.register(ReActPlugin {
                 agent: config.agent_def(),
@@ -1131,37 +689,34 @@ impl Server {
                 },
                 gate: config.agent.evidence_gate.clone(),
             });
-            None
-        };
+        }
+        // ADR-107: the host may register an assembly plugin (a capability
+        // bundle's contribution) between the kernel's own registrations and
+        // activation. The kernel's host contributes none. The handle sees the
+        // same registry and store the in-tree assembly uses.
+        host.contribute(&mut crate::host::AssemblyContext {
+            config: &config,
+            ctx: &mut ctx,
+            plugins: &mut plugins,
+            store: &store,
+        })?;
         let plugin_disposer = plugins.activate(&mut ctx)?;
 
         // -- 3. driver resolution -----------------------------------------
-        let (mut driver, assembled_services): (Arc<ServeLoopDriver>, Option<AssembledServices>) =
-            if superagent_cfg
-                .as_ref()
-                .is_some_and(|sa| !sa.router.is_disabled())
-            {
-                let services = ctx.resolve::<SuperAgentServices>().ok_or_else(|| {
-                    ServeError::Assembly("superagent plugin did not register".into())
-                })?;
-                (
-                    Arc::new(ServeLoopDriver::SuperAgent(Arc::clone(&services.driver))),
-                    Some(AssembledServices::Super(services)),
-                )
-            } else if superagent_cfg.is_some() {
-                let services = ctx.resolve::<JobOnlyServices>().ok_or_else(|| {
-                    ServeError::Assembly("job-only plugin did not register".into())
-                })?;
-                (
-                    Arc::new(ServeLoopDriver::SuperAgent(Arc::clone(&services.driver))),
-                    Some(AssembledServices::JobOnly(services)),
-                )
-            } else {
-                let loop_ = ctx.resolve::<ReActLoop>().ok_or_else(|| {
-                    ServeError::Assembly("react-loop plugin did not register".into())
-                })?;
-                (Arc::new(ServeLoopDriver::Plain(loop_)), None)
-            };
+        let mut driver: Arc<ServeLoopDriver> = if let Some(b) = bundle.as_ref() {
+            Arc::new(ServeLoopDriver::Host(b.driver(&ctx)?))
+        } else if let Some(external) = host_loop {
+            // ADR-105: the host owns the drain; the engine keeps every
+            // semantic around it (fencing, end write, recovery).
+            Arc::new(ServeLoopDriver::External(Arc::new(
+                kian_orchestrator::ExtensionLoop::new(external),
+            )))
+        } else {
+            let loop_ = ctx
+                .resolve::<ReActLoop>()
+                .ok_or_else(|| ServeError::Assembly("react-loop plugin did not register".into()))?;
+            Arc::new(ServeLoopDriver::Plain(loop_))
+        };
         // The memory assembly (a `memory:` section): ordinary sessions
         // keep the exact plain-loop handle above — the router only
         // adds the dream side for streams carrying a dream request
@@ -1215,13 +770,15 @@ impl Server {
                 > = match driver.as_ref() {
                     ServeLoopDriver::Plain(plain) => Arc::clone(plain)
                         as Arc<dyn kian_core::seams::LoopDriver<Ctx = kian_orchestrator::DrainCtx>>,
-                    ServeLoopDriver::SuperAgent(superagent) => Arc::clone(superagent)
-                        as Arc<dyn kian_core::seams::LoopDriver<Ctx = kian_orchestrator::DrainCtx>>,
                     ServeLoopDriver::Memory(memory_driver) => {
                         // Already wrapped (a duplicate section cannot
                         // exist — validation refuses it): keep it.
                         memory_driver.plain().clone()
                     }
+                    ServeLoopDriver::External(external) => Arc::clone(external)
+                        as Arc<dyn kian_core::seams::LoopDriver<Ctx = kian_orchestrator::DrainCtx>>,
+                    ServeLoopDriver::Host(host_driver) => Arc::clone(host_driver)
+                        as Arc<dyn kian_core::seams::LoopDriver<Ctx = kian_orchestrator::DrainCtx>>,
                 };
                 let router = Arc::new(MemoryLoopDriver::new(inner, dream));
                 driver = Arc::new(ServeLoopDriver::Memory(router));
@@ -1229,7 +786,10 @@ impl Server {
             }
             None => None,
         };
-        let _ = superagent_services;
+        // ADR-105/ADR-108: erase the assembled variant into the one
+        // object-safe driver handle the engine names - the kernel never
+        // mentions a bundle-owned driver type in its engine handles.
+        let driver = crate::superagent::SharedLoopDriver::new(driver);
 
         // -- 4. engine ------------------------------------------------------
         let engine_config = EngineConfig {
@@ -1283,7 +843,7 @@ impl Server {
         let event_stream_enabled = config.api.event_stream.enabled;
         let engine = Engine::new_with_read_model_and_artifacts(
             store.clone(),
-            driver,
+            Arc::new(driver),
             engine_config,
             read_model,
             artifact_runtime,
@@ -1291,117 +851,40 @@ impl Server {
 
         // The bundle's inbox port learns the engine (the cycle
         // breaker closes here, before any wake can fire).
-        if let Some(services) = assembled_services.as_ref() {
-            let inbox = match services {
-                AssembledServices::Super(services) => &services.inbox,
-                AssembledServices::JobOnly(services) => &services.inbox,
-            };
-            if inbox.install(Arc::clone(&engine)).is_err() {
-                return Err(ServeError::Assembly(
-                    "engine inbox already installed".into(),
-                ));
-            }
+        if let Some(b) = bundle.as_ref() {
+            b.install_inbox(&ctx, Arc::clone(&engine))?;
         }
-        let superagent = match assembled_services.as_ref() {
-            Some(AssembledServices::Super(services)) => Some(Arc::clone(services)),
-            _ => None,
-        };
 
-        // The resolved cron schedules (CRON-MODEL §3). The load-time gate
-        // already validated the section, so resolution failing here can
-        // only mean a channel target moved: arming nothing is the
-        // fail-closed choice, and an empty set arms no timer at all.
-        // Job triggers lower into the same runtime vector (JOB-MODEL
-        // §7.1a): one scheduler, one cursor, one claim table. A job
-        // schedule is armed only when its catalog resolved with it — a
-        // firing with no mounted catalog could not admit a run, so arming
-        // it would only produce a failing tick.
-        let (cron_schedules, job_catalog): (
-            Vec<crate::config::CronRuntimeSchedule>,
-            Option<Arc<crate::job_config::JobCatalog>>,
-        ) = match superagent_cfg {
-            Some(sa) => {
-                let mut schedules = sa
-                    .cron
-                    .to_runtime(&sa.channels, chrono::Utc::now())
-                    .unwrap_or_default();
-                let taken: std::collections::BTreeSet<String> = schedules
-                    .iter()
-                    .map(|schedule| schedule.id.clone())
-                    .collect();
-                match sa.jobs.resolve(&sa.channels, &taken, chrono::Utc::now()) {
-                    Ok(resolved) => {
-                        schedules.extend(resolved.schedules);
-                        (schedules, Some(Arc::new(resolved.catalog)))
-                    }
-                    Err(_) => (schedules, None),
-                }
-            }
-            None => (Vec::new(), None),
-        };
-        // (JOB-MODEL §13.3) the alert port learns the catalogue it admits
-        // against. Without it a failed run is still recorded honestly; only
-        // the pushed alert is missing, never invented.
-        if let Some(catalog) = job_catalog.as_ref() {
-            match assembled_services.as_ref() {
-                Some(AssembledServices::Super(services)) => {
-                    services.job_alerts.install(Arc::clone(catalog));
-                }
-                Some(AssembledServices::JobOnly(services)) => {
-                    services.job_alerts.install(Arc::clone(catalog));
-                }
-                None => {}
-            }
-        }
-        let job_triggers = ctx
-            .resolve::<crate::job_runtime::JobTriggerAssembly>()
-            .and_then(|triggers| {
-                job_catalog
-                    .as_ref()
-                    .is_some_and(|catalog| triggers.install(Arc::clone(catalog)))
-                    .then_some(triggers)
-            });
-        let cron_max_concurrent = superagent_cfg
+        // ADR-113: the host-assembled bundle resolves the job catalog it owns
+        // (JOB-MODEL §7.1a). The cron scheduler, ticker included, is the
+        // bundle's too (ADR-115): the kernel owns no scheduling policy.
+        let bundle_fields = bundle
             .as_ref()
-            .map_or(crate::config::DEFAULT_CRON_GLOBAL_MAX_CONCURRENT, |sa| {
-                sa.cron.global_max_concurrent()
-            });
+            .map(|b| b.server_fields(&ctx))
+            .unwrap_or_default();
 
-        let session_bootstrap: Option<Arc<dyn kian_superagent::SessionBootstrap>> =
+        let session_bootstrap: Option<Arc<dyn kian_core::seams::SessionBootstrap>> =
             memory.as_ref().map(|memory| {
                 Arc::new(MemorySessionBootstrap {
                     memory: Arc::clone(memory),
                     store: store.clone(),
                     engine: Arc::clone(&engine),
-                }) as Arc<dyn kian_superagent::SessionBootstrap>
+                }) as Arc<dyn kian_core::seams::SessionBootstrap>
             });
         // ADR-040 phase 2: the runtime rotation planner. Armed only when
         // the superagent Router sets `rotate_after_events`; it holds the
         // boot profile (cloned per rotation), the memory-index seam, the
         // mounted residency inbox and the shared live-resident binding.
-        let resident_rotation = match (superagent.as_ref(), superagent_cfg) {
-            (Some(services), Some(sa)) => match sa.router.rotate_after_events {
-                Some(threshold) => {
-                    let pinned = kian_core::model::SessionId(
-                        uuid::Uuid::parse_str(&sa.router.session_id).map_err(|_| {
-                            ServeError::Assembly("router session id is not a uuid".into())
-                        })?,
-                    );
-                    Some(Arc::new(crate::rotation::RuntimeRotation::new(
-                        pinned,
-                        Arc::clone(&services.router_binding),
-                        threshold,
-                        config.drain.heartbeat_interval_ms.clamp(1_000, 60_000),
-                        services.profile.clone(),
-                        session_bootstrap.clone(),
-                        Arc::clone(&services.router_inbox),
-                        memory_redactor.clone(),
-                    )))
-                }
-                None => None,
-            },
-            _ => None,
+        let resident_rotation = match bundle.as_ref() {
+            Some(b) => b.resident_rotation(&ctx, session_bootstrap.as_ref())?,
+            None => None,
         };
+        // ADR-113: a host-assembled bundle supplies the Server fields it owns.
+        let (webhook_secret, webhook_limits, child_timeout_plan) = (
+            bundle_fields.webhook_secret.clone(),
+            bundle_fields.webhook_limits.clone(),
+            bundle_fields.child_timeout.clone(),
+        );
         let default_budgets = config.agent_def().budgets;
         let job_price_book = config.price_book().map_err(ServeError::Config)?;
         let job_price_book = job_price_book.has_prices().then_some(job_price_book);
@@ -1413,7 +896,7 @@ impl Server {
             sse_poll_ms: config.sse.poll_interval_ms,
             recovery_tick_ms: config.drain.heartbeat_interval_ms,
             pg_pool: pg_pool.clone(),
-            superagent: None,
+            bundle: None,
             memory,
             session_bootstrap,
             webhook_secret,
@@ -1427,10 +910,6 @@ impl Server {
             // above; the §8/§9 sidecar runtime mounts on it after the
             // inbox rebuild).
             hooks,
-            cron_schedules,
-            cron_max_concurrent,
-            job_catalog,
-            job_triggers,
             // The child inactivity plan is armed only when the
             // superagent bundle configures `superagent.multiagent`
             // limits — C5's config surface feeds this via
@@ -1468,12 +947,8 @@ impl Server {
         let sessions = server.engine.startup_rebuild().await?;
         tracing::info!(sessions, "startup inbox rebuild complete");
         crate::superagent::record_rebuild_done(&startup_order);
-        if let Some(triggers) = server.job_triggers.as_ref() {
-            triggers
-                .coordinator()
-                .initialize()
-                .await
-                .map_err(ServeError::Assembly)?;
+        if let Some(bundle) = bundle.as_ref() {
+            bundle.initialize(&ctx).await?;
         }
 
         // -- 5.5 sidecars mount (PLUGIN-SPEC §13.1): strictly after the
@@ -1488,33 +963,22 @@ impl Server {
 
         // -- 6. superagent services start (registry → subscriptions →
         //       watchdog → router bootstrap), strictly AFTER the rebuild.
-        let superagent = match assembled_services {
-            Some(AssembledServices::Super(services)) => Some(
-                crate::superagent::start_services(
-                    services,
-                    Arc::clone(&server.engine),
-                    server.store.clone(),
-                    Arc::clone(&startup_order),
-                    server.session_bootstrap.clone(),
-                    boot_rotation,
-                )
-                .await
-                .map_err(ServeError::Assembly)?,
-            ),
-            Some(AssembledServices::JobOnly(services)) => {
-                crate::superagent::start_job_services(
-                    services,
-                    server.store.clone(),
-                    server.session_bootstrap.clone(),
-                )
-                .await
-                .map_err(ServeError::Assembly)?;
-                None
-            }
-            None => None,
+        let runtime: Option<Arc<dyn BundleRuntime>> = if let Some(b) = bundle.take() {
+            b.start(
+                &ctx,
+                crate::bundle::BundleStartInput {
+                    engine: &server.engine,
+                    store: &server.store,
+                    startup_order: &startup_order,
+                    session_bootstrap: server.session_bootstrap.as_ref(),
+                },
+            )
+            .await?
+        } else {
+            None
         };
         let mut server = server;
-        server.superagent = superagent.map(Arc::new);
+        server.bundle = runtime;
 
         Ok(server)
     }
@@ -1529,12 +993,34 @@ impl Server {
             .clone()
     }
 
-    /// The super-agent runtime handle (present iff a `superagent:`
+    /// The assembled bundle handle (present iff a `superagent:`
     /// section assembled this server). Embedders and the e2e tests
     /// reach the mock channels (delivery capture) through this — the
-    /// same handle the ops plane's `mock_channel_send` uses.
-    pub fn superagent_runtime(&self) -> Option<&Arc<SuperAgentRuntime>> {
-        self.superagent.as_ref()
+    /// same handle the ops plane's `mock_channel_send` uses. The trait
+    /// names no bundle type; [`BundleRuntime::as_any`] recovers the
+    /// concrete one for a caller that owns it.
+    pub fn bundle_runtime(&self) -> Option<&Arc<dyn BundleRuntime>> {
+        self.bundle.as_ref()
+    }
+
+    /// Whether the assembled server armed the read-model views maintenance
+    /// plan (READ-MODEL section 6/9): present iff views are enabled.
+    pub fn views_maintenance_armed(&self) -> bool {
+        self.views_maintenance.is_some()
+    }
+
+    /// The board switch carried by the armed views plan; None when the plan is
+    /// absent (views off). READ-MODEL section 7.1: board publication needs both.
+    pub fn views_plan_board_enabled(&self) -> Option<bool> {
+        self.views_maintenance
+            .as_ref()
+            .map(|plan| plan.board_enabled)
+    }
+
+    /// Whether the assembled server armed the child-inactivity ticker (R15 C6):
+    /// present iff the config carries multiagent limits.
+    pub fn child_inactivity_ticker_armed(&self) -> bool {
+        self.child_timeout_maintenance.is_some()
     }
 
     /// The HTTP router for this server. The control-plane handlers see
@@ -1785,130 +1271,6 @@ impl Server {
                     }
                 }
             });
-        }
-        if let Some(assembly) = self.job_triggers.clone()
-            && assembly.coordinator().mounted()
-        {
-            let coordinator = Arc::clone(assembly.coordinator());
-            tokio::spawn(async move {
-                let mut ticker = tokio::time::interval(std::time::Duration::from_millis(
-                    kian_superagent::job::trigger::JOB_TRIGGER_TICK_MS,
-                ));
-                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                loop {
-                    ticker.tick().await;
-                    let report = coordinator.pass().await;
-                    tracing::debug!(
-                        audits = report.audits.len(),
-                        "job trigger coordinator pass complete"
-                    );
-                }
-            });
-        }
-        // Cron ticker (CRON-MODEL §5.2): the declared `superagent.cron`
-        // schedules are decided here. Due-ness, the catch-up policy and the
-        // coalesce window are `cron_tick::tick_once`'s business, not this
-        // loop's; the loop owns only the cadence, the panic guard and the
-        // event emission. Armed only when at least one schedule resolved.
-        if !self.cron_schedules.is_empty() {
-            let schedules = self.cron_schedules.clone();
-            // The ticker gets its own thread: `cron_tick::tick_once` is
-            // synchronous and the store is async, so the durable adapter
-            // blocks on the serve runtime's handle from an OS thread instead
-            // of stalling a runtime worker.
-            let store = crate::cron_engine::DurableCronTickStore::new(
-                self.store.clone(),
-                tokio::runtime::Handle::current(),
-                schedules.clone(),
-            );
-            let mut turn = EngineTurn::new(
-                Arc::clone(&self.engine),
-                tokio::runtime::Handle::current(),
-                self.session_bootstrap.clone(),
-            )
-            .with_store(self.store.clone());
-            // ADR-060: the planner is armed only with the defer: section;
-            // without it an immediate firing keeps its exact old bytes.
-            if let Some(defer) = self.defer.as_ref() {
-                turn = turn.with_deferral(defer.calendar.clone());
-            }
-            let turn: Arc<dyn crate::cron_engine::ResidentTurn> = Arc::new(turn);
-            let mut resident_dispatch = crate::cron_engine::ResidentDispatcher::new(turn);
-            if let Some(catalog) = self.job_catalog.clone() {
-                resident_dispatch = resident_dispatch.with_jobs(catalog);
-            }
-            let resident: Arc<dyn crate::cron_tick::CronDispatcher + Send + Sync> =
-                Arc::new(resident_dispatch);
-            // Selection rule: a schedule that declares `worktree:` is
-            // dispatched to the worktree-backed arm; every other schedule goes
-            // to the resident engine.
-            let mut selection = crate::cron_engine::ScheduleDispatcher::resident(resident)
-                .with_async_worktree(self.cron_max_concurrent);
-            for (schedule_id, (repo, policy)) in crate::config::cron_worktree_plans(&schedules) {
-                selection = selection.with_schedule_worktree(
-                    schedule_id,
-                    Arc::new(
-                        crate::cron_worktree::WorktreeDispatcher::new(repo).with_policy(policy),
-                    ),
-                );
-            }
-            let dispatcher = Arc::new(selection);
-            let started = std::thread::Builder::new()
-                .name("kian-cron".to_string())
-                .spawn(move || {
-                    loop {
-                        let now = chrono::Utc::now();
-                        // One schedule at a time, each under its own panic
-                        // guard: a malformed declaration cannot kill the
-                        // ticker for the others.
-                        for schedule in &schedules {
-                            let outcome =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    crate::cron_engine::tick_and_dispatch_classified(
-                                        now,
-                                        std::slice::from_ref(schedule),
-                                        &store,
-                                        &*dispatcher,
-                                    )
-                                }));
-                            match outcome {
-                                Ok((report, extra)) => {
-                                    for event in extra
-                                        .into_iter()
-                                        .chain(crate::cron_tick::report_events(&report, now))
-                                    {
-                                        eprintln!("{event}");
-                                    }
-                                    // Resident firings accepted above settle
-                                    // asynchronously: record the terminal end
-                                    // the target session reached (CRON-MODEL
-                                    // §9.1). Throttled inside the adapter; a
-                                    // no-op for the worktree arm.
-                                    let _ = crate::cron_tick::CronTickStore::settle_from_target(
-                                        &store, schedule,
-                                    );
-                                }
-                                Err(_) => {
-                                    eprintln!(
-                                        "{}",
-                                        serde_json::json!({
-                                            "event": "cron/failed",
-                                            "at": now.to_rfc3339(),
-                                            "schedule_id": schedule.id,
-                                            "error": "tick panicked",
-                                        })
-                                    );
-                                }
-                            }
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(
-                            crate::cron_tick::TICK_INTERVAL_MS,
-                        ));
-                    }
-                });
-            if let Err(error) = started {
-                tracing::warn!(%error, "cron ticker could not start");
-            }
         }
         // Child inactivity bound (MULTIAGENT-MODEL §5.3:587, plan pin
         // P5): a ticker whose each beat walks the root→child stream
@@ -2225,7 +1587,7 @@ impl Server {
 async fn inject_memory_index_with(
     memory: Option<&Arc<MemoryAssembly>>,
     store: &EventStore,
-    engine: &Arc<Engine<ServeLoopDriver>>,
+    engine: &Arc<Engine<crate::superagent::SharedLoopDriver>>,
     session: SessionId,
     fresh_only: bool,
 ) {
@@ -2341,14 +1703,14 @@ async fn inject_memory_index_with(
 }
 
 /// ADR-038: the assembly's implementation of the bundle's
-/// [`kian_superagent::SessionBootstrap`] seam.
+/// [`kian_core::seams::SessionBootstrap`] seam.
 struct MemorySessionBootstrap {
     memory: Arc<MemoryAssembly>,
     store: EventStore,
-    engine: Arc<Engine<ServeLoopDriver>>,
+    engine: Arc<Engine<crate::superagent::SharedLoopDriver>>,
 }
 
-impl kian_superagent::SessionBootstrap for MemorySessionBootstrap {
+impl kian_core::seams::SessionBootstrap for MemorySessionBootstrap {
     fn bootstrap(
         &self,
         session: SessionId,
@@ -2728,26 +2090,25 @@ impl ControlPlane for Server {
         let store = self.store.clone();
         let price_book = self.job_price_book.clone();
         Box::pin(async move {
-            crate::job_cli::job_status::read_status(&store, &run, price_book.as_ref())
+            crate::job_status::read_status(&store, &run, price_book.as_ref())
                 .await
                 .map(|read| read.envelope_json())
                 .map_err(|error| match error {
-                    crate::job_cli::job_status::JobStatusReadError::InvalidParams => {
+                    crate::job_status::JobStatusReadError::InvalidParams => {
                         JobStatusError::InvalidParams
                     }
-                    crate::job_cli::job_status::JobStatusReadError::Unknown { run } => {
+                    crate::job_status::JobStatusReadError::Unknown { run } => {
                         JobStatusError::Unknown { run }
                     }
-                    crate::job_cli::job_status::JobStatusReadError::Archived { run } => {
+                    crate::job_status::JobStatusReadError::Archived { run } => {
                         JobStatusError::Archived { run }
                     }
-                    crate::job_cli::job_status::JobStatusReadError::InvalidMarker {
-                        run,
-                        detail,
-                    } => JobStatusError::Internal(format!(
-                        "run {run}: invalid frozen job marker: {detail}"
-                    )),
-                    crate::job_cli::job_status::JobStatusReadError::Internal(detail) => {
+                    crate::job_status::JobStatusReadError::InvalidMarker { run, detail } => {
+                        JobStatusError::Internal(format!(
+                            "run {run}: invalid frozen job marker: {detail}"
+                        ))
+                    }
+                    crate::job_status::JobStatusReadError::Internal(detail) => {
                         JobStatusError::Internal(detail)
                     }
                 })
@@ -2927,37 +2288,32 @@ impl OpsPlane for Server {
         payload: serde_json::Value,
     ) -> BoxFuture<'_, Result<MockSendReceipt, OpsError>> {
         Box::pin(async move {
-            // Demo/ injection: one event onto a configured mock
-            // channel; the subscription engine does the rest. Only the
-            // superagent assembly carries channels — anything else is
-            // an honest error, never a silent no-op.
-            let runtime = self.superagent.as_ref().ok_or_else(|| {
+            // Demo injection: one event onto a configured mock channel;
+            // the subscription engine does the rest. Only an assembled
+            // bundle carries channels - anything else is an honest
+            // error, never a silent no-op.
+            let runtime = self.bundle.as_ref().ok_or_else(|| {
                 OpsError::Internal(
                     "mock_channel_send requires the superagent assembly \
                      (no `superagent:` section in kian.yaml)"
                         .into(),
                 )
             })?;
-            let mock = runtime.mock_channel(&channel).ok_or_else(|| {
-                OpsError::Internal(format!(
-                    "channel `{channel}` is not a configured mock channel (configured: {})",
-                    runtime
-                        .channels
-                        .keys()
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ))
-            })?;
-            let event = mock.inject(topic.as_deref(), payload);
+            let injected = runtime
+                .inject_mock(&channel, topic.as_deref(), payload)
+                .ok_or_else(|| {
+                    OpsError::Internal(format!(
+                        "channel `{channel}` is not a configured mock channel (configured: {})",
+                        runtime.mock_channels().join(", ")
+                    ))
+                })?;
             Ok(MockSendReceipt {
-                event_id: event.event_id.clone(),
-                channel,
-                topic,
+                event_id: injected.event_id,
+                channel: injected.channel,
+                topic: injected.topic,
             })
         })
     }
-
     fn memory_dream(
         &self,
         session: SessionId,
@@ -3214,17 +2570,14 @@ impl WebhookPlane for Server {
             // (started after the inbox rebuild) do the admitting. This
             // implementation only routes between the two — it touches
             // no execution surface itself.
-            let Some(runtime) = self.superagent.as_ref() else {
+            let Some(runtime) = self.bundle.as_ref() else {
                 return Err(WebhookError(
                     "github webhook delivered but the superagent assembly is not running".into(),
                 ));
             };
-            let Some(channel) = runtime.github_channels.values().next() else {
-                return Err(WebhookError(
-                    "github webhook delivered but no github channel is configured".into(),
-                ));
-            };
-            Ok(channel.ingest_delivery(&event_type, &delivery_id, &body))
+            runtime
+                .ingest_github(&event_type, &delivery_id, &body)
+                .map_err(WebhookError)
         })
     }
 }
@@ -3247,7 +2600,7 @@ async fn health_handler() -> (axum::http::StatusCode, axum::Json<serde_json::Val
         axum::http::StatusCode::OK,
         axum::Json(serde_json::json!({
             "ok": true,
-            "version": env!("CARGO_PKG_VERSION"),
+            "version": crate::VERSION,
         })),
     )
 }
@@ -3331,8 +2684,8 @@ async fn metrics_handler(
             Err(e) => serde_json::json!({"error": e.to_string()}),
         }
     };
-    let superagent = match &server.superagent {
-        Some(runtime) => runtime.metrics_report(&server.store).await,
+    let superagent = match &server.bundle {
+        Some(runtime) => runtime.metrics_fragment(&server.store).await,
         None => serde_json::Value::Null,
     };
     let jobs = job_metrics::report(&server.store).await;
@@ -3362,310 +2715,4 @@ async fn metrics_handler(
         })),
     )
         .into_response()
-}
-
-/// (ADR-049) Builds every declared harness once: the bridge drivers (adapter + approval policy +
-/// budget + capture source) and the dsh driver, plus the per-template/per-entry choices and the
-/// per-spawn markers. The sides share these Arc mounts.
-fn assemble_harness_mounts(
-    sa: &crate::config::SuperAgentConfig,
-    capture_hub: Option<&std::sync::Arc<crate::capture::CaptureHub>>,
-    hooks: &kian_plugin::hooks::HookBus,
-    markers: crate::superagent::BridgeMarkers,
-) -> Result<crate::superagent::HarnessMounts, ServeError> {
-    use crate::config::HarnessKey;
-    let capture_base = capture_hub.map(|hub| hub.base_url());
-    let mut bridges: std::collections::BTreeMap<
-        HarnessKey,
-        std::sync::Arc<kian_harness::BridgeDriver>,
-    > = std::collections::BTreeMap::new();
-    for mount in sa.harness.bridge_mounts().map_err(ServeError::Config)? {
-        let (key, factory, labels): (
-            HarnessKey,
-            std::sync::Arc<dyn kian_harness::SessionFactory>,
-            kian_harness::MapLabels,
-        ) = match mount.kind {
-            crate::config::BridgeKind::Claude(mut config) => {
-                config.capture_base = capture_base.clone();
-                let labels = kian_harness::MapLabels {
-                    slot: "main".to_owned(),
-                    provider: "claude-code".to_owned(),
-                    model: config
-                        .model
-                        .clone()
-                        .unwrap_or_else(|| "harness-default".to_owned()),
-                };
-                (
-                    HarnessKey::Claude,
-                    std::sync::Arc::new(kian_claude::ClaudeAdapter::new(config)),
-                    labels,
-                )
-            }
-            crate::config::BridgeKind::Codex(mut config) => {
-                config.capture_base = capture_base.clone();
-                let labels = kian_harness::MapLabels {
-                    slot: "main".to_owned(),
-                    provider: "codex".to_owned(),
-                    model: config
-                        .model
-                        .clone()
-                        .unwrap_or_else(|| "harness-default".to_owned()),
-                };
-                (
-                    HarnessKey::Codex,
-                    std::sync::Arc::new(kian_codex::CodexAdapter::new(config)),
-                    labels,
-                )
-            }
-        };
-        let mut driver = kian_harness::BridgeDriver::new(
-            factory,
-            kian_harness::BridgeDriverConfig {
-                policy: mount.policy,
-                max_steps: mount.max_steps,
-                labels,
-                step_timeout_ms: mount.step_timeout_ms,
-            },
-        )
-        .with_tool_pre_port(std::sync::Arc::new(crate::harness_hooks::BusToolPre::new(
-            hooks.clone(),
-        )) as std::sync::Arc<dyn kian_harness::ToolPrePort>);
-        if let Some(hub) = capture_hub {
-            driver =
-                driver
-                    .with_capture_source(std::sync::Arc::clone(hub)
-                        as std::sync::Arc<dyn kian_harness::CaptureSource>);
-        }
-        bridges.insert(key, std::sync::Arc::new(driver));
-    }
-    let dsh = sa
-        .harness
-        .dsh
-        .as_ref()
-        .map(DshHarnessConfig::to_runtime)
-        .transpose()?
-        .map(|config| std::sync::Arc::new(kian_dsh::DshDriver::new(config)));
-    let worker = sa.worker_harness_key().map_err(ServeError::Config)?;
-    let per_agent = sa.per_agent_harness();
-    let assignees = if per_agent {
-        sa.roster_harness_keys().map_err(ServeError::Config)?
-    } else {
-        sa.roster
-            .iter()
-            .map(|entry| (entry.id.clone(), HarnessKey::Kian))
-            .collect()
-    };
-    Ok(crate::superagent::HarnessMounts {
-        bridges,
-        dsh,
-        worker,
-        assignees,
-        markers,
-        per_agent,
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    //! The feature-off gate for the child inactivity ticker (R15 C6,
-    //! acceptance `feature_off_arms_no_ticker`): no `superagent:` (or
-    //! no multiagent limits) ⇒ no ticker plan ⇒ [`Server::serve`]'s
-    //! spawn block is inside `if let Some(plan)` and arms no timer
-    //! task, admits no interrupt, and reads no stream — the plan field
-    //! is the ticker's only arm input.
-
-    use uuid::Uuid;
-
-    use super::Server;
-
-    fn temp_dir(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("kian-server-c6-{tag}-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    /// A minimal bootable config (the archive_e2e base shape — the
-    /// provider points at a dead localhost port; no server is ever
-    /// contacted) with `extra` appended. No `superagent:` section.
-    fn write_config(
-        dir: &std::path::Path,
-        sqlite: &std::path::Path,
-        extra: &str,
-    ) -> std::path::PathBuf {
-        let yaml = format!(
-            r#"listen: "127.0.0.1:0"
-storage:
-  sqlite: "{}"
-agent:
-  id: arch-agent
-  model_slots:
-    main:
-      provider: mock
-      model: mock-model
-providers:
-  mock:
-    base_url: "http://127.0.0.1:9"
-    api_key_env: KIAN_E2E_UNUSED
-drain:
-  max_iterations: 8
-recovery:
-  budget:
-    tokens: 16
-    wall_clock_ms: 300000
-    retry_cost_tokens: 1
-  rules:
-    - class: unknown
-      action: fail
-{extra}
-"#,
-            sqlite.display(),
-        );
-        let path = dir.join("kian.yaml");
-        std::fs::write(&path, yaml).expect("write kian.yaml");
-        path
-    }
-
-    #[tokio::test]
-    async fn feature_off_arms_no_ticker() {
-        // The provider's api_key_env must merely exist (assembly is
-        // fail-closed on missing credentials; no server is contacted).
-        // SAFETY: process-global test env, set before any parallel
-        // assertion can read it; archive_e2e uses the same variable.
-        unsafe { std::env::set_var("KIAN_E2E_UNUSED", "unused") };
-        let dir = temp_dir("feature-off");
-        let sqlite = dir.join("kian.sqlite");
-        let config = write_config(&dir, &sqlite, "");
-        let (server, _cfg) = Server::from_config_file(&config).await.expect("assemble");
-
-        // No superagent (and no multiagent limits): the plan is the
-        // spawn block's only input, so serve() arms no timer task —
-        // no interrupt, no store access.
-        assert!(
-            server.child_timeout_maintenance.is_none(),
-            "feature-off must arm no child inactivity ticker"
-        );
-    }
-
-    /// A bootable super-agent config (dead localhost providers, the
-    /// `superagent_serve.rs` base shape) with `superagent_extra`
-    /// appended inside the `superagent:` section and `read_model_extra`
-    /// appended at the top level.
-    fn write_superagent_config(
-        dir: &std::path::Path,
-        superagent_extra: &str,
-        read_model_extra: &str,
-    ) -> std::path::PathBuf {
-        let sqlite = dir.join("kian.sqlite");
-        let yaml = format!(
-            r#"listen: "127.0.0.1:0"
-storage:
-  sqlite: "{sqlite}"
-agent:
-  id: default
-  model_slots:
-    main:
-      provider: mock
-      model: mock-model
-agents:
-  router:
-    id: router
-    version: 3
-    model_slots:
-      router:
-        provider: mock
-        model: mock-router
-    tools: ["spawn_worker", "reply", "deliver_structured"]
-  worker:
-    id: worker
-    version: 7
-    model_slots:
-      main:
-        provider: mock
-        model: mock-worker
-    tools: ["fs_read", "fs_write", "exec"]
-superagent:
-  router:
-    session_id: "11111111-2222-3333-4444-555555555555"
-    agent: router
-    slot: router
-  worker:
-    agent: worker
-  subscriptions:
-    - channel: mock-im
-      match: always
-      route: router
-  channels:
-    mock-im:
-      type: mock-im
-{superagent_extra}{read_model_extra}providers:
-  mock:
-    base_url: "http://127.0.0.1:9"
-    api_key_env: KIAN_E2E_UNUSED
-plugins: ["openai-compat", "local-tools", "superagent"]
-drain:
-  max_iterations: 8
-recovery:
-  budget:
-    tokens: 16
-    wall_clock_ms: 300000
-    retry_cost_tokens: 1
-  rules:
-    - class: unknown
-      action: fail
-"#,
-            sqlite = sqlite.display(),
-            superagent_extra = superagent_extra,
-            read_model_extra = read_model_extra,
-        );
-        let path = dir.join("kian.yaml");
-        std::fs::write(&path, yaml).expect("write kian.yaml");
-        path
-    }
-
-    /// R17 C4 acceptance `board_on_with_views_off_publishes_nothing`
-    /// (pin P3-1, §7.1:741-742): BOTH switches are required. With
-    /// `read_model.views.enabled: false` the whole maintenance plan is
-    /// absent — no ticker exists, so nothing (the four views or the
-    /// task board) can be published, however the board block is set.
-    #[tokio::test]
-    async fn board_on_with_views_off_arms_no_view_publication() {
-        unsafe { std::env::set_var("KIAN_E2E_UNUSED", "unused") };
-        let dir = temp_dir("board-views-off");
-        let config = write_superagent_config(
-            &dir,
-            "  board:\n    enabled: true\n",
-            "read_model:\n  views:\n    enabled: false\n",
-        );
-        let (server, _cfg) = Server::from_config_file(&config).await.expect("assemble");
-        assert!(
-            server.views_maintenance.is_none(),
-            "views off ⇒ no maintenance ticker at all ⇒ nothing publishes"
-        );
-    }
-
-    /// The composition the other way (R17 C4, pin P3-1): views on +
-    /// board on ⇒ the plan carries `board_enabled: true`; board off
-    /// (the absent-block default) ⇒ the plan still exists for the four
-    /// views with `board_enabled: false`.
-    #[tokio::test]
-    async fn board_switch_composes_into_the_views_plan() {
-        unsafe { std::env::set_var("KIAN_E2E_UNUSED", "unused") };
-        let dir = temp_dir("board-on");
-        let config = write_superagent_config(&dir, "  board:\n    enabled: true\n", "");
-        let (server, _cfg) = Server::from_config_file(&config).await.expect("assemble");
-        let plan = server.views_maintenance.as_ref().expect("views on ⇒ plan");
-        assert!(plan.board_enabled, "board on + views on ⇒ board_enabled");
-
-        let dir = temp_dir("board-default");
-        let config = write_superagent_config(&dir, "", "");
-        let (server, _cfg) = Server::from_config_file(&config).await.expect("assemble");
-        let plan = server
-            .views_maintenance
-            .as_ref()
-            .expect("views on ⇒ plan even with the board off");
-        assert!(
-            !plan.board_enabled,
-            "absent board block (the default) ⇒ board off, four views only"
-        );
-    }
 }

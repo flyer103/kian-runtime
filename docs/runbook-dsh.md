@@ -6,6 +6,8 @@ the exact commands to re-run. The bridge contract itself is fixed by
 [ADR-010](../design/decisions/ADR-010-dsh-session-mapping.md) and DESIGN §16; this
 runbook is operational only.
 
+The bridge crates and their suites live in the `kian-ext` workspace (ADR-122): `kian-ext-harness`, `kian-ext-dsh`, hosted by `kian-ext-host`. Commands and paths below run from a `kian-ext` checkout; the kernel compiles in no adapter and refuses a `superagent.harness.*` declaration with no host driver.
+
 ## What the live leg needs
 
 | Requirement | Value used / expected | How to check (values never printed) |
@@ -23,13 +25,13 @@ runbook is operational only.
 
 | Suite | Needs dsh? | Asserts |
 |---|---|---|
-| `cargo test -p kian-dsh --tests` — `tests/live.rs` | **yes** (one real `dsh --profile sdk` child) | Drives the real child through the `DshDriver`; whatever the peer does, the outcome must be honest — `Settled`/`Stopped`/`SoftFailed` carry the real reason; the test panics only on a missing/dishonest outcome (constraint 7). |
-| `cargo test -p kian-dsh --tests` — `tests/live.rs` (`KIAN_DSH_PEER`, ) | **yes** (peer + real model round trip) | The live positive: spawns `contrib/dsh-v0-peer/dsh-v0-peer.mjs`, drives one real input through peer → dsh → DeepSeek. On `Settled` with a model response it requires the full mapped chain (`input/admitted`, `turn/start`, `step/request`, `assistant/message`, `turn/end`); a genuine model failure must surface as the honest `turn/end outcome=error`; on `SoftFailed` the peer's ready handshake must at least be proven (never a vacuous skip). |
-| `cargo test -p kian-dsh --tests` — `tests/driver_bridge.rs`, unit tests | no (scripted fixture peer) | Spawn/steer/complete bridge flow, interrupt → cancelled step, child crash → `interrupted` never `completed`, replay byte-parity, takeover continuation, foreign-logical-format refusal, narrow waist. |
-| `cargo test -p kian-cli --test dsh_bridge` | no (fixture peer behind `kian serve`) | The mounted bridge path end-to-end: worker template spawn/steer/complete, byte-identical replay of the finished stream, honest `interrupted` on child crash, kill -9 takeover continuing the same interaction. |
-| `cargo test -p kian-superagent --test dsh_conformance` | no (fixture peer) | Both mapping directions of the ADR-010 table, steer → synthetic-marked message, interrupt → cancelled attempt with no assistant message, the pre-flight request-bytes ordering rule, foreign-format refusal, unknown-kind honest error, byte-identical re-import replay. |
+| `cargo test -p kian-ext-dsh --tests` — `tests/live.rs` | **yes** (one real `dsh --profile sdk` child) | Drives the real child through the `DshDriver`; whatever the peer does, the outcome must be honest — `Settled`/`Stopped`/`SoftFailed` carry the real reason; the test panics only on a missing/dishonest outcome (constraint 7). |
+| `cargo test -p kian-ext-dsh --tests` — `tests/live.rs` (`KIAN_DSH_PEER`, ) | **yes** (peer + real model round trip) | The live positive: spawns `contrib/dsh-v0-peer/dsh-v0-peer.mjs`, drives one real input through peer → dsh → DeepSeek. On `Settled` with a model response it requires the full mapped chain (`input/admitted`, `turn/start`, `step/request`, `assistant/message`, `turn/end`); a genuine model failure must surface as the honest `turn/end outcome=error`; on `SoftFailed` the peer's ready handshake must at least be proven (never a vacuous skip). |
+| `cargo test -p kian-ext-dsh --tests` — `tests/driver_bridge.rs`, unit tests | no (scripted fixture peer) | Spawn/steer/complete bridge flow, interrupt → cancelled step, child crash → `interrupted` never `completed`, replay byte-parity, takeover continuation, foreign-logical-format refusal, narrow waist. |
+| mounted `kian serve` bridge path | no (fixture peer behind `kian serve`) | Moved with the adapters (ADR-122): the mounted end-to-end path is no longer a `kian` integration test. The `kian-ext` driver suite covers spawn/steer/complete, byte-identical replay, honest `interrupted` on child crash and kill -9 takeover at the driver level; the mounted leg is currently **not run in either repository**. |
+| ADR-010 mapping conformance | no (fixture peer) | Formerly `kian-superagent --test dsh_conformance`; coverage now sits in the `kian-ext-dsh` driver suite and mapping unit tests. The pre-flight request-bytes ordering rule, foreign-format refusal, unknown-kind honest error and byte-identical re-import replay are asserted there; the standalone conformance suite was not ported (ADR-122, unverified item). |
 
-The two fixture-based suites are green in default CI with zero Node/dsh present; running
+The fixture-based suites are green in the `kian-ext` workspace default CI with zero Node/dsh present; running
 them with `KIAN_DSH_BIN` set additionally proves the env gate does not disturb them.
 
 ## Commands
@@ -41,7 +43,7 @@ source <(grep '^DEEPSEEK_API_KEY=' ~/.hermes/.env | sed 's/^/export /')   # expo
 NO_PROXY=127.0.0.1,localhost \
 KIAN_DSH_BIN="$PWD/contrib/dsh-v0-peer/dsh-v0-peer.mjs" KIAN_DSH_PEER=1 \
 DSH_PEER_SESSION="kian-live-$(date +%s)" \
-cargo test -p kian-dsh --test live -- --nocapture
+cargo test -p kian-ext-dsh --test live -- --nocapture
 ```
 
 (`$PWD` matters: the test binary's cwd is the crate dir, so a relative
@@ -62,16 +64,16 @@ The raw-dsh smoke against stock `dsh` (still the honest negative — stock
 dsh speaks JSON-RPC, not contract v0):
 
 ```bash
-KIAN_DSH_BIN=/Users/you/.hermes/node/bin/dsh NO_PROXY=127.0.0.1,localhost cargo test -p kian-dsh --test live -- --nocapture
+KIAN_DSH_BIN=/Users/you/.hermes/node/bin/dsh NO_PROXY=127.0.0.1,localhost cargo test -p kian-ext-dsh --test live -- --nocapture
 ```
 
 The full bridge surface with the gate present:
 
 ```bash
 KIAN_DSH_BIN=/Users/you/.hermes/node/bin/dsh NO_PROXY=127.0.0.1,localhost \
-  cargo test -p kian-dsh --tests && \
+  cargo test -p kian-ext-dsh --tests && \
 KIAN_DSH_BIN=/Users/you/.hermes/node/bin/dsh NO_PROXY=127.0.0.1,localhost \
-  cargo test -p kian-cli --test dsh_bridge && \
+  cargo test -p kian-bin --test dsh_bridge && \
 KIAN_DSH_BIN=/Users/you/.hermes/node/bin/dsh NO_PROXY=127.0.0.1,localhost \
   cargo test -p kian-superagent --test dsh_conformance
 ```
@@ -80,7 +82,7 @@ And with the gate absent (the CI default — everything must still be green, wit
 live smoke skipping, never failing):
 
 ```bash
-env -u KIAN_DSH_BIN cargo test -p kian-dsh --tests
+env -u KIAN_DSH_BIN cargo test -p kian-ext-dsh --tests
 ```
 
 ## Current live status (2026-11-02)
@@ -90,7 +92,7 @@ is the contract-v0 peer the earlier run identified as the missing
 ecosystem half. Verified live twice in a row against real dsh 0.2.1-rc.5 +
 `deepseek-chat` with a real `DEEPSEEK_API_KEY`:
 
-- `cargo test -p kian-dsh --test live` with
+- `cargo test -p kian-ext-dsh --test live` with
   `KIAN_DSH_BIN=$PWD/contrib/dsh-v0-peer/dsh-v0-peer.mjs KIAN_DSH_PEER=1`:
   **2 passed** —
   - `live_dsh_smoke_env_gated`: `TurnDone → Settled` through the peer (the
@@ -130,7 +132,7 @@ deterministic regression tests):**
    (sqlite) and the two `pg_*` tests in
    `crates/kian-store/tests/postgres.rs` (run live against PG 17 during
    the earlier run: 12/12 green).
-2. **Idle-boundary wake-loss deadlock (`kian-dsh` driver).** At a safe
+2. **Idle-boundary wake-loss deadlock (`kian-ext-dsh` driver).** At a safe
    boundary with nothing eligible, the driver blocked indefinitely on
    the peer's next line; a peer blocked on `expect steer` says nothing,
    and a lost/folded wake (allowed by constraint 6) left the episode
@@ -140,12 +142,12 @@ deterministic regression tests):**
    stays unbounded (the provider call is in flight, like the built-in
    loop's). Regression:
    `late_eligible_input_still_lands_at_the_idle_boundary`
-   (`crates/kian-dsh/tests/driver_bridge.rs`), RED on the old code
+   (`kian-ext-dsh/tests/driver_bridge.rs`), RED on the old code
    (15 s deadlock), GREEN after.
 
 **Executed against real dsh 0.2.1-rc.5** (`KIAN_DSH_BIN` set):
 
-- `kian-dsh` all tests: **8+7+1+1 passed** (the driver suite gained the
+- `kian-ext-dsh` all tests: **8+7+1+1 passed** (the driver suite gained the
   late-input regression), including the live smoke —
   outcome `SoftFailed { reason: "peer never sent ready within 30s" }`, an **honest
   failure at the protocol boundary, not a fabricated completion**. This is the

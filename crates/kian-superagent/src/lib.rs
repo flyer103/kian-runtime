@@ -36,7 +36,7 @@
 //!   ADR-013 draft): config-owned canonical thread keys derived from
 //!   provenance/payload fields (`<channel>:<group>#<key>` — after
 //!   derivation the key *is* a topic; the rule matcher is unchanged),
-//!   stream-derived source read positions (lark message-id offsets;
+//!   stream-derived source read positions (message-id offsets;
 //!   GitHub REST `since` timestamps) with an honest idempotent
 //!   re-poll bound where no cursor derives, and the neighbors-block
 //!   surface that carries the key as context — correlation never
@@ -44,10 +44,6 @@
 //!   ADR-012)
 //! - [`mock`] — `MockChannel`: the production-quality in-memory channel
 //!   (the IM stand-in and the framework's reference implementation)
-//! - [`lark`] — `LarkChannel`: the first *real* channel adapter,
-//!   over the Feishu/Lark open APIs — chat-history poll receive (the
-//!   adapter-side, webhook-free ingestion), IM send, env-gated
-//!   credentials filled by assembly
 //! - [`github`] — `GitHubChannel`: the second *real* channel adapter
 //!   , the "group-chat message + CI events" family —
 //!   webhook-shaped receive (delivery id = the idempotency key;
@@ -107,13 +103,10 @@ pub mod binding;
 pub mod bootstrap;
 pub mod delivery;
 pub mod directory;
-pub mod dsh;
 pub mod github;
-pub mod imessage;
 pub mod inbox;
 pub mod intake;
 pub mod job;
-pub mod lark;
 pub mod metrics;
 pub mod mock;
 pub mod multiagent;
@@ -135,7 +128,6 @@ pub mod timeout;
 pub mod timer;
 pub mod toolpack;
 pub mod watchdog;
-pub mod wechat;
 pub mod worker;
 
 pub use audit::{
@@ -145,10 +137,6 @@ pub use audit::{
 pub use binding::ResidentBinding;
 pub use bootstrap::SessionBootstrap;
 pub use directory::{MemberState, MemberView, WorkerDirectoryError, WorkerDirectoryPort};
-pub use dsh::{
-    BRIDGE_CONTRACT_VERSION, ContractError, ControlFrame, DshEvent, DshMapper, MapCtx, Mapped,
-    PeerFrame, PeerSession, SUPPORTED_LOGICAL_FORMAT, control_line, parse_peer_frame,
-};
 pub use github::{
     API_VERSION, DEFAULT_API_BASE as GITHUB_DEFAULT_API_BASE, GITHUB_CHANNEL_TYPE, GitHubChannel,
     GitHubConfig, GitHubError, POLL_SINCE_FIELD, PollConfig, PollKind,
@@ -156,23 +144,11 @@ pub use github::{
     poll_author_is_human, poll_comment_body, poll_event_id, poll_issue_body, poll_item_since,
     poll_items_to_events, poll_thread_key_rule, rfc3339_ms,
 };
-pub use imessage::{
-    BRIDGE_TOKEN_ENV as IMESSAGE_BRIDGE_TOKEN_ENV,
-    DEFAULT_POLL_TIMEOUT as IMESSAGE_DEFAULT_POLL_TIMEOUT, ECHO_RING_CAPACITY,
-    IMESSAGE_CHANNEL_TYPE, ImessageAttachments, ImessageChannel, ImessageConfig, ImessageDrop,
-    ImessageError, ImessageService, SEND_SPLIT_CHARS as IMESSAGE_SEND_SPLIT_CHARS,
-    SUBSCRIBER_CAPACITY as IMESSAGE_SUBSCRIBER_CAPACITY, delivery_client_id, is_http_base,
-    map_message as imessage_map_message, message_to_event as imessage_message_to_event,
-    split_text as imessage_split_text,
-};
 pub use inbox::{AdmitReceipt, InboxWriteError, InboxWriter};
 pub use intake::{
     GROUP_FIELD, ReadPosition, SourceCursor, THREAD_KEY_FIELD, ThreadKey, ThreadKeyRule,
-    ThreadKeySet, derive_thread_key, neighbors_with_thread_key, read_position,
-};
-pub use lark::{
-    DEFAULT_API_BASE, DEFAULT_POLL_INTERVAL, LARK_CHANNEL_TYPE, LarkChannel, LarkConfig, LarkError,
-    SUBSCRIBER_CAPACITY, payload_message_cursor,
+    ThreadKeySet, derive_thread_key, neighbors_with_thread_key, payload_message_cursor,
+    read_position,
 };
 pub use metrics::{
     ManualTurnClock, ROUTER_BATCH_BUCKETS, RouterMetrics, RouterTurnRecorder, SpeakMetrics,
@@ -256,11 +232,6 @@ pub use watchdog::{
     ESCALATE_TOOL, INTERVENE_TOOL, LIST_THREADS_TOOL, READ_PROGRESS_TOOL, WATCHDOG_BOOTSTRAP_KEY,
     WATCHDOG_PROMPT_TEMPLATE, WATCHDOG_TOOLS, WatchdogProfile, WatchdogPrompt, WatchdogTools,
     watchdog_template,
-};
-pub use wechat::{
-    DEFAULT_API_BASE as WECHAT_DEFAULT_API_BASE, SEND_SPLIT_CHARS,
-    SUBSCRIBER_CAPACITY as WECHAT_SUBSCRIBER_CAPACITY, WECHAT_CHANNEL_TYPE, WechatChannel,
-    WechatConfig, WechatError, message_to_event, split_text,
 };
 pub use worker::{
     BindingAdmissionPort, BoundThread, BusyOwner, Delegation, DelegationPair, EXEC_WORKER_KEY,

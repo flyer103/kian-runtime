@@ -7,12 +7,11 @@
 //! is under test). Runs with `NO_PROXY=127.0.0.1,localhost` (AGENTS.md
 //! gotcha).
 
-mod common;
-
 use common::{force_no_proxy, spawn_mock_provider, temp_dir};
 use kian_core::events::{Event, EventKind, SCHEMA_VERSION};
 use kian_core::model::{Epoch, InputRow, SessionId};
 use kian_store::{AppendGuard, EventStore};
+use kian_testkit as common;
 use serde_json::{Value, json};
 
 /// Appends one event at the session's current head.

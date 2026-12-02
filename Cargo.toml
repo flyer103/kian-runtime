@@ -12,15 +12,11 @@ members = [
     "crates/kian-plugin",
     "crates/kian-superagent",
     "crates/kian-sdk",
-    "crates/kian-dsh",
-    "crates/kian-harness",
-    "crates/kian-claude",
-    "crates/kian-codex",
+    "crates/kian-abi",
     "crates/kian-cron",
-    "crates/kian-web",
-    "crates/kian-media",
     "crates/kian-cli",
-    "crates/kian-imessage-bridge",
+    "crates/kian-bin",
+    "crates/kian-testkit",
     "crates/kiand",
 ]
 
@@ -41,7 +37,6 @@ tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "postgres"] }
-rusqlite = { version = "0.32", default-features = false }
 axum = "0.8"
 tower = { version = "0.5", features = ["util"] }
 reqwest = { version = "0.12", default-features = false, features = [
@@ -87,20 +82,16 @@ kian-plugin = { version = "0.5.0", path = "crates/kian-plugin" }
 kian-superagent = { version = "0.5.0", path = "crates/kian-superagent" }
 # Wire-only SDK: its own pinned version, never a kian dependency inside.
 kian-sdk = { version = "0.5.0", path = "crates/kian-sdk" }
-# the dsh bridge — depends on kian-core only (narrow waist).
-kian-dsh = { version = "0.5.0", path = "crates/kian-dsh" }
-kian-harness = { version = "0.5.0", path = "crates/kian-harness" }
-kian-claude = { version = "0.5.0", path = "crates/kian-claude" }
-kian-codex = { version = "0.5.0", path = "crates/kian-codex" }
 # the cron scheduling core (CRON-MODEL §2, §5) — pure: no I/O, no clock.
 kian-cron = { version = "0.5.0", path = "crates/kian-cron" }
-# the client-side web tools bundle (ADR-057): DeepSeek Search/Fetch as
-# audited ToolProvider tools, never a core capability.
-kian-web = { version = "0.5.0", path = "crates/kian-web" }
 # the client-side media tools bundle (ADR-061): OCR / ASR / TTS as
 # audited ToolProvider tools over the artifact store, never a core capability.
-kian-media = { version = "0.5.0", path = "crates/kian-media" }
 kian-cli = { version = "0.5.0", path = "crates/kian-cli" }
+# the in-tree super-agent bundle assembly (the reference bundle), out of the
+# kernel assembly crate: the kernel binary links it, an out-of-tree host links
+# an equivalent.
+# shared e2e fixtures (mock provider + config writer); publish = false.
+kian-testkit = { version = "0.5.0", path = "crates/kian-testkit" }
 kiand = { version = "0.5.0", path = "crates/kiand" }
 [profile.release]
 lto = "thin"

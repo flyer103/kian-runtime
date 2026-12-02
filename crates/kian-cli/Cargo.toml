@@ -33,11 +33,6 @@ kian-superagent.workspace = true
 # the memory bundle (round 8): the dream prompt, parser and DreamDriver
 # the `memory:` section assembles.
 kian-memory.workspace = true
-# the harness bridges (worker template, config-gated; HARNESS-BRIDGE).
-kian-dsh.workspace = true
-kian-harness.workspace = true
-kian-claude.workspace = true
-kian-codex.workspace = true
 kian-exec.workspace = true
 # the cron scheduling core (CRON-MODEL §2): `superagent.cron`
 # declarations parse their expressions and timezones through it.
@@ -47,11 +42,8 @@ chrono.workspace = true
 # aware (ADR-053): wall-clock windows, never a fixed UTC offset.
 chrono-tz.workspace = true
 kian-sdk.workspace = true
-# the client-side web tools bundle (ADR-057): config-gated web_search/web_fetch.
-kian-web.workspace = true
 # the client-side media tools bundle (ADR-061): config-gated image_ocr /
 # audio_transcribe / speech_synthesize over the artifact store.
-kian-media.workspace = true
 # webhook receiver: HMAC-SHA256 over the raw body (sha2 already
 # pinned in the workspace).
 sha2.workspace = true
@@ -61,6 +53,7 @@ hmac.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+kian-testkit = { path = "../kian-testkit" }
 uuid.workspace = true
 # the channel-edge media processor (ADR-062) speaks the ADR-061 HTTP
 # contract; its tests drive a real mock server, like the media crate's.
@@ -75,7 +68,3 @@ criterion = { version = "0.5", features = ["async_tokio"] }
 [[bench]]
 name = "read_path"
 harness = false
-
-[[bin]]
-name = "kian"
-path = "src/main.rs"

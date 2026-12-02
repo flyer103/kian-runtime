@@ -6,8 +6,11 @@
 > config and CLI surfaces, the receive allowlist, dedupe, the cursor bound, and the degradation
 > table. It defines **no** new event kind, **no** new server surface and **no** core concept.
 >
-> Status: **normative** (contract landed with the adapter by ADR-018). The
-> adapter lives in `kian-superagent`, the config/CLI half in `kian-cli`; both are held to this
+> Status: **normative** (contract landed with the adapter by ADR-018; the transport moved out of
+> tree by ADR-102). The adapter lives in `kian-ext-wechat` and the config/CLI half in the
+> out-of-tree extension host (`kian-ext-host`), both in the `kian-ext` workspace; the kernel keeps
+> the seam, admission/dedupe, the `channel/delivered` receipt, the outbox and routing
+> ([ADR-102](decisions/ADR-102-wechat-transport-out-of-tree.md)). Both are held to this
 > contract. Rationale: [ADR-018](decisions/ADR-018-wechat-ilink-channel.md).
 >
 > **Best-effort by contract.** The protocol below is reverse-documented from Tencent's
@@ -27,16 +30,16 @@
 | Product scope and status | `../docs/SPEC.md` §2/§5 |
 
 This channel adds **no inbound HTTP surface**: every iLink call is an outbound request from the
-`kian serve` process (a long-poll receive loop and one-shot sends). There is no public callback
+`kian-ext-host serve` process (a long-poll receive loop and one-shot sends). There is no public callback
 URL, no new route on the serve router, no new RPC method, no new metrics key required by this
 contract (the adapter emits the bundle's ordinary channel audit lines), and no new event kind: one
 inbound message becomes one admitted input exactly as any other channel's event does.
 
 ```mermaid
 graph LR
-  WX[WeChat app] -->|operator scans the QR| LOGIN["kian wechat login"]
+  WX[WeChat app] -->|operator scans the QR| LOGIN["kian-ext-host wechat login"]
   LOGIN -->|atomic 0600 write| CRED[(credential file)]
-  CRED -.->|read at startup, mtime watch| A[wechat adapter<br/>kian-superagent]
+  CRED -.->|read at startup, mtime watch| A[wechat adapter<br/>kian-ext-wechat]
   WX -->|"POST /ilink/bot/getupdates<br/>(long-poll ~35 s)"| A
   A -->|ChannelEvent| ADMIT[Admit: one durable inbox row]
   ADMIT --> DRAIN[drain: Router / Worker]
@@ -57,7 +60,7 @@ graph LR
   does **not** persist it (§10).
 - **Allowlist** — the `topics` table of the channel config: a `from_user_id` key is the only way a
   sender's message becomes a `ChannelEvent`.
-- **Credential file** — the local JSON file written by `kian wechat login`; the only place the bot
+- **Credential file** — the local JSON file written by `kian-ext-host wechat login`; the only place the bot
   token lives (§6).
 
 ## 2. Protocol mapping (frozen facts, verified 2026-11-07)
@@ -223,7 +226,7 @@ change (§15).
 ### 5.1 The reply-token state file (ADR-026)
 
 - **Path**: `wechat.context_state_file`, default `<credentials_file>.context-state.json`; mode
-  `0600` (parent `0700`), atomic temp+rename. `kian wechat login` never writes it.
+  `0600` (parent `0700`), atomic temp+rename. `kian-ext-host wechat login` never writes it.
 - **Schema**: `{"version":1,"tokens":{"<from_user_id>":{"token":"<context_token>",
   "updated_at_unix_ms":<u64>}}}`. Only senders the `topics` allowlist admitted are cached.
 - **Lifecycle**: an admitted inbound updates the in-memory map first, then writes the file on a
@@ -236,7 +239,7 @@ change (§15).
 
 ## 6. Credential file
 
-`kian wechat login` writes one JSON file (mode `0600`, atomic: temp file in the same directory +
+`kian-ext-host wechat login` writes one JSON file (mode `0600`, atomic: temp file in the same directory +
 rename) at the configured `credentials_file` path:
 
 ```json
@@ -253,14 +256,14 @@ rename) at the configured `credentials_file` path:
 - **Location** is an explicit config path (`credentials_file`), required for a configured channel.
   Never inside `kian.yaml`, never in git, never in the repo working tree by default (the README
   example uses `./.state/`, a path the operator gitignores). A relative `credentials_file` resolves
-  against the process working directory — run `kian serve` and `kian wechat login` from the same
+  against the process working directory — run `kian-ext-host serve` and `kian-ext-host wechat login` from the same
   directory, or use an absolute path. A parent directory created by the write is mode `0700`.
 - **Never an environment variable.** This is the one deliberate deviation from the
   static-secret/env-only rule: the token is *issued* by a QR flow and *rotates* by re-login, so a
   deployment-time env var would be stale by construction. The deviation, its blast radius and its
   costs are recorded in [ADR-018](decisions/ADR-018-wechat-ilink-channel.md).
-- **Lifecycle**: login writes the file → `kian serve` reads it at startup (missing/unreadable/
-  malformed ⇒ fail-closed startup error naming `kian wechat login`) → the adapter watches the
+- **Lifecycle**: login writes the file → `kian-ext-host serve` reads it at startup (missing/unreadable/
+  malformed ⇒ fail-closed startup error naming `kian-ext-host wechat login`) → the adapter watches the
   file's mtime (cheap, ≤5 s cadence) → a change re-reads and adopts the new token **without a
   restart** → a malformed replacement keeps the channel paused (fail-closed) with an audit line.
 - **Output discipline**: login prints `account_id`/`user_id`; it never prints the token. The
@@ -288,10 +291,10 @@ Validation (all fail-closed at startup, each naming the offending key):
 
 | Rule | Behavior |
 |---|---|
-| `KNOWN_CHANNEL_TYPES` | `wechat` is a known type; `type: wechat` without the `wechat:` section refuses |
+| `KNOWN_CHANNEL_TYPES` | the kernel no longer lists `wechat` among its in-tree types ([ADR-102](decisions/ADR-102-wechat-transport-out-of-tree.md)); the extension host recognizes `wechat`, and `type: wechat` without the `wechat:` section refuses |
 | single channel | at most one `type: wechat` per config (mirrors the single-`github` rule) |
 | `topics` | required and non-empty; each key is a `from_user_id`, each value a routing topic |
-| `credentials_file` | required; missing/unreadable/malformed file refuses startup naming `kian wechat login` |
+| `credentials_file` | required; missing/unreadable/malformed file refuses startup naming `kian-ext-host wechat login` |
 | `api_base` | defaults to `https://ilinkai.weixin.qq.com`; must be an `http(s)://` URL with a non-empty host — `https` in production; plain `http://` is accepted deliberately so local mock-iLink tests and deployments work |
 | `poll_timeout_ms` | optional; defaults above the server's ~35 s hold |
 | `context_state_file` | optional; default derived beside the credential file; must not equal `credentials_file`; blank explicit value refuses |
@@ -307,8 +310,12 @@ template discipline as every other template change.
 ## 8. CLI contract
 
 ```
-kian wechat login [--config <path>] [--channel <name>] [--json]
+kian-ext-host wechat login [--config <path>] [--channel <name>] [--json]
 ```
+
+The command ships with the out-of-tree transport, not with the kernel binary: `kian` has no
+`wechat` subcommand ([ADR-102](decisions/ADR-102-wechat-transport-out-of-tree.md)). The flags,
+state machine, exit codes and output contract below are unchanged.
 
 - Runs the QR flow: fetch the QR (`get_bot_qrcode`), print `qrcode_img_content` as the URL to open
   in WeChat, then long-poll `get_qrcode_status`.
@@ -372,14 +379,14 @@ kian wechat login [--config <path>] [--channel <name>] [--json]
 
 | Condition | Detection | Behavior | Blast radius |
 |---|---|---|---|
-| Stale bot token | `errcode == -14` | Pause **all** iLink requests for 1 h (mirroring the official client), audit line, sends return `Unavailable` naming `kian wechat login`; poll the credential file's mtime (≤5 s) and resume on change | this channel only |
+| Stale bot token | `errcode == -14` | Pause **all** iLink requests for 1 h (mirroring the official client), audit line, sends return `Unavailable` naming `kian-ext-host wechat login`; poll the credential file's mtime (≤5 s) and resume on change | this channel only |
 | Missing/malformed/expired reply-token state | startup / load | empty state (one warn); sends without a token stay honestly `Unavailable` until a new inbound; a stale token follows the `-14` row | this channel only |
 | Reply-token state write failure | atomic write | warn line, in-memory token still serves the reply; never blocks admission | this channel only |
 | Client-side long-poll timeout | client timeout at `poll_timeout_ms` | Normal and expected (the server holds the request): return an empty batch and re-poll; no backoff, no audit noise above debug. Applies to the `getupdates` receive poll **and** the `get_qrcode_status` login long-poll alike — a timed-out status poll is treated as `wait` and re-polled, never a fatal login error | this channel only |
 | `ret != 0` / other `errcode` | response fields | Backoff 2 s doubling to a 30 s cap, audit line with the code, retry the same request | this channel only |
 | Empty model response / policy rejection | upstream | not this contract — the loop's honesty rules apply; a rejected send never becomes a `channel/delivered` | sessions unchanged |
 | Missing `context_token` for a target | adapter cache lookup | `Unavailable` with the explicit "proactive push unsupported" reason (§5) | that send |
-| Credential file missing/invalid at startup | config validation | fail-closed startup error naming `kian wechat login` | whole serve process refuses (configured capability) |
+| Credential file missing/invalid at startup | config validation | fail-closed startup error naming `kian-ext-host wechat login` | whole serve process refuses (configured capability) |
 | Credential file replaced while paused | mtime change | re-read; a valid token resumes the loop, a malformed one keeps the pause + audit | this channel only |
 | Slow subscriber | bounded mpsc full | non-blocking drop + audit line (the mock/lark discipline: never block the poll loop) | that subscriber's copy |
 | Protocol break (shape/status change) | parse failures, unknown statuses | audit + backoff, nothing admitted, nothing synthesized; sessions and other channels keep running | this channel only |
@@ -410,8 +417,9 @@ adapter's `ChannelEvent` payload in that shape; nothing else on this channel cha
 
 ## 13. Acceptance
 
-**L1 — default-green, no network** (against a scripted mock iLink server, the lark adapter's test
-shape): login state machine (`wait` → `scaned_but_redirect` → `confirmed`, plus `expired` and
+**L1 — default-green, no network** (against a scripted mock iLink server): the adapter-level
+legs now live with the out-of-tree crate (`kian-ext-wechat/tests/wechat_channel.rs`), the host boot
+legs with the host (`kian-ext-host/tests/wechat_cli.rs`): login state machine (`wait` → `scaned_but_redirect` → `confirmed`, plus `expired` and
 `need_verifycode`); the `ChannelEvent` mapping table row by row including the lossless uint64
 `message_id`; the drop rules of §3 (bot message, non-text, unknown sender, missing id); dedupe
 (ring + durable idempotency); `-14` → paused + `Unavailable` + resume after an mtime change; the
@@ -421,7 +429,8 @@ character split; `ret != 0` → `DeliveryFailed`; transport timeout → `Timeout
 state file: write/load, TTL filtering, malformed/missing/old-version → empty, 0600 mode, and a
 rebuilt channel sending with the persisted token.
 
-**L2 — real `Server` + sqlite + mock iLink**: one inbound message → exactly one admission; a
+**L2 — real `Server` + sqlite + mock iLink, assembled by the extension host
+(`kian-ext-host/tests/wechat_cli.rs`)**: one inbound message → exactly one admission; a
 restart replay of the same `message_id` → still exactly one; a channel failure (paused channel,
 failed send) leaves the session's state and stream untouched; the token never appears in any log
 line, config file or fixture; the reply-token state file survives a channel rebuild and enables a

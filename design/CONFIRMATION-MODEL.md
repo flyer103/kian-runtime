@@ -648,6 +648,10 @@ superagent:
 
 - **Fail-closed boot.** A channel name that no mounted adapter provides, or a non-empty list naming a
   channel whose config is not an IM channel, refuses boot. Absent is off, never "all channels".
+  The in-tree answer-capable set stays closed (`mock-im`); an extension-claimed channel may answer
+  only when the host declares it through `ChannelContribution.answer_types`
+  ([ADR-100](decisions/ADR-100-extension-channels.md),
+  [ADR-103](decisions/ADR-103-imessage-transport-out-of-tree.md)).
 - **`ignore` and an answer are contradictory.** A channel listed here must not carry an admission
   class of `ignore` (boot error): the answer intercept sits *before* the class fast path, so the two
   would disagree about what the channel means. Resolving this at boot keeps the runtime rule simple —

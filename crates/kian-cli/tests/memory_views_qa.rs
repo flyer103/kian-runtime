@@ -13,8 +13,7 @@
 //! 6. Data framing ......... qa_both_views_lead_with_the_data_not_instructions_frame
 //! 7. No fork of truth ..... qa_real_drain_notes_and_a_deleting_event_change_the_view
 
-mod common;
-
+use kian_testkit as common;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

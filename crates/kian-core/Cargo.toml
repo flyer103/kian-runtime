@@ -16,3 +16,6 @@ serde_json.workspace = true
 uuid.workspace = true
 thiserror.workspace = true
 futures.workspace = true
+# The hook contract's digest helper (`kian_core::hook::wire`): one sha2 edge
+# in the narrow waist so no call site grows its own.
+sha2.workspace = true

@@ -43,7 +43,7 @@ canonical shape lives in EVENT-MODEL and this file links to it.
 |---|---|
 | Weight updates, in-context learning | Not context the runtime can persist; ADR-016 |
 | `compact` / compaction | Already owned by EVENT-MODEL §4.3; compression is not memory |
-| Harness-side memory (dsh auto-memory, `MEMORY.md`, Claude Code files) | Harness owns interaction and its own files; the kian-dsh mapping is ADR-010 |
+| Harness-side memory (dsh auto-memory, `MEMORY.md`, Claude Code files) | Harness owns interaction and its own files; the out-of-tree kian-ext-dsh mapping is ADR-010 |
 | A vector database or file folder as the author of memory | Forbidden: the event stream is the sole truth (constraint 1) |
 | In-session memory writing (a `memory_write` tool mid-turn) | Deferred to a later phase; see §12 |
 | Cross-agent shared memory | Deferred; see §11 |

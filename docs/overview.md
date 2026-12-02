@@ -93,7 +93,7 @@ graph TB
         U([Developer / SRE])
         CLI([kian CLI])
         SDK([kian-sdk client])
-        IM([IM / Lark])
+        IM([IM: Lark · WeChat · iMessage])
         GH([GitHub webhook])
     end
     subgraph Server["kian serve (control plane + execution)"]
@@ -129,7 +129,7 @@ mutates projections directly. After a crash, replay rebuilds every in-memory str
 
 ## 4. Crate map
 
-Twenty-one crates, one responsibility each. Dependency direction is the crate form of the iron rule:
+Seventeen crates, one responsibility each. Dependency direction is the crate form of the iron rule:
 `kian-orchestrator` depends only on core + store + seam traits, and no provider, channel or harness
 implementation ever enters its dependency tree.
 
@@ -154,15 +154,58 @@ long name list at `v0.1.0` buys.
 | `kian-exec` | KiandProto **server half**: connection manager, durable command queue with row leases, heartbeat watchdog |
 | `kian-superagent` | The super-agent *bundle*: Router/Worker templates, event subscriptions, channels, output policies, recall, watchdog v2 |
 | `kian-sdk` | Wire-only embedded client (frozen JSON-RPC + SSE surface, typed errors); depends on no kian crate |
-| `kian-dsh` | The dsh bridge: a `LoopDriver` that drives a `dsh` child over stdio and maps its events onto existing kinds; depends on `kian-core` only |
-| `kian-harness` | Shared external-harness skeleton: driver state machine, approval policy, fixtures and the capability types the three bridges share |
-| `kian-claude` | Claude Code adapter: `stream-json` child, `can_use_tool` approvals, interrupt |
-| `kian-codex` | Codex adapter: `app-server` JSON-RPC child, server-initiated approvals, interrupt |
-| `kian-web` | The client-side web tools bundle: `web_search`/`web_fetch` over the DeepSeek Search/Fetch HTTP APIs as an audited `ToolProvider` (ADR-057) |
-| `kian-media` | The client-side media tools bundle: `image_ocr`/`audio_transcribe`/`speech_synthesize` over the DeepSeek media HTTP APIs as an audited `ToolProvider`, with bytes through the artifact store (ADR-061) |
-| `kian-cli` | The `kian` binary: `serve` assembly, operator CLI (`inspect`/`replay`/`export`/`wake-now`/`usage-stats`/`cost`/`raise-budget`), the GitHub webhook receiver |
+| `kian-abi` | The out-of-tree extension contract: a facade re-exporting the narrow waist (`kian-core`, including the hook ports) and the frozen wire types (`kian-sdk`); an extension depends on this crate and nothing else, and the runtime never depends on an extension (ADR-097) |
+| `kian-bin` | The `kian` binary: the kernel composition root (`serve` + operator CLI) over the assembly library; the only target that defines `[[bin]] name = "kian"`, so every process-spawning suite locates it via `CARGO_BIN_EXE_kian` |
+| `kian-cli` | The assembly library: `serve` assembly, operator CLI (`inspect`/`replay`/`export`/`wake-now`/`usage-stats`/`cost`/`raise-budget`), the GitHub webhook receiver; shipped as a library so any composition root — this binary or an extension host — can link it |
+| `kian-testkit` | Test-only fixtures for the binary's integration suites: the scripted mock openai-compat provider, the `kian.yaml` writer and the `NO_PROXY` bootstrap; `publish = false`, never a product dependency |
 | `kiand` | The endpoint daemon binary (`kian-endpoint` + a thin main) |
-| `kian-imessage-bridge` | The macOS-side iMessage bridge: loopback HTTP over `imsg rpc` for the `type: imessage` channel |
+
+The harness bridges are out of tree too: `kian-ext-harness` (the shared skeleton), `kian-ext-claude`,
+`kian-ext-codex` and `kian-ext-dsh` live in the `kian-ext` workspace and are contributed through
+`ExtensionHost::harnesses` ([ADR-122](../design/decisions/ADR-122-harness-bridges-out-of-tree.md)); the
+kernel keeps the grammar, the selection, the assembly validation and the marker bytes.
+
+Out-of-tree capabilities live in a separate workspace: a capability crate depends on
+`kian-abi` and on no other kian crate, and an extension host — a binary that links this assembly and
+contributes to it before the tool slot is built — installs it
+([ADR-098](../design/decisions/ADR-098-extension-host-composition-root.md)). The first such
+workspace is `kian-ext`, which hosts the client-side web tools through `extensions: web:` and the
+Feishu/Lark, WeChat and iMessage channel transports plus the WeChat QR login and the iMessage
+preflight through `ExtensionHost::channels`
+([ADR-101](../design/decisions/ADR-101-lark-transport-out-of-tree.md),
+[ADR-102](../design/decisions/ADR-102-wechat-transport-out-of-tree.md),
+[ADR-103](../design/decisions/ADR-103-imessage-transport-out-of-tree.md)), and the client-side media
+tools through `ExtensionHost::media`
+([ADR-104](../design/decisions/ADR-104-media-tools-out-of-tree.md)); the
+`kian` binary mounts none of them.
+
+The reference bundle followed the same rule: `kian-bundle` (the `BundleHost` assembly, the
+cron and job policy loops, the conductor adapters, the publish tool and the bundle operator
+verbs) and its bootstrap fixtures (`kian-testkit`) live in `kian-ext`; `kian-ext-host` links
+them and publishes those verbs, while the in-tree `kian` binary compiles no bundle and refuses a
+`superagent:` config instead of assembling one
+([ADR-123](../design/decisions/ADR-123-reference-bundle-leaves-the-kernel-repo.md)).
+
+The super-agent policy library (`kian-superagent`) itself stays in this repository: it is not
+served by the kernel binary, but the frozen read planes and the port traits the kernel implements
+compile against it ([ADR-124](../design/decisions/ADR-124-superagent-policy-stays-in-the-kernel-repo.md)).
+
+An extension host can also contribute channel *transports*: a channel whose `type:` the kernel does
+not know is claimed at assembly over an opaque block, and the contributed adapter rides the same
+registry, subscription consumer, receipts and outbox as a built-in one, so transport code leaves
+the kernel while every channel semantic stays
+([ADR-100](../design/decisions/ADR-100-extension-channels.md)).
+
+The drain itself is host-extensible for the bundle's benefit: `ExtensionHost::loop_driver` returns an
+out-of-tree `ExtensionLoopDriver`, and the engine runs it through the object-safe `DrainAccess` port
+while keeping the claim, the fencing CAS, the single end write and the recovery outcome; a
+contribution and the `superagent:` bundle are refused together, and the kernel host contributes none
+([ADR-105](../design/decisions/ADR-105-out-of-tree-loop-drivers.md)).
+
+A component can also leave while linking nothing kian: the macOS iMessage bridge is a standalone
+daemon behind a loopback HTTP ABI, so it moved to the same workspace as
+`kian-ext-imessage-bridge` without a seam or a wire change; the ABI contract stays in this repo
+([ADR-099](../design/decisions/ADR-099-imessage-bridge-out-of-tree.md)).
 
 ## 5. What has been demonstrated
 
@@ -171,25 +214,24 @@ Status is recorded here. "Default-green" means it runs in
 
 | Capability | Status | One-line proof |
 |------------|--------|----------------|
-| Crash recovery: `kill -9` mid-drain, restart, no lost work | **done** — default-green | `crates/kian-cli/tests/chaos_recovery.rs`: six kill points (after admit, after claim, mid-provider-turn, mid-tool, before/after the end write) over repeated runs on the same sqlite — no lost work, no half-terminated session, monotone epochs; stale-epoch writes are rejected |
+| Crash recovery: `kill -9` mid-drain, restart, no lost work | **done** — default-green | `crates/kian-bin/tests/chaos_recovery.rs`: six kill points (after admit, after claim, mid-provider-turn, mid-tool, before/after the end write) over repeated runs on the same sqlite — no lost work, no half-terminated session, monotone epochs; stale-epoch writes are rejected |
 | Steer / interrupt semantics and honesty | **done** — default-green | `crates/kian-cli/tests/steer_interrupt.rs`: steer lands at the next safe boundary (no input inside an in-flight provider turn); interrupt settles on abort and resumes honestly (interrupt ≠ failed); idle/terminal interrupts are no-ops |
 | Cost projection: exact micro-currency from a config price book, peak/off-peak aware | **done** (phase 0, read-only) — default-green | `crates/kian-cli/tests/cost_projection.rs` + `crates/kian-cli/src/cost.rs` tests: a real store and a real `pricing:` book price two attempts at 38/77 micro-USD; unpriced models are counted, never priced at zero; no event carries a price (ADR-053) |
 | Session token budget: a pre-send gate, a resumable `awaiting_budget` park, durable raises | **done** (phase 1b) — default-green | `crates/kian-loop/src/integration_tests.rs` + `crates/kian-orchestrator/src/engine.rs` tests: a pinned budget below the estimate ends the session `awaiting_budget` with zero provider requests and no `step/request`; a `raise_budget` row resumes it to `completed`; an exact raise replay dedupes to one row; wall-clock raises do not gate; an unconfigured agent keeps the legacy stream (ADR-055) |
 | Context compaction: pressure- or overflow-triggered folds as audited maintenance turns, with a reserved budget share | **done** (phase 3) — default-green | `crates/kian-orchestrator/src/compaction.rs` tests (pure planner, keep-recent-turns fold, minimum reclaim, strictly-past disjoint ranges, pressure gate, overflow trigger) + `crates/kian-loop/src/integration_tests.rs`: a small declared window folds before the request and persists `purpose: "compact"` with `produced_by`, a provider overflow folds and retries the smaller request, the maintenance reserve parks an ordinary turn and a budget raise resumes it + `crates/kian-cli/src/cache_metrics.rs` and `cost.rs` tests: maintenance requests stay out of the turn prefix chain and are priced apart |
-| Off-peak deferred admissions: opt-in `defer: "off_peak"` on batch/cron admissions behind the durable `eligible_at` gate, no second scheduler | **done** (phase 4) — default-green | `crates/kian-cli/src/defer.rs` and `pricing.rs` tests: the planner finds the next off-peak minute, honors holidays and the wait bound; `crates/kian-orchestrator/src/engine.rs` tests: a future `eligible_at` row stays invisible until due and the sweep wakes it for exactly one `input/admitted`, the deferred cron envelope keeps the model context byte-identical; `crates/kian-cli/src/cron_engine.rs` tests: `defer: off_peak` plans through `deliver_at` and records the decision while the immediate payload stays byte-identical; `crates/kian-cli/src/api.rs` tests: the wire parameter/response and the steer refusal; `crates/kian-cli/src/config.rs` tests: defaults, boot refusals (short sweep, zero cap, all-peak calendar, missing section) and per-schedule resolution |
-| Client-side web tools: DeepSeek Search/Fetch as audited tool calls, pages spill by reference | **done** (phase 2b) — default-green | `crates/kian-web/src/lib.rs` tests (wiremock): the documented request bodies, config-derived defaults, honest/retryable provider errors, transport failure, out-of-contract arguments refused without a request, stable schema order; `crates/kian-cli/src/config.rs` tests: an absent `web:` block leaves the mounted tool list byte-identical |
-| Media tools and file ingest: OCR / speech-to-text / text-to-speech over the artifact store | **done** (phase 5a) — default-green | `crates/kian-media/src/lib.rs` (wiremock contract tests: argument validation, missing/oversize artifact refused before any request, 403/429/transport honesty, `speech_synthesize` stores the blob and returns its reference); `crates/kian-cli/src/config.rs` (media boot validation and tool mounting); `crates/kian-cli/src/artifacts.rs` (`artifacts put` ingest) |
-| Channel-edge media: inbound voice notes and photos become durable text context plus artifact references | **done** (phase 5b) — default-green | `crates/kian-cli/src/media_edge.rs` tests (wiremock): the envelope becomes artifact refs and transcripts with no base64 left, an audio item carries its language, a provider 5xx and an undecodable item become honest per-item errors while the event still proceeds, a payload without `media` is byte-identical and issues no request; `crates/kian-cli/src/superagent.rs` pump tests: with no edge every event routes exactly as before, with an edge it is prepared once before `handle_event` |
+| Off-peak deferred admissions: opt-in `defer: "off_peak"` on batch/cron admissions behind the durable `eligible_at` gate, no second scheduler | **done** (phase 4) — default-green | `crates/kian-cli/src/defer.rs` and `pricing.rs` tests: the planner finds the next off-peak minute, honors holidays and the wait bound; `crates/kian-orchestrator/src/engine.rs` tests: a future `eligible_at` row stays invisible until due and the sweep wakes it for exactly one `input/admitted`, the deferred cron envelope keeps the model context byte-identical; `kian-ext` `crates/kian-bundle/src/cron/engine.rs` tests: `defer: off_peak` plans through `deliver_at` and records the decision while the immediate payload stays byte-identical; `crates/kian-cli/src/api.rs` tests: the wire parameter/response and the steer refusal; `crates/kian-cli/src/config.rs` tests: defaults, boot refusals (short sweep, zero cap, all-peak calendar, missing section) and per-schedule resolution |
+| Media tools and file ingest: OCR / speech-to-text / text-to-speech over the artifact store | **done** (phase 5a; provider out of tree) — default-green | `crates/kian-ext-media/src/lib.rs` (wiremock contract tests: argument validation, missing/oversize artifact refused before any request, 403/429/transport honesty, `speech_synthesize` stores the blob and returns its reference) + the `kian-ext-host` tests (the block is host-parsed, a missing key refuses startup, an absent block contributes nothing); `crates/kian-cli/src/config.rs` (the block is opaque to the kernel); `crates/kian-cli/src/artifacts.rs` (`artifacts put` ingest) |
+| Channel-edge media: inbound voice notes and photos become durable text context plus artifact references | **done** (phase 5b) — default-green | `crates/kian-cli/src/media_edge.rs` tests (a scripted provider stub): the envelope becomes artifact refs and transcripts with no base64 left, an audio item carries its language, a provider 5xx and an undecodable item become honest per-item errors while the event still proceeds, a payload without `media` is byte-identical and issues no request; `crates/kian-cli/src/superagent.rs` pump tests: with no edge every event routes exactly as before, with an edge it is prepared once before `handle_event` |
 | Vision inputs: a vision-profile target receives artifact-backed images as dialect content parts | **done** (phase 5c) — default-green | `crates/kian-llm/src/plan.rs` tests (content parts only with a vision profile and attached images; V1 and image-free V2 bodies byte-identical; base64 vectors); `crates/kian-loop/src/integration_tests.rs` (a scripted provider receives the parts body, a missing blob yields the text envelope); `crates/kian-orchestrator/src/engine.rs` (`DrainCtx::artifact_bytes`) |
 | Tool results by reference — oversized results spill to a disposable content-addressed blob store, replay-safe previews, `artifact_read` windows | **done** (phase 2; retention ticker and export pinning in phase 3b) — default-green | `crates/kian-store/src/artifact.rs` tests (content-addressed put/get, id traversal rejection, retention+cap GC) + append-path tests in `crates/kian-orchestrator/src/engine.rs` (oversized success spills with a bounded preview, `is_error` never spills, absent config byte-identical, context identical after blob loss) + `crates/kian-cli/src/artifacts.rs` (window/clamp/missing-blob, referenced-id collection, pinning copies and missing-blob summary) + `crates/kian-cli/src/config.rs` (GC interval default and boot rejection) + the serve-side GC ticker in `crates/kian-cli/src/server.rs` |
-| Cache-byte stability | **done** — default-green | `crates/kian-cli/tests/cache_stability.rs`: consecutive requests share the byte prefix; only `compact` breaks it and counts under the `compact` cause; `unexpected_prefix_change` stays zero — exposed on `GET /metrics` and `kian cache-stats` |
-| Super-agent demo: IM request → Router judges → Worker completes → ≤300-unit reply + structured delivery | **done** — default-green | `crates/kian-cli/tests/superagent_demo.rs` (10 tests) plus the negative path where a gate-failed worker never reaches delivered |
-| BYOM: cloud loop + `kiand` execution + watchdog detects an offline endpoint | **done** — default-green | `crates/kian-cli/tests/byom_e2e.rs`: exec round-trip through the durable queue, kill -9 while queued → row parks honestly, watchdog health input within the documented bound, reconnect drains, timeout is an honest error |
-| Harness integration: dsh interaction unchanged, made durable | **demonstrated — fixture-proven; live leg green via the contract-v0 peer** | `crates/kian-dsh/tests/driver_bridge.rs` + `crates/kian-superagent/tests/dsh_conformance.rs` (every mapping row, replay byte parity) + `crates/kian-cli/tests/dsh_bridge.rs` (mounted e2e, kill-9 takeover, child crash → `interrupted`); the live leg (env-gated on `KIAN_DSH_BIN`) ran green on 2026-11-02 with `contrib/dsh-v0-peer/dsh-v0-peer.mjs` and real `deepseek-chat` — full mapped chain, honest `Settled`; details in [runbook-dsh.md](runbook-dsh.md) |
-| Multi-harness bridges: Claude Code (`stream-json`) and Codex (`app-server`) as projection-only worker loops | **fixture-proven; Codex live positive (0.166.0), Claude protocol-verified (model turn blocked by local login)** | `crates/kian-harness` (driver state machine, approval policy) + `crates/kian-claude/tests/driver_bridge.rs` and `crates/kian-codex/tests/driver_bridge.rs` (scripted native children: turn mapping, deny/allow approval provenance, mid-turn child death → soft failure, no `step/request`) + `crates/kian-cli/src/config.rs` tests (mount resolution, one-harness rule, worker-surface exclusion, `ask`/bypass refusals) + `crates/kian-cli/tests/harness_bridge.rs` (mounted `kian serve` worker template over the scripted Claude peer) + the eager worker-session creation that writes `session/created.bridge` (`kian-orchestrator` `create_session_with`, `kian-superagent/tests/spawn_session_creation.rs`). Live runs need a real `claude` / `codex` binary and are not yet executed — recorded as unverified in [runbook-harness.md](runbook-harness.md) |
+| Cache-byte stability | **done** — default-green | `crates/kian-bin/tests/cache_stability.rs`: consecutive requests share the byte prefix; only `compact` breaks it and counts under the `compact` cause; `unexpected_prefix_change` stays zero — exposed on `GET /metrics` and `kian cache-stats`; the reproducible takeover run is [runbook-cache.md](runbook-cache.md) |
+| Super-agent demo: IM request → Router judges → Worker completes → ≤300-unit reply + structured delivery | **done** — default-green | `crates/kian-bin/tests/superagent_demo.rs` (10 tests) plus the negative path where a gate-failed worker never reaches delivered |
+| BYOM: cloud loop + `kiand` execution + watchdog detects an offline endpoint | **done** — default-green | `crates/kian-bin/tests/byom_e2e.rs`: exec round-trip through the durable queue, kill -9 while queued → row parks honestly, watchdog health input within the documented bound, reconnect drains, timeout is an honest error |
+| Harness integration: dsh interaction unchanged, made durable | **demonstrated — fixture-proven; live leg green via the contract-v0 peer** | the out-of-tree `kian-ext-dsh` suites (`tests/driver_bridge.rs`: mapping rows, replay byte parity, mounted driver e2e, kill-9 takeover, child crash → `interrupted`; the former in-tree conformance and mounted-serve suites moved with the crate [ADR-122](../design/decisions/ADR-122-harness-bridges-out-of-tree.md)); the live leg (env-gated on `KIAN_DSH_BIN`) ran green on 2026-11-02 with `contrib/dsh-v0-peer/dsh-v0-peer.mjs` and real `deepseek-chat` — full mapped chain, honest `Settled`; details in [runbook-dsh.md](runbook-dsh.md) |
+| Multi-harness bridges: Claude Code (`stream-json`) and Codex (`app-server`) as projection-only worker loops | **fixture-proven; Codex live positive (0.166.0), Claude protocol-verified (model turn blocked by local login)** | the out-of-tree `kian-ext-harness` (driver state machine, approval policy) + `kian-ext-claude/tests/driver_bridge.rs` and `kian-ext-codex/tests/driver_bridge.rs` (scripted native children: turn mapping, deny/allow approval provenance, mid-turn child death → soft failure, no `step/request`) + `crates/kian-cli/src/config.rs` tests (mount resolution, one-harness rule, worker-surface exclusion, `ask`/bypass refusals); the mounted `kian serve` e2e moved out of tree with the adapters, so it is not currently executed in this repository + the eager worker-session creation that writes `session/created.bridge` (`kian-orchestrator` `create_session_with`, `kian-superagent/tests/spawn_session_creation.rs`). Live runs need a real `claude` / `codex` binary and are not yet executed — recorded as unverified in [runbook-harness.md](runbook-harness.md) |
 | Human-in-the-loop confirmation: `ask` defers a tool call, the answer resumes the same turn | **done** (phase 1) — default-green | `crates/kian-cli/tests/confirmation_e2e.rs`: ask → `awaiting_input` (idle, no lease) → `pending` → approve/reject/duplicate/TTL expiry → exactly one result with `confirmation` provenance → session completes. Crash-point takeover at the ask window is designed but not exercised by a kill test |
-| Audit export / replay: a byte-identical replayable package | **demonstrated** — default-green | `kian session export` / re-import round-trips byte-identically (`crates/kian-cli/tests/ops_commands.rs`), and `superagent_delegation_audit_export_replays` replays both streams of a delegation |
-| Multi-replica takeover: two replicas over one postgres, `kill -9` the drain owner mid-drain | **demonstrated** — env-gated (`KIAN_PG_URL`) | `crates/kian-cli/tests/postgres_multi_replica.rs::multi_replica_two_replicas_kill9_takeover_no_split_brain`: real `kian serve` children, real `kill -9`, the survivor completes, exactly one end write, and a stale-epoch probe write from the dead replica is rejected |
+| Audit export / replay: a byte-identical replayable package | **demonstrated** — default-green | `kian session export` / re-import round-trips byte-identically (`crates/kian-bin/tests/ops_commands.rs`), and `superagent_delegation_audit_export_replays` replays both streams of a delegation |
+| Multi-replica takeover: two replicas over one postgres, `kill -9` the drain owner mid-drain | **demonstrated** — env-gated (`KIAN_PG_URL`) | `crates/kian-bin/tests/postgres_multi_replica.rs::multi_replica_two_replicas_kill9_takeover_no_split_brain`: real `kian serve` children, real `kill -9`, the survivor completes, exactly one end write, and a stale-epoch probe write from the dead replica is rejected |
 
 **Default-green vs env-gated.** Everything except the live harness and multi-replica legs runs with
 zero credentials and zero external services. `KIAN_PG_URL` (postgres — exercised in CI on every push
@@ -206,7 +248,7 @@ input contributed something specific and identifiable in the code:
 | Input | What it contributed | Where it lives in Kian |
 |-------|--------------------|------------------------|
 | **DeepSeek "Super-agent Design Exploration" article** | The four super-agent traits as *composition patterns*: two-layer Router/Worker with Thread delegation, event-driven triggers with two-level admission filtering, subscription passthrough (many-to-many fan-out), Inline/Spill context shaping + Chain of Recall, speculative execution, async `start()`/`stop()` tools, channel-matched output, the watchdog session, and the §7.1 ablation methodology | `kian-superagent` (bundle, not core): Router/Worker profiles, `channels`, `subscriptions`, `classes`, `shaping`, `recall`, `speculation`, `watchdog`, `async_tools`; the ablation benchmark is `crates/kian-superagent/tests/ablation_passthrough.rs` |
-| **deepseek-harness (dsh)** | The harness/kernel split: a harness owns interaction and capability; the substrate owns durability. dsh's append-only `SessionEvent` log, its turn/step vocabulary and its "model-visible means logged" rule shaped Kian's event schema and context derivation | `kian-core` event schema + `derive_model_context`; the dsh bridge `kian-dsh` (ADR-010) maps dsh session events onto **existing** kian kinds — zero new kinds |
+| **deepseek-harness (dsh)** | The harness/kernel split: a harness owns interaction and capability; the substrate owns durability. dsh's append-only `SessionEvent` log, its turn/step vocabulary and its "model-visible means logged" rule shaped Kian's event schema and context derivation | `kian-core` event schema + `derive_model_context`; the out-of-tree dsh bridge `kian-ext-dsh` (ADR-010) maps dsh session events onto **existing** kian kinds — zero new kinds |
 | **Cordis** | Plugin mechanics: context as a service container (`ctx.<key>`), `inject`-declared dependencies, typed events, and registrations as reversible effects with disposers | `kian-plugin`: `Ctx` registry, `Plugin` trait, five-mode dispatch, `Disposer`; new capability grows config-first → plugin → seam (ADR-004) |
 | **The durable-execution design work behind this project** | The core itself: Session as the sole first-class entity, event stream as sole truth, drain as the execution hold interval, the Admit → Wake → Drain → Promote invariants, the epoch-fencing/lease split, and the three-layer recovery model | `kian-core` (state machine, invariants), `kian-store` (CAS + fencing), `kian-orchestrator` (engine + recovery), and the ADR series ([ADR-001](../design/decisions/ADR-001-rust-foundation.md) … [ADR-011](../design/decisions/ADR-011-inbound-webhook-plane.md)) |
 

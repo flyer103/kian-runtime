@@ -66,7 +66,8 @@ the WHAT, `design/DESIGN.md` the HOW, `design/decisions/ADR-NNN-*.md` the WHY (a
 - **A nested `git` inherits the caller's repository.** Git runs the pre-push hook with `GIT_DIR`
   exported, and git takes that over `-C`: a test or helper spawning `git` in a temp dir then writes
   to the real checkout (it once re-initialized the repo as bare and committed over the pushed
-  branch). Every spawn in `kian-cli` goes through `cron_worktree::git_command()`, which scrubs
+  branch). Every spawn in the kernel and the reference bundle goes through `git_command::git_command()`,
+  which scrubs
   `GIT_DIR`/`GIT_WORK_TREE`/`GIT_INDEX_FILE` and the object/store overrides.
 - **Tool schemas are part of the prompt prefix.** Changing tool-schema ordering/format in
   serialization invalidates provider prefix cache across a whole session — treat serialization
@@ -106,6 +107,11 @@ and crate mappings consistent — `cargo test -p kian-cli --test docs_map`, whic
 - `LICENSE` — Apache-2.0 (the whole workspace; `license.workspace = true` in every crate).
 - `docs/advanced.md` — the capability and usage guide: the full capability list and one runnable
   snippet per capability, out of the README.
+- The reference bundle and the extension host live in the sibling `kian-ext` checkout:
+  `kian-bundle` (the `BundleHost` assembly and the bundle operator verbs) and its bootstrap
+  fixtures `kian-testkit` are out of tree, `kian-ext-host` links and serves them, and the in-tree
+  `kian` binary compiles no bundle and refuses a `superagent:` config
+  ([ADR-123](design/decisions/ADR-123-reference-bundle-leaves-the-kernel-repo.md)).
 
 ## Version control
 
@@ -145,7 +151,7 @@ when the owner asks. Negative results commit documentation only — never broken
   stay in API-CONTRACT. **Any serving/read-surface change starts here**.
 - `design/CRON-MODEL.md` — the normative wall-clock-scheduling contract (source of truth, P0/P1
   landed): cron expressions, timezones and DST rules, the durable schedule cursor, misfire and
-  overlap policy, worktree-backed firings and disk guards, the `kian cron` CLI and the
+  overlap policy, worktree-backed firings and disk guards, the `kian-ext-host cron` CLI and the
   "why didn't it run" records. **Any scheduling-semantic change starts here**; a firing is an
   ordinary turn, so the kind bytes stay in EVENT-MODEL and the wire in API-CONTRACT.
 - `design/CHANNEL-WECHAT.md` — the normative WeChat iLink channel contract (source of truth,
@@ -155,8 +161,8 @@ when the owner asks. Negative results commit documentation only — never broken
 - `design/CHANNEL-IMESSAGE.md` — the normative iMessage channel contract (source of truth,
   best-effort by construction): the macOS bridge ABI (health/updates/send), the two allowlists,
   the privacy filter, cursor/generation discipline, degradation, acceptance. **Any iMessage
-  channel change starts here**; the `kian-imessage-bridge` crate and `kian-cli` config/CLI carry
-  no semantics of their own (ADR-042).
+  channel change starts here**; the out-of-tree `kian-ext-imessage-bridge` crate (kian-ext repo)
+  and `kian-cli` config/CLI carry no semantics of their own (ADR-042, ADR-099).
 - `design/WORKER-MODEL.md` — the normative worker-domain contract (source of truth): membership
   lifecycle, binding/dispatch, catalog/discovery, security boundary, version policy and
   degradation. **Any worker-membership semantic change starts here**; wire shapes stay in

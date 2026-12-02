@@ -10,7 +10,7 @@
 //   stdin <- {"v":0,"type":"input"|"steer","content":...} and
 //             {"v":0,"type":"interrupt"} control frames.
 //
-// The kian side (crates/kian-dsh/src/mapping.rs) is FROZEN: this peer
+// The kian side (kian-ext-dsh/src/mapping.rs (kian-ext workspace)) is FROZEN: this peer
 // adapts TO the contract, never the reverse. No npm dependencies —
 // node: builtins only.
 //

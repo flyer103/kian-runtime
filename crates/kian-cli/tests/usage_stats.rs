@@ -8,8 +8,7 @@
 //! integration tests; here the surfaces are under test). Runs with
 //! `NO_PROXY=127.0.0.1,localhost` (AGENTS.md gotcha).
 
-mod common;
-
+use kian_testkit as common;
 use std::sync::Arc;
 
 use common::{force_no_proxy, spawn_mock_provider, temp_dir, write_config};

@@ -5,8 +5,8 @@
 //! no longer matches and this test fails naming the row. This is the
 //! coverage half of the P2 acceptance — the behavioral half lives in
 //! `kian-loop`'s integration tests (rows b–f), `kian-superagent`'s
-//! worker/subscription tests (rows a, e) and `kian-dsh`'s bridge test
-//! (row d″).
+//! worker/subscription tests (rows a, e). Row d″ (the dsh tool/post
+//! site) lives in the out-of-tree dsh bridge and is pinned there.
 
 use std::path::{Path, PathBuf};
 
@@ -71,12 +71,6 @@ const SITES: &[Site] = &[
         markers: &["hooks.tool_post(&view).await"],
     },
     Site {
-        row: "(d\")",
-        port: "tool/post, dsh — crate-local port, post-append branch",
-        file: "kian-dsh/src/driver.rs",
-        markers: &["port.tool_post(", "crate::toolpost::ToolPostView"],
-    },
-    Site {
         row: "(e)",
         port: "settle/pre, WorkerLoopDriver before LoopOutcome::Settled",
         file: "kian-superagent/src/worker.rs",
@@ -99,8 +93,8 @@ const SITES: &[Site] = &[
 fn every_spec_4_call_site_is_wired() {
     assert_eq!(
         SITES.len(),
-        9,
-        "PLUGIN-SPEC §4 is seven ports at nine call sites"
+        8,
+        "PLUGIN-SPEC §4 has eight in-tree call sites; the dsh tool/post site is out of tree"
     );
     let mut missing = Vec::new();
     for site in SITES {
@@ -172,19 +166,9 @@ const PRODUCER_FILES: &[ProducerFile] = &[
     ProducerFile {
         // The API-borne producers (`submit`/`steer`/`queue`) plus the
         // memory-index admit. The cron resident dispatcher moved to
-        // `cron_engine.rs` (row below); both are internal producers by the
+        // the bundle's cron/engine.rs (row below); both are internal producers by the
         // §3.4.3 matrix and bypass `admit/pre` there and here.
         file: "kian-cli/src/server.rs",
-        admits: 3,
-    },
-    ProducerFile {
-        // The cron resident sink (`EngineTurn`): a scheduled firing is an
-        // internal producer (operator config, same class as a watchdog timer),
-        // so it bypasses `admit/pre` by the §3.4.3 matrix (CRON-MODEL §6.1).
-        // ADR-060 (P4) adds the deferred delivery path through one shared
-        // helper: the textual .admit( sites are the helper's engine call plus
-        // its two callers (immediate deliver and deliver_at), one producer.
-        file: "kian-cli/src/cron_engine.rs",
         admits: 3,
     },
     ProducerFile {
@@ -196,15 +180,6 @@ const PRODUCER_FILES: &[ProducerFile] = &[
         admits: 3,
     },
     ProducerFile {
-        // `kian job run` / `kian job cancel` admit the operator's control rows
-        // directly: a manual slot and a cancel are internal producers (operator
-        // intent, the same class as a watchdog timer), not inbound channel
-        // traffic, so they bypass `admit/pre` by the §3.4.3 matrix
-        // (JOB-MODEL §15.3).
-        file: "kian-cli/src/job_cli.rs",
-        admits: 2,
-    },
-    ProducerFile {
         // The EventStore adapter of the shared job-plan admission primitive
         // writes the run's first durable input row (JOB-MODEL §5.2 rule 10,
         // ADR-090). A job run is an internal producer (PLUGIN-SPEC §3.4.3),
@@ -212,16 +187,6 @@ const PRODUCER_FILES: &[ProducerFile] = &[
         // it bypasses `admit/pre` by the same matrix.
         file: "kian-cli/src/job_config.rs",
         admits: 1,
-    },
-    ProducerFile {
-        // Two internal producers: the alert sink admits one alert run's first
-        // row through `AlertPort` (JOB-MODEL §13.3), and the child-cancel port
-        // admits the parent's terminal control row into the child inbox
-        // (JOB-MODEL §8.7, ADR-091) without the child consulting `admit/pre`.
-        // Both are internal producers, so they bypass `admit/pre` by the
-        // §3.4.3 matrix.
-        file: "kian-cli/src/job_runtime.rs",
-        admits: 2,
     },
     ProducerFile {
         // Scripted replay re-admits a recorded episode's input rows into a
@@ -327,7 +292,7 @@ fn rs_files(dir: &Path, root: &Path, out: &mut Vec<String>) {
 /// §3.4.3/§17 (M4-a): every internal producer that bypasses the
 /// admission port is on this test's allowlist. Fails naming the file
 /// when a listed file's count drifts (a producer appeared or moved)
-/// or when any other bundle source grows a production `.admit(`.
+/// or when any other kernel source grows a production `.admit(`.
 #[test]
 fn internal_producers_bypass_the_admission_port() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))

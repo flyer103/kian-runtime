@@ -19,8 +19,11 @@
 //! - [`metrics`] — orchestrator counters: state transitions, drain
 //!   depth/duration, pendingWake traffic
 //! - [`recovery`] — three-layer recovery (DESIGN §2.4)
+//! - [`extension_driver`] — the drain-access shim for out-of-tree loop
+//!   drivers (ADR-105)
 pub mod compaction;
 pub mod engine;
+pub mod extension_driver;
 pub mod metrics;
 pub mod read;
 pub mod recovery;
@@ -34,8 +37,9 @@ pub use compaction::{
 pub use engine::{
     ArtifactRuntime, BudgetOutcome, Clock, ConfirmOutcome, DrainCtx, DrainHandle, Engine,
     EngineConfig, EngineError, InterruptOutcome, ManualClock, PendingConfirmation, ReleaseOutcome,
-    RotateOutcome, SystemClock, WakeOutcome,
+    RotateOutcome, SharedDriver, SystemClock, WakeOutcome,
 };
+pub use extension_driver::ExtensionLoop;
 pub use metrics::{Metrics, MetricsSnapshot};
 pub use read::{EventTail, VersionedProjection};
 pub use recovery::{

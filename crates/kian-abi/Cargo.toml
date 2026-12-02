@@ -1,0 +1,28 @@
+[package]
+name = "kian-abi"
+description = "Stable extension contract: re-exported seam traits, event/wire types and hook ports"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+# The extension contract is a facade: it re-exports the narrow-waist
+# contract crates instead of redefining anything. An out-of-tree extension
+# (kian-ext) depends on this crate and on no other workspace crate, so the
+# internal crate boundaries (kian-plugin, kian-loop, kian-cli, …) stay free
+# to move without an extension break.
+[dependencies]
+kian-core.workspace = true
+# The wire types and the JSON-RPC/SSE client: the only way an extension
+# talks to a running kian.
+kian-sdk.workspace = true
+
+[dev-dependencies]
+# The drain access port returns `futures` stream/future types, so the
+# out-of-tree proof below compiles against the same futures version the
+# runtime uses.
+futures.workspace = true

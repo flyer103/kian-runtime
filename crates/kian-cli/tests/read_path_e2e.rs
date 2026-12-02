@@ -6,8 +6,7 @@
 //! provider over the openai-compat wire), with `NO_PROXY` set per the
 //! AGENTS.md gotcha.
 
-mod common;
-
+use kian_testkit as common;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;

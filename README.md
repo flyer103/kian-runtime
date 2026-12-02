@@ -92,7 +92,7 @@ Four ways in, fastest first. Each one ends at the same `kian.yaml`.
 
 ```bash
 # 1. cargo (Rust stable 1.85+; installs both binaries)
-cargo install kian-cli kiand
+cargo install kian-bin kiand
 
 # 2. container (no toolchain; state lives in the volume)
 docker run --rm -p 7433:7433 -e DEEPSEEK_API_KEY \
@@ -156,7 +156,7 @@ in the file). A malformed config never degrades into a running server.
 
 ```bash
 export DEEPSEEK_API_KEY=sk-...      # the variable named by api_key_env above
-kian serve --config kian.yaml       # or: cargo run -p kian-cli --bin kian -- serve --config kian.yaml
+kian serve --config kian.yaml       # or: cargo run -p kian-bin --bin kian -- serve --config kian.yaml
 ```
 
 The process stays in the foreground on `127.0.0.1:7433`. Prefix local commands with
@@ -241,7 +241,7 @@ The takeover rewrites no earlier event (the stream shows `drain/claimed` epoch 2
 request derived a byte-identical message prefix. The process died; the work did not. Safety came
 from the **epoch**, not from the lease: a partitioned-but-alive old holder would be fenced out the
 same way. The automated version of this run, with six kill points and repeated iterations, is
-`crates/kian-cli/tests/chaos_recovery.rs`.
+`crates/kian-bin/tests/chaos_recovery.rs`.
 
 The GIF at the top of this file is exactly this run, recorded from a real process.
 [`docs/assets/durable-execution.cast`](docs/assets/durable-execution.cast) replays it in a terminal
@@ -278,20 +278,21 @@ Default CI needs none of these — every gated suite **skips with a log line, ne
 | Env var | Used by | Absent behavior |
 |---------|---------|-----------------|
 | `KIAN_PG_URL` | postgres store/exec suites and the multi-replica e2e | skip with a log line |
-| `KIAN_DSH_BIN` | the dsh live smoke; default command source for a configured dsh harness | smoke skips; a mounted harness without a command refuses to start |
-| `KIAN_CLAUDE_BIN` | the Claude Code live smoke; default command source for a configured `harness.claude` | smoke skips; a mounted harness without a command refuses to start |
-| `KIAN_CODEX_BIN` | the Codex live smoke; default command source for a configured `harness.codex` | smoke skips; a mounted harness without a command refuses to start |
+| `KIAN_DSH_BIN` | the out-of-tree dsh bridge's live smoke (`kian-ext`); default command source for a configured dsh harness | smoke skips; a mounted harness without a command refuses to start |
+| `KIAN_CLAUDE_BIN` | the out-of-tree Claude Code adapter's live smoke (`kian-ext`); default command source for a configured `harness.claude` | smoke skips; a mounted harness without a command refuses to start |
+| `KIAN_CODEX_BIN` | the out-of-tree Codex adapter's live smoke (`kian-ext`); default command source for a configured `harness.codex` | smoke skips; a mounted harness without a command refuses to start |
 | `KIAN_GITHUB_TOKEN` | github channel send and poll reads | `send: true` refuses to start; public polls run tokenless |
 | `KIAN_GITHUB_WEBHOOK_SECRET` | webhook HMAC verification | a github webhook channel refuses to start |
-| `KIAN_LARK_APP_ID` / `KIAN_LARK_APP_SECRET` / `KIAN_LARK_CHAT_ID` / `KIAN_LARK_POLL_CHAT` | lark channel and live smoke | skip |
-| `KIAN_IMESSAGE_BRIDGE_TOKEN` | imessage channel (the same secret as the Mac bridge's `token_file`) | a configured `type: imessage` channel refuses to start |
+| `KIAN_LARK_APP_ID` / `KIAN_LARK_APP_SECRET` / `KIAN_LARK_CHAT_ID` / `KIAN_LARK_POLL_CHAT` | the out-of-tree lark transport (`kian-ext` host) and its live smoke | skip |
+| `KIAN_IMESSAGE_BRIDGE_TOKEN` | the out-of-tree iMessage transport (`kian-ext` host); the same secret as the Mac bridge's `token_file` | a configured `type: imessage` channel refuses to start |
 | `KIAN_API_KEY` | live-provider smoke | skip |
 
 Secrets and URLs are env-only, never config values — the WeChat bot token is the one documented
 exception: it is issued by a QR scan and kept in a `0600` file
 ([ADR-018](design/decisions/ADR-018-wechat-ilink-channel.md)). Executed live records live in the
 runbooks ([postgres](docs/runbook-postgres.md), [dsh](docs/runbook-dsh.md),
-[harness](docs/runbook-harness.md), [iMessage](docs/runbook-imessage.md)).
+[harness](docs/runbook-harness.md), [iMessage](docs/runbook-imessage.md),
+[cache](docs/runbook-cache.md)).
 
 ## License
 

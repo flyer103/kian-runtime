@@ -53,31 +53,28 @@
 //!   (`POST /webhooks/github`: HMAC-verified GitHub deliveries handed
 //!   to the subscription pipeline), trait-isolated like the control
 //!   and ops planes (ADR-011)
-//! - [`wechat_login`] — `kian wechat login`: the WeChat iLink QR flow
-//!   that writes the channel's 0600 credential file (ids printed,
-//!   never the token)
+/// The kernel assembly version, the one the binary and `/healthz` report.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 pub mod api;
 pub mod archive;
 pub mod artifacts;
 pub mod async_bridge;
+pub mod bundle;
 pub mod cache_metrics;
 #[doc(hidden)]
-pub mod capture;
 pub mod client;
 pub mod commands;
 pub mod config;
 pub mod cost;
-pub mod cron_cli;
-pub mod cron_engine;
-pub mod cron_tick;
-pub mod cron_worktree;
 pub mod defer;
-mod harness_hooks;
-pub mod imessage_check;
-pub mod job_cli;
+pub mod git_command;
+pub mod host;
 pub mod job_config;
-pub mod job_runtime;
+
+pub mod job_status;
 pub mod media_edge;
+pub mod media_wire;
 pub mod memory;
 pub mod multiagent_tick;
 pub mod ops;
@@ -85,11 +82,7 @@ pub mod plugins;
 pub mod pricing;
 pub mod replay_fork;
 pub mod rotation;
-pub mod self_evidence;
 pub mod self_inspect;
-pub mod self_verify;
-mod selfdev_publish;
-mod selfdev_tool;
 pub mod server;
 pub mod sidecars;
 pub mod superagent;
@@ -97,7 +90,6 @@ pub mod usage_metrics;
 pub mod views;
 pub mod voice_edge;
 pub mod webhook;
-pub mod wechat_login;
 pub mod worker_binding;
 pub mod worker_release;
 pub mod worker_release_tick;

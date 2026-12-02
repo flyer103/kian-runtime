@@ -7,8 +7,11 @@
   [ADR-044](decisions/ADR-044-harness-step-inactivity-bound.md) (accepted);
   per-agent harness selection (one serve, many worker loops) is
   [ADR-049](decisions/ADR-049-per-agent-harness-selection.md) (accepted).
-- **Owners**: `kian-harness` (shared skeleton), `kian-claude` (Claude Code adapter),
-  `kian-codex` (Codex adapter). `kian-dsh` keeps its v0 contract; convergence is phase 3.
+- **Owners**: the `kian-ext` repository's `kian-ext-harness` (shared skeleton),
+  `kian-ext-claude` (Claude Code adapter) and `kian-ext-codex` (Codex adapter), contributed
+  to the runtime through `ExtensionHost::harnesses`
+  ([ADR-122](decisions/ADR-122-harness-bridges-out-of-tree.md)). `kian-ext-dsh` keeps its v0
+  contract; convergence is phase 3.
 - **Read this with**: [SPEC](../docs/SPEC.md) §2.2 C, [DESIGN](DESIGN.md) §6.2/§7/§16,
   [EVENT-MODEL](EVENT-MODEL.md) §3, [PLUGIN-SPEC](PLUGIN-SPEC.md) §3.4.1/§3.5,
   [CONFIRMATION-MODEL](CONFIRMATION-MODEL.md) (phase 2).
@@ -22,12 +25,12 @@ substrate never fights the harness over the interaction layer ([SPEC](../docs/SP
 
 In scope (phase 1): the shared bridge skeleton, the Claude Code and Codex adapters, a
 declarative approval policy, the durable bridge marker, capability matrix, config grammar,
-fixtures and conformance tests, and the live-smoke gates.
+fixtures and conformance tests, and the live-smoke gates. The bridge crates ship in the
+`kian-ext` workspace, not in the kernel ([ADR-122](decisions/ADR-122-harness-bridges-out-of-tree.md)).
 
 Not in scope (phase 1), each with a named phase in §10: byte-level request capture
 (`step/request` for harness-owned calls), durable interactive `ask` approvals,
-harness-hook → kian-plugin bridging, cron per-schedule harness selection, ACP, and moving
-`kian-dsh` onto the shared skeleton.
+harness-hook → kian-plugin bridging, cron per-schedule harness selection, ACP, and moving the out-of-tree `kian-ext-dsh` onto the shared skeleton.
 
 ## 1. Terms and the split of truth
 
@@ -80,7 +83,7 @@ class is the contract.
 ## 3. Capability matrix (normative)
 
 The matrix is the bridge's public contract: a capability the harness does not have is never
-configured as required, and the code (`kian-harness::Capabilities`) is drift-tested against
+configured as required, and the code (`kian-ext-harness::Capabilities`) is drift-tested against
 this table (acceptance A8). `✔` phase 1, `◐` documented degradation, `—` absent, `P2/P3` later
 phase.
 
@@ -109,13 +112,13 @@ recorded and enforceable, but it is not kian's `tool/pre` hook; (2) subagents an
 jobs a harness spawns are opaque to kian — they are the harness's effects, outside this
 contract (same exclusion as [PLUGIN-SPEC](PLUGIN-SPEC.md) §3.5 for dsh-child tools).
 
-## 4. The shared skeleton (`kian-harness`)
+## 4. The shared skeleton (`kian-ext-harness`)
 
-Narrow waist: the crate depends on `kian-core` only (seam types + the existing event
-vocabulary), exactly like [`kian-dsh`](../crates/kian-dsh/src/lib.rs) (enforced by a
-`narrow_waist` tree test). Assembly implements the ctx port over the real `DrainCtx`, as it
-already does for dsh ([`ctx.rs`](../crates/kian-dsh/src/ctx.rs) lines 36–68, the port shape to
-mirror).
+Narrow waist: the crate depends on `kian-abi` only (seam types + the existing event
+vocabulary, plus the frozen wire types), exactly like the out-of-tree `kian-ext-dsh` (enforced
+by a `narrow_waist` tree test in the extension workspace). The extension adapts its ctx port
+over the engine's drain handle itself: `kian-ext-harness`'s ctx port shape mirrors
+`kian-ext-dsh`'s (lines 36–68).
 
 ### 4.1 Session trait
 
@@ -140,9 +143,9 @@ enum SessionEvent {
 A `SessionFactory` spawns the child with the resolved argv/env, performs the protocol handshake
 (`ready` / `initialize`) inside the startup deadline, and returns the session with its declared
 capabilities; a handshake failure is a `SoftFailed` naming the deadline or the refusal (the dsh
-shape: [`driver.rs`](../crates/kian-dsh/src/driver.rs) lines 523–553). The driver owns the
-process through a pump task and kills it when the episode ends (the dsh shape:
-[`driver.rs`](../crates/kian-dsh/src/driver.rs) lines 138–211, 427–808).
+shape: `kian-ext-dsh/src/driver.rs` lines 523–553). The driver owns the process through a
+pump task and kills it when the episode ends (the dsh shape: `kian-ext-dsh/src/driver.rs`
+lines 138–211, 427–808).
 
 ### 4.2 Event vocabulary
 
@@ -231,7 +234,7 @@ opt-in is explicit.
   the drain forever and hold the worker slot — the same class ADR-041 closed for model calls
   ([ADR-044](decisions/ADR-044-harness-step-inactivity-bound.md));
 - an idle safe boundary re-checks inputs on a bounded interval (the dsh fix for folded wakes,
-  [`driver.rs`](../crates/kian-dsh/src/driver.rs) lines 606–626) so a late admit cannot
+  `kian-ext-dsh/src/driver.rs` lines 606–626) so a late admit cannot
   deadlock the episode.
 
 ### 4.6 Crash, takeover, resume
@@ -322,8 +325,8 @@ version in §11; an unverified name is a boot-time preflight refusal, never a ru
 ### 5.3 dsh — unchanged
 
 The dsh bridge keeps contract v0 (ADR-010) in phase 1: same wire, same mapping, same fixtures.
-Phase 3 converges it onto `kian-harness` without changing the wire contract; until then two
-skeletons exist and that duplication is a recorded, bounded debt (§10).
+Phase 3 converges it onto `kian-ext-harness` without changing the wire contract; until then
+two skeletons exist and that duplication is a recorded, bounded debt (§10).
 
 ### 5.4 Request capture (ADR-046)
 
@@ -336,7 +339,7 @@ iteration,body}` through the fenced ctx, so the request event always precedes th
 (retries are attempts, not dropped sends); a body over `max_body_bytes`, a closed queue or a
 non-JSON body fails the turn (413/502, never forwarded) rather than sending unrecorded input. Auth
 headers are forwarded but never persisted; the proxy is loopback-only, per-session-token and
-pinned to one upstream. With `capture:` on the session class is `"exact"`; without it both the
+pinned to one upstream. The proxy itself is the reference bundle's (`kian_bundle::capture`, [ADR-120](decisions/ADR-120-bundle-owned-capture-and-tool-pre-port.md)); the kernel keeps the `capture:` grammar and the `request_bytes` classification. With `capture:` on the session class is `"exact"`; without it both the
 class and the bytes are unchanged.
 
 ## 6. Config grammar
@@ -426,12 +429,21 @@ problem is the reason phase 2 needs its own design, not a flag.
 
 ## 7. Assembly, crates and wiring
 
+Every bridge implementation lives in the `kian-ext` repository and is contributed to the
+runtime through `ExtensionHost::harnesses` ([ADR-119](decisions/ADR-119-harness-contribution-seam.md),
+[ADR-122](decisions/ADR-122-harness-bridges-out-of-tree.md)). The kernel workspace contains no
+bridge adapter; the in-tree `kian` binary therefore refuses a `superagent.harness.*`
+declaration at assembly with an actionable error, and only an extension host serves one.
+
 | Crate | Responsibility |
 |---|---|
-| `kian-harness` | shared skeleton: session trait, driver state machine, dedup, budget, approval policy, fixture script runner, capabilities |
-| `kian-claude` | Claude Code adapter: spawn, stream-json codec, control requests, approval translation |
-| `kian-codex` | Codex adapter: spawn, JSON-RPC client, thread/turn lifecycle, approval translation |
-| `kian-cli` | config + assembly: the per-harness mounts (`HarnessMounts`: one shared driver per declared harness), the per-agent inner-loop selection, ctx ports over `DrainCtx`, `tool/post` ports, the per-spawn `session/created` marker |
+| `kian-ext-harness` | shared skeleton: session trait, driver state machine, dedup, budget, approval policy, fixture script runner, capabilities; adapts the ctx port onto the engine's drain handle and erases every driver behind `ExtensionLoopDriver` |
+| `kian-ext-claude` | Claude Code adapter: spawn, stream-json codec, control requests, approval translation |
+| `kian-ext-codex` | Codex adapter: spawn, JSON-RPC client, thread/turn lifecycle, approval translation |
+| `kian-ext-dsh` | dsh adapter: v0 contract, mapping, its own driver and ctx port |
+| `kian-cli` | config + assembly: the per-harness mounts (`HarnessMounts`: one erased `ExtensionLoopDriver` handle per declared harness, a host-contributed driver being the only source, [ADR-119](decisions/ADR-119-harness-contribution-seam.md)), the per-agent inner-loop selection, the adapter-neutral launch plans the config resolves ([ADR-121](decisions/ADR-121-adapter-neutral-harness-launch-plans.md)), and the per-spawn `session/created` marker |
+| `kian-bundle` (out of tree) | reference bundle: reconciles the declared `superagent.harness` names against the drivers the host contributes (fail-closed both ways), returns the mount table and the session markers ([ADR-122](decisions/ADR-122-harness-bridges-out-of-tree.md)) |
+| `kian-ext-host` | the composition root: parses its own `superagent.harness.*` sections, builds the adapters and the request-capture proxy, and returns them from `ExtensionHost::harnesses` |
 
 Assembly follows the existing dsh mount ([`plugins.rs`](../crates/kian-cli/src/plugins.rs) lines
 1112–1127, [`superagent.rs`](../crates/kian-cli/src/superagent.rs) lines 906–925): only the
@@ -466,7 +478,7 @@ harness child, L3 env-gated live smoke). Every row is a test or a documented ski
 | A8 | `Capabilities` consts equal this table (drift test over a fixture JSON) | L1 |
 | A9 | unknown protocol frame → SoftFailed naming it; an unknown advisory system frame is absorbed with a counter (never a silent drop of model-visible content) | L1 |
 | A10 | export/replay round-trips at event level; `session/created.bridge` survives and states the class (§4.7) | L2 |
-| A11 | without `KIAN_CLAUDE_BIN`/`KIAN_CODEX_BIN` the live suites skip green; with them and credentials they run and are recorded in the runbook — Codex 0.166.0 ran one live turn (`pong`, `Settled`) on 2026-11-20 and a live capture+resume round on 2026-11-21 (80 KB exact `step/request`, resumed answer `pong`); Claude 2.1.318 ran a live model turn and a live capture+resume round (`pong`, 122 KB exact `step/request`) on 2026-11-21 | L3 (env-gated, CI-excluded) |
+| A11 | without `KIAN_CLAUDE_BIN`/`KIAN_CODEX_BIN` the live suites skip green; with them and credentials they run and are recorded in the runbook — Codex 0.166.0 ran one live turn (`pong`, `Settled`) on 2026-11-20 and a live capture+resume round on 2026-11-21 (80 KB exact `step/request`, resumed answer `pong`); Claude 2.1.318 ran a live model turn and a live capture+resume round (`pong`, 122 KB exact `step/request`) on 2026-11-21; after the adapters moved out of tree the suites live in `kian-ext`, and a later Claude probe blocked by the local CLI's login state reported the honest `turn/end{outcome:error}` with no assistant message rather than passing, while a dsh probe against the contract-v0 peer surfaced a model-side error — the recorded truth table is in `kian-ext/README.md` | L3 (env-gated, CI-excluded) |
 | A12 | with `capture:` on, every forwarded model request is appended as `step/request` **before** its assistant message, `body` is byte-equal to the forwarded body, a turn with retries records each attempt, `max_body_bytes`/queue failure answers a fail-closed `413`/`502` **without forwarding**, and `session/created.bridge.request_bytes` is `"exact"` | L1/L2 |
 | A13 | `approvals.durable_ask: true`: an `ask` records a pending `tool/call` (`permission.evaluated:"ask"`), ends `awaiting_input`, and answers nothing to the harness; a confirm resumes the conversation with a persisted synthetic nudge and auto-answers only an identical re-issue once (one call record, `tool/result.confirmation`); a different call follows policy; a turn that never re-issues closes the pending call with an honest error result; expiry denies | L2 |
 | A14 | open-step silence → SoftFailed naming `step_timeout_ms` (never `completed`, no fabricated `turn/end`); a step that keeps emitting is not cut; `0` disables; below 10 s refuses boot; the mounted bridge ends a stalled session within the bound ([ADR-044](decisions/ADR-044-harness-step-inactivity-bound.md)) | L1/L2 |
@@ -488,6 +500,20 @@ end and the worker slot is reclaimed instead of parked forever — see §9 A12.
 the sides share the declared mounts, the tool ownership is per agent, and the `session/created`
 marker is per spawn. See §6.1/§6.2 and acceptance row A13.
 
+**Phase 1.8 (ADR-119, landed).** The harness mounts become host-contributable:
+`ExtensionHost::harnesses` returns named `ExtensionLoopDriver`s, validated against the declared
+`superagent.harness` sections (the built-in `kian` loop is not a mount, and an undeclared name
+refuses assembly), and the bundle mounts a contributed driver ahead of the in-tree adapter. No
+wire, event, store or config change; moving the adapter crates out of the kernel is the next
+phase.
+
+**Phase 1.9 (ADR-122, landed).** The bridge adapters leave the kernel: `kian-harness`,
+`kian-claude`, `kian-codex` and `kian-dsh` move to the `kian-ext` workspace together
+with the request-capture proxy and the `tool/pre` port, and the extension host becomes the only
+source of a harness mount. The kernel keeps the grammar, the selection keys, the validation and
+the `session/created` marker bytes; the in-tree `kian` binary refuses a declared harness at
+assembly because no adapter is compiled in. See [ADR-122](decisions/ADR-122-harness-bridges-out-of-tree.md).
+
 **Phase 2.** Harness approvals dispatch at `tool/pre` (ADR-045; landed), conversation resume
 across drains (ADR-047; this change), durable interactive
 `ask` (with the restart semantics designed), interrupt forwarded to a live child,
@@ -498,8 +524,8 @@ phase 3.
 **Phase 3 (this change).** Request-capture proxy
 ([ADR-046](decisions/ADR-046-harness-request-capture.md)): point the harness's provider route at a
 loopback recording proxy so a bridged session persists the exact `step/request` and becomes
-`exact`. Remaining phase 3: an ACP client driver if ACP coverage holds for both, and `kian-dsh`
-convergence onto `kian-harness` (deleting the duplicated skeleton).
+`exact`. Remaining phase 3: an ACP client driver if ACP coverage holds for both, and `kian-ext-dsh`
+convergence onto `kian-ext-harness` (deleting the duplicated skeleton).
 
 ## 11. Verification required before coding each adapter
 
@@ -508,9 +534,9 @@ with a live smoke before an adapter claims the capability:
 
 | Fact to pin | Why it matters | Where it bites |
 |---|---|---|
-| Claude Code stream-json message set, `can_use_tool` shape, interrupt control request, `--resume` semantics | the adapter's whole mapping | `kian-claude` codec, §5.1 — **2.1.318 verified live (2026-11-21)**: `system/hook_*` precede `init`, no ready frame, synthetic API-error assistant messages, thinking-only assistant messages, `can_use_tool` allow/deny, `--resume` continuation |
+| Claude Code stream-json message set, `can_use_tool` shape, interrupt control request, `--resume` semantics | the adapter's whole mapping | `kian-ext-claude` codec, §5.1 — **2.1.318 verified live (2026-11-21)**: `system/hook_*` precede `init`, no ready frame, synthetic API-error assistant messages, thinking-only assistant messages, `can_use_tool` allow/deny, `--resume` continuation |
 | whether Claude Code re-emits history on `--resume` | dedup correctness on takeover | A4 |
-| Codex app-server method/notification names, item variants, approval request/response shapes, `thread/resume`, `turn/steer` | the adapter's whole mapping | `kian-codex` codec, §5.2 — **0.166.0 verified**: handshake, `thread/start`, `turn/start`, `item/*` agent message, `turn/completed`; approval shapes and `turn/steer` still unverified live |
+| Codex app-server method/notification names, item variants, approval request/response shapes, `thread/resume`, `turn/steer` | the adapter's whole mapping | `kian-ext-codex` codec, §5.2 — **0.166.0 verified**: handshake, `thread/start`, `turn/start`, `item/*` agent message, `turn/completed`; approval shapes and `turn/steer` still unverified live |
 | whether either CLI exposes the assembled request anywhere (debug/telemetry) | whether phase 3's proxy is the only route to exact | §2 |
 | exit codes and mid-turn kill behaviour of both CLIs | honesty mapping (A3) | §4.5 |
 
@@ -529,4 +555,4 @@ smoke exists.
    open question is whether resume should add a second BEGIN-only key (a harness handle) or a
    separate event in phase 2.
 5. Should the two new crates ship behind a `harness-bridges` feature flag, or as plain workspace
-   members like `kian-dsh`?
+   members like `kian-ext-dsh`?

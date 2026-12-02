@@ -161,12 +161,6 @@ pub struct ServeConfig {
     /// fail-closed and mounts the `artifact_read` tool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifacts: Option<ArtifactsConfig>,
-    /// The `web:` section (ADR-057, P2b). `None` (the section absent)
-    /// is client-side web tools **off**: the tool set is byte-identical
-    /// and no provider key is read. Present mounts `web_search` /
-    /// `web_fetch` beside the local tools.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub web: Option<WebConfig>,
     /// The `defer:` section (ADR-060, P4). `None` (the section absent)
     /// is off-peak deferral **off**: an API `defer` request is refused,
     /// a cron schedule cannot declare `defer: off_peak`, and every
@@ -175,13 +169,12 @@ pub struct ServeConfig {
     /// due-wake sweep in serve.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub defer: Option<DeferConfig>,
-    /// The media: section (ADR-061, P5a). None (the section absent) is
-    /// client-side media tools off: the mounted tool set is
-    /// byte-identical and no provider key is read. Present requires an
-    /// artifacts: section and mounts image_ocr / audio_transcribe /
-    /// speech_synthesize beside the local tools.
+    /// The media: section (ADR-061, P5a; out of the kernel by ADR-104).
+    /// The kernel keeps the key opaque: presence is the boot-time fact the
+    /// `superagent.shaping.vision` cross-check needs, while the shape, the
+    /// provider key and the mounted tools belong to the extension host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub media: Option<MediaConfig>,
+    pub media: Option<serde_yaml::Value>,
     /// The selfdev: section (SELF-EVOLUTION-MODEL §13 A18). None (the section
     /// absent) is self-dev publish off: a frozen plan that declares the retired
     /// publish step is still admitted, and its attempt fails with "publish is
@@ -190,6 +183,18 @@ pub struct ServeConfig {
     /// the action (ADR-084).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selfdev: Option<SelfdevSection>,
+    /// The `extensions:` section (ADR-098): opaque per-host configuration.
+    /// The kernel validates only that the entries are named (a blank name is
+    /// a typo, not a section); an out-of-tree host interprets its own
+    /// entries. Absent = no extension configuration. The in-tree `kian`
+    /// binary has no extension host, so entries here are inert there.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extensions: BTreeMap<String, serde_yaml::Value>,
+    /// Runtime-only (never parsed from YAML): the tool names the extension
+    /// host contributes, derived from its schemas at assembly and mounted on
+    /// every compiled agent (ADR-098). Empty for the in-tree kernel binary.
+    #[serde(skip)]
+    pub extension_tools: Vec<String>,
 }
 
 fn default_plugins() -> Vec<String> {
@@ -626,92 +631,6 @@ fn default_artifact_gc_interval_ms() -> u64 {
     60 * 60 * 1000
 }
 
-/// The `web:` section (ADR-057, P2b): the client-side DeepSeek Search /
-/// Fetch tools. Protocol-only — the adapter speaks the documented
-/// request/response shapes, never a provider SDK.
-///
-/// ```yaml
-/// web:
-///   base_url: https://api.deepseek.com
-///   api_key_env: DEEPSEEK_API_KEY
-///   timeout_ms: 30000
-///   search:
-///     max_results: 10
-///     need_content: false
-/// ```
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WebConfig {
-    /// Provider origin. The adapter appends `/v1/tools/search` and
-    /// `/v1/tools/fetch`.
-    #[serde(default = "default_web_base_url")]
-    pub base_url: String,
-    /// Environment variable holding the provider key — read once at
-    /// serve assembly; a missing value refuses boot (ADR-057 decision 2).
-    #[serde(default = "default_web_api_key_env")]
-    pub api_key_env: String,
-    /// Per-request HTTP timeout, milliseconds.
-    #[serde(default = "default_web_timeout_ms")]
-    pub timeout_ms: u64,
-    /// Search defaults (a call may override them within the closed range).
-    #[serde(default)]
-    pub search: WebSearchConfig,
-}
-
-impl WebConfig {
-    /// Reads the provider key from the configured env name, fail-closed.
-    pub fn api_key(&self) -> Result<String, String> {
-        let key = std::env::var(&self.api_key_env).map_err(|_| {
-            format!(
-                "web.api_key_env `{}` is not set — the client-side web tools need a provider key",
-                self.api_key_env
-            )
-        })?;
-        if key.trim().is_empty() {
-            return Err(format!(
-                "web.api_key_env `{}` is set but empty",
-                self.api_key_env
-            ));
-        }
-        Ok(key)
-    }
-}
-
-/// The `web.search:` sub-section: defaults a `web_search` call inherits
-/// when it omits `count` / `need_content`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WebSearchConfig {
-    /// Default result page size (1–50; the tool may override it).
-    #[serde(default = "default_web_max_results")]
-    pub max_results: u64,
-    /// Default whether each result carries its extracted page content.
-    #[serde(default)]
-    pub need_content: bool,
-}
-
-impl Default for WebSearchConfig {
-    fn default() -> Self {
-        Self {
-            max_results: default_web_max_results(),
-            need_content: false,
-        }
-    }
-}
-
-fn default_web_base_url() -> String {
-    "https://api.deepseek.com".into()
-}
-fn default_web_api_key_env() -> String {
-    "DEEPSEEK_API_KEY".into()
-}
-fn default_web_timeout_ms() -> u64 {
-    30_000
-}
-fn default_web_max_results() -> u64 {
-    10
-}
-
 /// The `defer:` section (ADR-060, P4): explicit off-peak deferral for
 /// batch admissions.
 ///
@@ -765,83 +684,6 @@ fn default_defer_sweep_interval_ms() -> u64 {
 }
 fn default_defer_max_wait_ms() -> u64 {
     12 * 60 * 60 * 1000
-}
-
-/// The media: section (ADR-061, P5a): client-side media tools (image OCR,
-/// audio transcription, speech synthesis) as audited bundle tools.
-///
-/// ```yaml
-/// media:
-///   base_url: https://api.deepseek.com
-///   api_key_env: DEEPSEEK_API_KEY
-///   timeout_ms: 30000
-///   max_input_bytes: 26214400
-///   default_voice: alloy
-///   default_format: mp3
-/// ```
-///
-/// Absent = media tools off: the mounted tool set is byte-identical.
-/// Present requires an artifacts: section (the input bytes and the
-/// synthesized speech both live in the content-addressed store) and
-/// mounts image_ocr / audio_transcribe / speech_synthesize.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MediaConfig {
-    /// Provider origin. The adapter appends /v1/tools/ocr,
-    /// /v1/tools/transcribe and /v1/tools/synthesize.
-    #[serde(default = "default_media_base_url")]
-    pub base_url: String,
-    /// Environment variable holding the provider key, read once at
-    /// serve assembly; a missing value refuses boot (ADR-061 decision 2).
-    #[serde(default = "default_media_api_key_env")]
-    pub api_key_env: String,
-    /// Per-request HTTP timeout, milliseconds.
-    #[serde(default = "default_media_timeout_ms")]
-    pub timeout_ms: u64,
-    /// Largest artifact the adapter will send in one request, bytes.
-    #[serde(default = "default_media_max_input_bytes")]
-    pub max_input_bytes: u64,
-    /// Default voice for speech_synthesize when a call omits one.
-    #[serde(default)]
-    pub default_voice: Option<String>,
-    /// Default synthesis container: mp3, wav or pcm (closed set).
-    #[serde(default = "default_media_format")]
-    pub default_format: String,
-}
-
-impl MediaConfig {
-    /// Reads the provider key from the configured env name, fail-closed.
-    pub fn api_key(&self) -> Result<String, String> {
-        let key = std::env::var(&self.api_key_env).map_err(|_| {
-            format!(
-                "media.api_key_env {} is not set - the client-side media tools need a provider key",
-                self.api_key_env
-            )
-        })?;
-        if key.trim().is_empty() {
-            return Err(format!(
-                "media.api_key_env {} is set but empty",
-                self.api_key_env
-            ));
-        }
-        Ok(key)
-    }
-}
-
-fn default_media_base_url() -> String {
-    "https://api.deepseek.com".into()
-}
-fn default_media_api_key_env() -> String {
-    "DEEPSEEK_API_KEY".into()
-}
-fn default_media_timeout_ms() -> u64 {
-    30_000
-}
-fn default_media_max_input_bytes() -> u64 {
-    25 * 1024 * 1024
-}
-fn default_media_format() -> String {
-    "mp3".into()
 }
 
 /// The `tools.exec_env:` section (fix ①: secrets never reach
@@ -1345,25 +1187,82 @@ impl HarnessKey {
     }
 }
 
-/// The resolved bridge mount handed to assembly (HARNESS-BRIDGE §7). Assembly builds the
-/// adapter (the capture base URL is only known there, ADR-046).
+/// The resolved bridge mount handed to assembly (HARNESS-BRIDGE §7). Adapter-neutral: the
+/// reference bundle turns the launch plan into the adapter's own config, so the kernel names no
+/// adapter crate (ADR-121).
 pub struct BridgeMountSpec {
     /// The harness name (audit label).
     pub name: &'static str,
-    /// The adapter's resolved config.
+    /// The adapter's launch plan.
     pub kind: BridgeKind,
     /// The allow/deny policy answering the harness's tool gate.
-    pub policy: kian_harness::ApprovalPolicy,
+    pub policy: BridgeApprovalPolicy,
     /// Mapped turns per session.
     pub max_steps: u64,
     /// Open-step inactivity bound in milliseconds (HARNESS-BRIDGE §4.5, ADR-044); `0` disables.
     pub step_timeout_ms: u64,
 }
 
-/// One resolved adapter config.
+/// One resolved adapter launch plan (the bundle maps it to the adapter's config).
 pub enum BridgeKind {
-    Claude(kian_claude::ClaudeConfig),
-    Codex(kian_codex::CodexConfig),
+    Claude(BridgeLaunch),
+    Codex(BridgeLaunch),
+}
+
+/// The adapter-neutral spawn recipe (HARNESS-BRIDGE §6.1). The capture base URL is only known at
+/// assembly (ADR-046), so it is not part of this plan.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BridgeLaunch {
+    /// The harness binary (or a fixture peer).
+    pub command: String,
+    /// Extra argv appended after the adapter's fixed flags.
+    pub args: Vec<String>,
+    /// The model selection passed to the harness (the harness owns the call).
+    pub model: Option<String>,
+    /// The thread's working directory (`codex` only).
+    pub cwd: Option<String>,
+    /// The app-server approval policy (`codex` only).
+    pub approval_policy: Option<String>,
+    /// The handshake deadline in milliseconds (`codex` only).
+    pub startup_timeout_ms: Option<u64>,
+    /// Extra environment (credential names resolved by config; never logged).
+    pub env: Vec<(String, String)>,
+}
+
+/// One decision a rule (or the default) can return (HARNESS-BRIDGE §4.4 / §6.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BridgeDecision {
+    Allow,
+    Deny,
+    /// Defer to a human (durable ask, ADR-050).
+    Ask,
+}
+
+/// One ordered approval rule: a tool name, optionally narrowed by an argument glob.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BridgeRule {
+    pub tool: String,
+    pub args_glob: Option<String>,
+    pub decision: BridgeDecision,
+}
+
+/// The policy: a default plus ordered rules; first match wins (the bundle converts it to the
+/// harness crate's `ApprovalPolicy` before mounting).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BridgeApprovalPolicy {
+    pub default: BridgeDecision,
+    pub rules: Vec<BridgeRule>,
+}
+
+impl BridgeApprovalPolicy {
+    /// Deny-by-default with no rules (the fail-closed baseline).
+    #[must_use]
+    pub fn deny_all() -> Self {
+        Self {
+            default: BridgeDecision::Deny,
+            rules: Vec::new(),
+        }
+    }
 }
 
 impl std::fmt::Debug for BridgeMountSpec {
@@ -1396,16 +1295,14 @@ pub struct ApprovalsConfig {
 }
 
 impl ApprovalsConfig {
-    fn to_policy(&self) -> Result<kian_harness::ApprovalPolicy, ConfigError> {
-        use kian_harness::approval::{Decision, Rule};
+    fn to_policy(&self) -> Result<BridgeApprovalPolicy, ConfigError> {
         let default = match self.default.as_deref().map(str::trim) {
-            None | Some("") | Some("deny") => Decision::Deny,
-            Some("allow") => Decision::Allow,
-            Some("ask") if self.durable_ask => Decision::Ask,
+            None | Some("") | Some("deny") => BridgeDecision::Deny,
+            Some("allow") => BridgeDecision::Allow,
+            Some("ask") if self.durable_ask => BridgeDecision::Ask,
             Some("ask") => {
                 return Err(invalid(
-                    "`approvals.default: ask` requires `approvals.durable_ask: true` \
-                     (HARNESS-BRIDGE §4.4.1, ADR-050)",
+                    "`approvals.default: ask` requires `approvals.durable_ask: true`                      (HARNESS-BRIDGE §4.4.1, ADR-050)",
                 ));
             }
             Some(other) => {
@@ -1415,19 +1312,58 @@ impl ApprovalsConfig {
             }
         };
         let mut rules = Vec::new();
-        for (texts, decision) in [(&self.allow, Decision::Allow), (&self.deny, Decision::Deny)] {
+        for (texts, decision) in [
+            (&self.allow, BridgeDecision::Allow),
+            (&self.deny, BridgeDecision::Deny),
+        ] {
             for text in texts {
                 if text.trim().eq_ignore_ascii_case("ask") {
                     return Err(invalid(
-                        "`ask` rules are not supported: use `approvals.default: ask` with \
-                         `durable_ask: true` (HARNESS-BRIDGE §4.4.1)",
+                        "`ask` rules are not supported: use `approvals.default: ask` with                          `durable_ask: true` (HARNESS-BRIDGE §4.4.1)",
                     ));
                 }
-                rules.push(Rule::parse(text, decision).map_err(invalid)?);
+                rules.push(parse_bridge_rule(text, decision).map_err(invalid)?);
             }
         }
-        Ok(kian_harness::ApprovalPolicy { default, rules })
+        Ok(BridgeApprovalPolicy { default, rules })
     }
+}
+
+/// Parses one approval rule: `Tool` or `Tool(args-glob)`. An unparsable pattern refuses boot,
+/// never a silently ignored rule (HARNESS-BRIDGE §4.4).
+fn parse_bridge_rule(text: &str, decision: BridgeDecision) -> Result<BridgeRule, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("approval rule is empty".to_owned());
+    }
+    let (tool, args_glob) = match (text.find('('), text.ends_with(')')) {
+        (None, _) => (text.to_owned(), None),
+        (Some(open), true) if open > 0 => {
+            let tool = &text[..open];
+            let args = &text[open + 1..text.len() - 1];
+            if tool.trim().is_empty() || args.trim().is_empty() {
+                return Err(format!("approval rule `{text}` has an empty part"));
+            }
+            (tool.trim().to_owned(), Some(args.trim().to_owned()))
+        }
+        _ => {
+            return Err(format!(
+                "approval rule `{text}` is not `Tool` or `Tool(args)`"
+            ));
+        }
+    };
+    if tool.is_empty()
+        || !tool
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_-.:".contains(c))
+    {
+        return Err(format!("approval rule `{text}` has an invalid tool name"));
+    }
+    Ok(BridgeRule {
+        tool,
+        args_glob,
+        decision,
+    })
 }
 
 /// The `superagent.harness.capture:` section (HARNESS-BRIDGE §5.4, ADR-046).
@@ -1528,16 +1464,16 @@ impl ClaudeHarnessConfig {
             "`superagent.harness.claude` needs a `command` or the `KIAN_CLAUDE_BIN` env var              (fail-closed)",
         )?;
         refuse_bypass_flags(&self.args)?;
-        let config = kian_claude::ClaudeConfig {
+        let launch = BridgeLaunch {
             command,
             args: self.args.clone(),
             model: self.model.clone(),
             env: resolve_harness_env(&self.env)?,
-            capture_base: None,
+            ..BridgeLaunch::default()
         };
         Ok(BridgeMountSpec {
             name: "claude-code",
-            kind: BridgeKind::Claude(config),
+            kind: BridgeKind::Claude(launch),
             policy: resolve_bridge_policy(self.approvals.as_ref())?,
             max_steps: self.max_steps.unwrap_or(32),
             step_timeout_ms: resolve_step_timeout_ms(self.step_timeout_ms)?,
@@ -1597,31 +1533,26 @@ impl CodexHarnessConfig {
         const ALLOWED: [&str; 4] = ["untrusted", "on-request", "granular", "never"];
         if !ALLOWED.contains(&approval_policy.as_str()) {
             return Err(invalid(format!(
-                "unknown `superagent.harness.codex.approval_policy` `{approval_policy}` (use \
-                 untrusted|on-request|granular)"
+                "unknown `superagent.harness.codex.approval_policy` `{approval_policy}` (use                  untrusted|on-request|granular)"
             )));
         }
         if approval_policy == "never" {
             return Err(invalid(
-                "`superagent.harness.codex.approval_policy: never` removes the tool gate; phase 1 \
-                 requires a gated policy (default on-request)",
+                "`superagent.harness.codex.approval_policy: never` removes the tool gate; phase 1                  requires a gated policy (default on-request)",
             ));
         }
-        let config = kian_codex::CodexConfig {
+        let launch = BridgeLaunch {
             command,
             args: self.args.clone(),
             model: self.model.clone(),
             cwd: self.cwd.clone(),
-            approval_policy,
+            approval_policy: Some(approval_policy),
+            startup_timeout_ms: Some(self.startup_timeout_ms.unwrap_or(15_000)),
             env: resolve_harness_env(&self.env)?,
-            startup_timeout: std::time::Duration::from_millis(
-                self.startup_timeout_ms.unwrap_or(15_000),
-            ),
-            capture_base: None,
         };
         Ok(BridgeMountSpec {
             name: "codex",
-            kind: BridgeKind::Codex(config),
+            kind: BridgeKind::Codex(launch),
             policy: resolve_bridge_policy(self.approvals.as_ref())?,
             max_steps: self.max_steps.unwrap_or(32),
             step_timeout_ms: resolve_step_timeout_ms(self.step_timeout_ms)?,
@@ -1632,10 +1563,13 @@ impl CodexHarnessConfig {
 /// Resolves the open-step inactivity bound (HARNESS-BRIDGE §4.5, ADR-044): absent = the driver
 /// default (30 min), `0` = disabled, anything below 10 s refuses boot (fail-closed — the knob
 /// exists to end a dead bridge, not to reintroduce a livelock at a smaller scale).
+/// The default open-step inactivity bound (HARNESS-BRIDGE §4.5, ADR-044): 30 minutes.
+pub const DEFAULT_STEP_TIMEOUT_MS: u64 = 1_800_000;
+
 fn resolve_step_timeout_ms(configured: Option<u64>) -> Result<u64, ConfigError> {
     const MIN_STEP_TIMEOUT_MS: u64 = 10_000;
     match configured {
-        None => Ok(kian_harness::driver::DEFAULT_STEP_TIMEOUT_MS),
+        None => Ok(DEFAULT_STEP_TIMEOUT_MS),
         Some(0) => Ok(0),
         Some(value) if value < MIN_STEP_TIMEOUT_MS => Err(invalid(format!(
             "`superagent.harness.<name>.step_timeout_ms` is {value}; it must be 0 (disabled) or \
@@ -1702,10 +1636,10 @@ fn refuse_bypass_flags(args: &[String]) -> Result<(), ConfigError> {
 
 fn resolve_bridge_policy(
     approvals: Option<&ApprovalsConfig>,
-) -> Result<kian_harness::ApprovalPolicy, ConfigError> {
+) -> Result<BridgeApprovalPolicy, ConfigError> {
     match approvals {
         Some(config) => config.to_policy(),
-        None => Ok(kian_harness::ApprovalPolicy::deny_all()),
+        None => Ok(BridgeApprovalPolicy::deny_all()),
     }
 }
 
@@ -1739,11 +1673,17 @@ pub struct DshHarnessConfig {
 }
 
 fn default_dsh_args() -> Vec<String> {
-    kian_dsh::driver::DEFAULT_DSH_ARGS
-        .iter()
-        .map(|s| (*s).to_owned())
-        .collect()
+    DEFAULT_DSH_ARGS.iter().map(|s| (*s).to_owned()).collect()
 }
+
+/// The default dsh child argv (DESIGN §16).
+pub const DEFAULT_DSH_ARGS: [&str; 2] = ["--profile", "sdk"];
+
+/// The default mapped-step budget for a dsh session.
+pub const DEFAULT_DSH_MAX_STEPS: u64 = 32;
+
+/// The default dsh handshake deadline.
+pub const DEFAULT_DSH_STARTUP_TIMEOUT_MS: u64 = 10_000;
 
 fn default_dsh_slot() -> String {
     "main".to_owned()
@@ -1758,13 +1698,27 @@ fn default_dsh_model() -> String {
 }
 
 fn default_dsh_max_steps() -> u64 {
-    kian_dsh::driver::DEFAULT_MAX_STEPS
+    DEFAULT_DSH_MAX_STEPS
+}
+
+/// The resolved dsh launch plan (adapter-neutral; the reference bundle builds the driver config
+/// from it, ADR-121).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DshMountSpec {
+    pub command: String,
+    pub args: Vec<String>,
+    pub slot: String,
+    pub provider: String,
+    pub model: String,
+    pub max_steps: u64,
+    pub startup_timeout_ms: u64,
+    pub step_timeout_ms: u64,
 }
 
 impl DshHarnessConfig {
-    /// Resolves the runtime driver config, fail-closed: the command
+    /// Resolves the launch plan, fail-closed: the command
     /// comes from config or `KIAN_DSH_BIN` and nothing else.
-    pub fn to_runtime(&self) -> Result<kian_dsh::DshDriverConfig, ConfigError> {
+    pub fn to_runtime(&self) -> Result<DshMountSpec, ConfigError> {
         let command = self
             .command
             .clone()
@@ -1772,23 +1726,20 @@ impl DshHarnessConfig {
             .filter(|c| !c.trim().is_empty())
             .ok_or_else(|| {
                 invalid(
-                    "`superagent.harness.dsh` needs a `command` or the \
-                     `KIAN_DSH_BIN` env var (fail-closed)",
+                    "`superagent.harness.dsh` needs a `command` or the                      `KIAN_DSH_BIN` env var (fail-closed)",
                 )
             })?;
         if self.args.is_empty() {
             return Err(invalid("`superagent.harness.dsh.args` must not be empty"));
         }
-        Ok(kian_dsh::DshDriverConfig {
+        Ok(DshMountSpec {
             command,
             args: self.args.clone(),
-            map: kian_dsh::MapCtx {
-                slot: self.slot.clone(),
-                provider: self.provider.clone(),
-                model: self.model.clone(),
-            },
+            slot: self.slot.clone(),
+            provider: self.provider.clone(),
+            model: self.model.clone(),
             max_steps: self.max_steps,
-            startup_timeout: kian_dsh::driver::DEFAULT_STARTUP_TIMEOUT,
+            startup_timeout_ms: DEFAULT_DSH_STARTUP_TIMEOUT_MS,
             step_timeout_ms: resolve_step_timeout_ms(self.step_timeout_ms)?,
         })
     }
@@ -1832,7 +1783,7 @@ fn default_im_reply_units() -> u64 {
 pub struct ConfirmAnswersConfig {
     /// Channel names whose inbound text may answer a pending ask.
     /// Every name must be declared in `channels:`, must be typed
-    /// `imessage` or `mock-im` (phase 3a's scope) and must not be
+    /// `mock-im` (phase 3a's scope) and must not be
     /// admitted as `ignore` — all three are boot errors, never
     /// defaults. Empty = the feature is off.
     #[serde(default)]
@@ -2944,16 +2895,16 @@ pub struct SuperAgentWorkerConfig {
 
 /// One channel entry. The map key is the channel name (`mock-im` in
 /// the DESIGN §4.1 examples); `type` selects the adapter.
+///
+/// The kernel assembles the in-tree adapter types ([`KNOWN_CHANNEL_TYPES`]);
+/// any other `type` is an extension channel (ADR-100). Its typed section is
+/// captured by `extension` and handed to the out-of-tree host, which claims
+/// the type at assembly. An unclaimed type refuses startup — fail-closed one
+/// step later than an in-tree typo, never silently accepted.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ChannelConfig {
     #[serde(rename = "type")]
     pub channel_type: String,
-    /// The lark section — required when (and only when)
-    /// `type: lark` (fail-closed both directions, validated in
-    /// [`ServeConfig::parse`]).
-    #[serde(default)]
-    pub lark: Option<LarkChannelSection>,
     /// The timer section — required when (and only when)
     /// `type: timer` (fail-closed both directions, validated in
     /// [`ServeConfig::parse`]).
@@ -2965,130 +2916,13 @@ pub struct ChannelConfig {
     /// mounts the `POST /webhooks/github` receiver route.
     #[serde(default)]
     pub github: Option<GitHubChannelSection>,
-    /// The wechat section — required when (and only when)
-    /// `type: wechat` (fail-closed both directions, validated in
-    /// [`ServeConfig::parse`]). The bot token lives only in the
-    /// credential file written by `kian wechat login` — never here.
-    #[serde(default)]
-    pub wechat: Option<WechatChannelSection>,
-    /// The imessage section — required when (and only when)
-    /// `type: imessage` (fail-closed both directions, validated in
-    /// [`ServeConfig::parse`]). The bridge token is env-only
-    /// (`KIAN_IMESSAGE_BRIDGE_TOKEN`), checked at assembly — never here.
-    #[serde(default)]
-    pub imessage: Option<ImessageChannelSection>,
-}
-
-/// The `superagent.channels.<name>.imessage:` section
-/// (CHANNEL-IMESSAGE §7): the macOS bridge base URL, the topic table
-/// that is both allowlists, the service selector and the timing knobs.
-/// The bridge token is deliberately absent: `KIAN_IMESSAGE_BRIDGE_TOKEN`
-/// is read at assembly (the secrets discipline).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ImessageChannelSection {
-    /// The macOS bridge base URL (`http(s)://`, loopback/tunnel).
-    pub bridge_url: String,
-    /// Handle → routing topic. The keys are the receive allowlist and
-    /// the only handles a delivery may target.
-    pub topics: BTreeMap<String, String>,
-    /// Send service selection: `auto` | `imessage` (phase 1).
-    #[serde(default = "default_imessage_service")]
-    pub service: String,
-    /// Client long-poll deadline, ms (above the bridge's 25 s hold).
-    #[serde(default = "default_imessage_poll_timeout_ms")]
-    pub poll_timeout_ms: u64,
-    /// Long-poll hold requested from the bridge, ms (0 = short poll).
-    #[serde(default = "default_imessage_wait_ms")]
-    pub wait_ms: u64,
-    /// One-shot send deadline, ms.
-    #[serde(default = "default_imessage_send_timeout_ms")]
-    pub send_timeout_ms: u64,
-    /// Defensive split point for outbound text.
-    #[serde(default = "default_imessage_max_send_chars")]
-    pub max_send_chars: usize,
-    /// Attachment handling: `metadata` (the default) projects
-    /// name/type/size only and never calls the bridge's bytes route;
-    /// `bytes` also fetches image/audio items so the media edge can
-    /// turn them into transcripts, and requires a `media:` section
-    /// (ADR-064).
-    #[serde(default)]
-    pub attachments: AttachmentMode,
-    /// Outbound voice (ADR-067): `true` mounts the `reply_voice` tool
-    /// on the channel and synthesizes each reply through the media edge
-    /// before the adapter sends it — requires a `media:` section (with
-    /// `artifacts:`), because the edge is what turns text into audio.
-    /// `false` (the default) keeps the tool surface byte-identical.
-    #[serde(default)]
-    pub voice: bool,
-}
-
-/// `attachments: metadata | bytes` (ADR-064).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum AttachmentMode {
-    #[default]
-    Metadata,
-    Bytes,
-}
-
-fn default_imessage_service() -> String {
-    "auto".into()
-}
-
-fn default_imessage_poll_timeout_ms() -> u64 {
-    kian_superagent::IMESSAGE_DEFAULT_POLL_TIMEOUT.as_millis() as u64
-}
-
-fn default_imessage_wait_ms() -> u64 {
-    kian_superagent::imessage::DEFAULT_WAIT.as_millis() as u64
-}
-
-fn default_imessage_send_timeout_ms() -> u64 {
-    kian_superagent::imessage::DEFAULT_SEND_TIMEOUT.as_millis() as u64
-}
-
-fn default_imessage_max_send_chars() -> usize {
-    kian_superagent::IMESSAGE_SEND_SPLIT_CHARS
-}
-
-impl ImessageChannelSection {
-    /// Converts to the bundle's runtime config. The bridge token is an
-    /// assembly input (env-only): a configured `type: imessage` channel
-    /// without `KIAN_IMESSAGE_BRIDGE_TOKEN` refuses startup — the token
-    /// never lives in `kian.yaml` and is never logged.
-    pub fn to_runtime(
-        &self,
-        name: &str,
-        token: Option<String>,
-    ) -> Result<kian_superagent::ImessageConfig, ConfigError> {
-        let token = token.ok_or_else(|| {
-            invalid(format!(
-                "superagent.channels `{name}` (type imessage) requires                  KIAN_IMESSAGE_BRIDGE_TOKEN in the environment — the bridge token never lives                  in kian.yaml"
-            ))
-        })?;
-        let mut config = kian_superagent::ImessageConfig::new(
-            self.bridge_url.trim(),
-            token,
-            self.topics.clone(),
-        );
-        config.service = kian_superagent::ImessageService::parse(&self.service).map_err(|e| {
-            invalid(format!(
-                "superagent.channels `{name}`.imessage.service: {e}"
-            ))
-        })?;
-        config.poll_timeout = std::time::Duration::from_millis(self.poll_timeout_ms);
-        config.wait = std::time::Duration::from_millis(self.wait_ms);
-        config.send_timeout = std::time::Duration::from_millis(self.send_timeout_ms);
-        config.max_send_chars = self.max_send_chars;
-        config.attachments = match self.attachments {
-            AttachmentMode::Metadata => kian_superagent::ImessageAttachments::Metadata,
-            AttachmentMode::Bytes => kian_superagent::ImessageAttachments::Bytes,
-        };
-        config
-            .validate()
-            .map_err(|e| invalid(format!("superagent.channels `{name}` (type imessage): {e}")))
-    }
+    /// The extension channel's opaque section (ADR-100): every key the kernel
+    /// does not know. The keys are parsed by the out-of-tree host that claims
+    /// the `type`; the kernel never interprets them, so an extension channel
+    /// can evolve its own grammar without a kernel release. An in-tree type
+    /// leaves this map empty.
+    #[serde(flatten)]
+    pub extension: BTreeMap<String, serde_yaml::Value>,
 }
 
 /// The `superagent.channels.<name>.github:` section (adapter +
@@ -3351,146 +3185,6 @@ impl TimerChannelSection {
     }
 }
 
-/// The `superagent.channels.<name>.lark:` section. Credentials
-/// are deliberately absent: `app_id`/`app_secret` come from the
-/// environment (`KIAN_LARK_APP_ID`/`KIAN_LARK_APP_SECRET`) at assembly
-/// — tokens never live in `kian.yaml` (the secrets discipline).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LarkChannelSection {
-    /// Feishu open-apis base (overridable for private deployments).
-    #[serde(default = "default_lark_api_base")]
-    pub api_base: String,
-    /// Receive poll cadence, milliseconds (must be > 0).
-    #[serde(default = "default_lark_poll_ms")]
-    pub poll_interval_ms: u64,
-    /// chat id → routing topic. The keys are exactly the chats the
-    /// adapter polls; at least one entry is required (fail-closed).
-    pub topics: BTreeMap<String, String>,
-}
-
-fn default_lark_api_base() -> String {
-    kian_superagent::DEFAULT_API_BASE.to_string()
-}
-
-fn default_lark_poll_ms() -> u64 {
-    kian_superagent::DEFAULT_POLL_INTERVAL.as_millis() as u64
-}
-
-impl LarkChannelSection {
-    /// Converts to the bundle's runtime config, fail-closed on
-    /// credentials: absent or blank `KIAN_LARK_APP_ID`/`KIAN_LARK_APP_SECRET`
-    /// is a startup error naming the env vars — never a silent default
-    /// and never a config-file token.
-    pub fn to_runtime(
-        &self,
-        name: &str,
-        app_id: Option<String>,
-        app_secret: Option<String>,
-    ) -> Result<kian_superagent::LarkConfig, ConfigError> {
-        let missing = |what: &str| {
-            invalid(format!(
-                "superagent.channels `{name}` (type lark) requires {what} in the environment \
-                 (KIAN_LARK_APP_ID / KIAN_LARK_APP_SECRET) — lark credentials never live in \
-                 kian.yaml"
-            ))
-        };
-        let app_id = app_id
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| missing("KIAN_LARK_APP_ID"))?;
-        let app_secret = app_secret
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| missing("KIAN_LARK_APP_SECRET"))?;
-        let config = kian_superagent::LarkConfig {
-            app_id,
-            app_secret,
-            api_base: self.api_base.clone(),
-            topics: self.topics.clone(),
-            poll_interval: std::time::Duration::from_millis(self.poll_interval_ms),
-        };
-        config
-            .validate()
-            .map_err(|e| invalid(format!("superagent.channels `{name}` (type lark): {e}")))?;
-        Ok(config)
-    }
-}
-
-/// The `superagent.channels.<name>.wechat:` section
-/// (CHANNEL-WECHAT §7). Credentials are deliberately absent: the bot
-/// token is issued by the QR flow and lives only in the file at
-/// `credentials_file` — written by `kian wechat login`, never in
-/// `kian.yaml`, never an env var (ADR-018's recorded deviation).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WechatChannelSection {
-    /// iLink API base (overridable for private deployments and local
-    /// mocks; must be an http(s) URL).
-    #[serde(default = "default_wechat_api_base")]
-    pub api_base: String,
-    /// Path of the credential file written by `kian wechat login`
-    /// (required, fail-closed at serve assembly: missing/unreadable/
-    /// malformed refuses startup naming the command).
-    pub credentials_file: String,
-    /// `from_user_id` → routing topic. The keys are exactly the
-    /// senders the receive loop admits (the allowlist); at least one
-    /// entry is required (fail-closed).
-    pub topics: BTreeMap<String, String>,
-    /// Client long-poll deadline, milliseconds (the server holds the
-    /// request ~35 s; the client waits longer).
-    #[serde(default = "default_wechat_poll_timeout_ms")]
-    pub poll_timeout_ms: u64,
-    /// Optional best-effort reply-token state file (ADR-026); defaults
-    /// to `<credentials_file>.context-state.json`.
-    #[serde(default)]
-    pub context_state_file: Option<String>,
-    /// How long a persisted reply token stays usable (default 1 h).
-    #[serde(default = "default_wechat_context_ttl_ms")]
-    pub context_ttl_ms: u64,
-}
-
-fn default_wechat_api_base() -> String {
-    kian_superagent::WECHAT_DEFAULT_API_BASE.to_string()
-}
-
-fn default_wechat_poll_timeout_ms() -> u64 {
-    kian_superagent::wechat::DEFAULT_POLL_TIMEOUT.as_millis() as u64
-}
-
-fn default_wechat_context_ttl_ms() -> u64 {
-    kian_superagent::wechat::context_state::DEFAULT_CONTEXT_TTL.as_millis() as u64
-}
-
-impl WechatChannelSection {
-    /// Converts to the bundle's runtime config, fail-closed on the
-    /// credential file: a missing/unreadable/malformed file is a
-    /// startup error naming `kian wechat login` (the operator action)
-    /// — never a silent default, never a token in `kian.yaml`.
-    pub fn to_runtime(&self, name: &str) -> Result<kian_superagent::WechatConfig, ConfigError> {
-        let mut config = kian_superagent::WechatConfig::new(
-            self.api_base.clone(),
-            self.credentials_file.trim(),
-            self.topics.clone(),
-        );
-        config.poll_timeout = std::time::Duration::from_millis(self.poll_timeout_ms);
-        config.context_ttl = std::time::Duration::from_millis(self.context_ttl_ms);
-        if let Some(path) = self
-            .context_state_file
-            .as_deref()
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-        {
-            config.context_state_file = path.into();
-        }
-        config
-            .validate()
-            .map(|_| ())
-            .map_err(|e| invalid(format!("superagent.channels `{name}` (type wechat): {e}")))?;
-        Ok(config)
-    }
-}
-
 /// Wire form of a subscription rule's match condition (the natural
 /// YAML/JSON spelling of the plan's `always|mentions(str)|topic(str)`):
 /// the bare keyword `always`, or a one-key map `{mentions: t}` /
@@ -3699,8 +3393,12 @@ impl SuperAgentConfig {
                      which is not declared in superagent.channels"
                 ))
             })?;
-            if !kian_superagent::answers::ANSWER_CHANNEL_TYPES
-                .contains(&declared.channel_type.as_str())
+            // The kernel validates the types it owns; an extension type is
+            // opaque here and is checked at assembly, where the host's
+            // declared answer-capable types are known (ADR-103).
+            if KNOWN_CHANNEL_TYPES.contains(&declared.channel_type.as_str())
+                && !kian_superagent::answers::ANSWER_CHANNEL_TYPES
+                    .contains(&declared.channel_type.as_str())
             {
                 return Err(invalid(format!(
                     "superagent.confirm_answers.channels[{i}] references channel `{channel}` of \
@@ -3735,19 +3433,17 @@ impl SuperAgentConfig {
     }
 
     /// The runtime untrusted set (+ +): the configured
-    /// `untrusted_channels` list **plus every lark- and github-typed
-    /// channel** — real inbound text is attacker-controllable, so a
-    /// real channel is untrusted by default (listing it again is
+    /// `untrusted_channels` list **plus every github-typed channel** — real
+    /// inbound text is attacker-controllable,
+    /// so a real channel is untrusted by default (listing it again is
     /// harmless; opting out is deliberately not offered — trust must
-    /// be a considered change, not a missing default).
+    /// be a considered change, not a missing default). An out-of-tree
+    /// channel type is contributed by an extension host, which decides
+    /// trust at assembly (ADR-100).
     pub fn runtime_untrusted_set(&self) -> Result<std::collections::BTreeSet<String>, ConfigError> {
         let mut set = self.untrusted_channel_set()?;
         for (name, channel) in &self.channels {
-            if channel.channel_type == kian_superagent::LARK_CHANNEL_TYPE
-                || channel.channel_type == kian_superagent::GITHUB_CHANNEL_TYPE
-                || channel.channel_type == kian_superagent::WECHAT_CHANNEL_TYPE
-                || channel.channel_type == kian_superagent::IMESSAGE_CHANNEL_TYPE
-            {
+            if channel.channel_type == kian_superagent::GITHUB_CHANNEL_TYPE {
                 set.insert(name.clone());
             }
         }
@@ -3755,12 +3451,12 @@ impl SuperAgentConfig {
     }
 }
 
-/// Every channel adapter type `serve` knows how to build (v1:
-/// the first-class mock; the real lark adapter; the timer input source;
-/// the github channel + webhook receiver; the wechat iLink channel; the
-/// imessage channel over its macOS bridge).
-pub const KNOWN_CHANNEL_TYPES: [&str; 6] =
-    ["mock-im", "lark", "timer", "github", "wechat", "imessage"];
+/// Every channel adapter type the kernel itself assembles (the
+/// first-class mock; the timer input source; the github channel + webhook
+/// receiver). Every other
+/// `type:` is an out-of-tree extension type claimed by the extension host
+/// at assembly (ADR-100); lark moved there in ADR-101 and wechat in ADR-102.
+pub const KNOWN_CHANNEL_TYPES: [&str; 3] = ["mock-im", "timer", "github"];
 
 /// The `workers:` section (R12, spec C1): the dynamic-membership
 /// registration listener. Workers dial in and self-register; joining or
@@ -4776,38 +4472,6 @@ impl ServeConfig {
                 .map_err(|e| invalid(format!("artifacts: {e}")))?;
         }
 
-        // The `web:` section (ADR-057, P2b): a parseable http(s) origin,
-        // a positive timeout, a search page size inside the provider's
-        // documented 1–50 range, and a named (non-blank) key env. The
-        // key **value** check is a serve-startup check (assembly reads
-        // the env once), exactly like the workers' `token_env`.
-        if let Some(web) = self.web.as_ref() {
-            let parsed = reqwest::Url::parse(&web.base_url).map_err(|e| {
-                invalid(format!(
-                    "web.base_url `{}` is not a valid URL: {e}",
-                    web.base_url
-                ))
-            })?;
-            if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none() {
-                return Err(invalid(format!(
-                    "web.base_url `{}` must be an absolute http(s) URL with a host",
-                    web.base_url
-                )));
-            }
-            if web.timeout_ms == 0 {
-                return Err(invalid("web.timeout_ms must be > 0"));
-            }
-            if web.api_key_env.trim().is_empty() {
-                return Err(invalid("web.api_key_env must not be blank"));
-            }
-            if !(1..=50).contains(&web.search.max_results) {
-                return Err(invalid(format!(
-                    "web.search.max_results must be between 1 and 50 (got {})",
-                    web.search.max_results
-                )));
-            }
-        }
-
         // The `defer:` section (ADR-060, P4): deferral is only
         // meaningful when the price book declares peak windows (without
         // them every minute is off peak and every defer: off_peak would
@@ -4835,48 +4499,6 @@ impl ServeConfig {
                 return Err(invalid(
                     "defer: the configured peak windows cover the whole week — no off-peak                      instant exists, so defer: off_peak could never wait",
                 ));
-            }
-        }
-
-        // The media: section (ADR-061, P5a): the adapter needs the
-        // artifact store in both directions, a parseable http(s) origin,
-        // a positive timeout and a named (non-blank) key env; the format
-        // is the provider closed set.
-        if let Some(media) = self.media.as_ref() {
-            if self.artifacts.is_none() {
-                return Err(invalid(
-                    "media: requires an artifacts: section - the media tools move bytes through the content-addressed store (ADR-061)",
-                ));
-            }
-            let parsed = reqwest::Url::parse(&media.base_url).map_err(|e| {
-                invalid(format!(
-                    "media.base_url {} is not a valid URL: {e}",
-                    media.base_url
-                ))
-            })?;
-            if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none() {
-                return Err(invalid(format!(
-                    "media.base_url {} must be an absolute http(s) URL with a host",
-                    media.base_url
-                )));
-            }
-            if media.timeout_ms == 0 {
-                return Err(invalid("media.timeout_ms must be > 0"));
-            }
-            if media.api_key_env.trim().is_empty() {
-                return Err(invalid("media.api_key_env must not be blank"));
-            }
-            if media.max_input_bytes == 0 {
-                return Err(invalid(
-                    "media.max_input_bytes must be > 0 (a zero bound refuses every artifact)",
-                ));
-            }
-            if !kian_media::SPEECH_FORMATS.contains(&media.default_format.as_str()) {
-                return Err(invalid(format!(
-                    "media.default_format {} is not a supported synthesis container (known: {})",
-                    media.default_format,
-                    kian_media::SPEECH_FORMATS.join(", ")
-                )));
             }
         }
 
@@ -4910,52 +4532,19 @@ impl ServeConfig {
                 ));
             }
             for (name, channel) in &sa.channels {
-                if !KNOWN_CHANNEL_TYPES.contains(&channel.channel_type.as_str()) {
+                // an in-tree adapter type owns its exact grammar: any other
+                // key is a typo (the pre-flatten `deny_unknown_fields`
+                // behavior). An extension type (`KNOWN_CHANNEL_TYPES` does
+                // not name it) is claimed by the out-of-tree host at assembly
+                // (ADR-100); its section lives in `channel.extension`.
+                if KNOWN_CHANNEL_TYPES.contains(&channel.channel_type.as_str())
+                    && !channel.extension.is_empty()
+                {
+                    let keys: Vec<&str> = channel.extension.keys().map(String::as_str).collect();
                     return Err(invalid(format!(
-                        "superagent.channels `{name}` has unknown type `{}` (known: {})",
-                        channel.channel_type,
-                        KNOWN_CHANNEL_TYPES.join(", ")
+                        "superagent.channels `{name}` (type {}) has unknown keys {keys:?}; a                          known channel type accepts only its documented section",
+                        channel.channel_type
                     )));
-                }
-                // the `lark:` section is presence-locked to
-                // `type: lark` in both directions, and its contents
-                // validate fail-closed (a lark channel is unusable
-                // without a real topic map and a positive cadence).
-                match (&channel.lark, channel.channel_type.as_str()) {
-                    (Some(section), "lark") => {
-                        if section.topics.is_empty() {
-                            return Err(invalid(format!(
-                                "superagent.channels `{name}`.lark.topics must declare at \
-                                 least one chat id → topic entry"
-                            )));
-                        }
-                        for (chat_id, topic) in &section.topics {
-                            if chat_id.trim().is_empty() || topic.trim().is_empty() {
-                                return Err(invalid(format!(
-                                    "superagent.channels `{name}`.lark.topics entries must be \
-                                     non-empty (`{chat_id}`)"
-                                )));
-                            }
-                        }
-                        if section.poll_interval_ms == 0 {
-                            return Err(invalid(format!(
-                                "superagent.channels `{name}`.lark.poll_interval_ms must be > 0"
-                            )));
-                        }
-                    }
-                    (Some(_), other) => {
-                        return Err(invalid(format!(
-                            "superagent.channels `{name}`: the `lark:` section belongs to \
-                             `type: lark` channels only (this channel is `type: {other}`)"
-                        )));
-                    }
-                    (None, "lark") => {
-                        return Err(invalid(format!(
-                            "superagent.channels `{name}` (type lark) requires a `lark:` section \
-                             (api_base?, poll_interval_ms?, topics)"
-                        )));
-                    }
-                    (None, _) => {}
                 }
                 // the `timer:` section is presence-locked to
                 // `type: timer` in both directions; its cadence
@@ -5014,177 +4603,6 @@ impl ServeConfig {
                     }
                     (None, _) => {}
                 }
-                // the `wechat:` section is presence-locked to
-                // `type: wechat` in both directions; its shape
-                // validates fail-closed (the credential FILE is
-                // deliberately not checked here — `kian wechat login`
-                // runs before it exists; serve assembly's
-                // `to_runtime` is the fail-closed credential gate).
-                match (&channel.wechat, channel.channel_type.as_str()) {
-                    (Some(section), "wechat") => {
-                        if section.credentials_file.trim().is_empty() {
-                            return Err(invalid(format!(
-                                "superagent.channels `{name}`.wechat.credentials_file is \
-                                 required (the path `kian wechat login` writes; the bot token \
-                                 never lives in kian.yaml)"
-                            )));
-                        }
-                        if section.topics.is_empty() {
-                            return Err(invalid(format!(
-                                "superagent.channels `{name}`.wechat.topics must declare at \
-                                 least one user id → topic entry (the receive allowlist)"
-                            )));
-                        }
-                        for (user_id, topic) in &section.topics {
-                            if user_id.trim().is_empty() || topic.trim().is_empty() {
-                                return Err(invalid(format!(
-                                    "superagent.channels `{name}`.wechat.topics entries must \
-                                     be non-empty (`{user_id}`)"
-                                )));
-                            }
-                        }
-                        if section.poll_timeout_ms == 0 {
-                            return Err(invalid(format!(
-                                "superagent.channels `{name}`.wechat.poll_timeout_ms must be \
-                                 > 0 (above the server's ~35 s hold)"
-                            )));
-                        }
-                        if section.context_ttl_ms == 0 {
-                            return Err(invalid(format!(
-                                "superagent.channels `{name}`.wechat.context_ttl_ms must be > 0"
-                            )));
-                        }
-                        if section
-                            .context_state_file
-                            .as_deref()
-                            .is_some_and(|p| p.trim().is_empty())
-                        {
-                            return Err(invalid(format!(
-                                "superagent.channels `{name}`.wechat.context_state_file must \
-                                 not be blank when present (omit it to derive the default)"
-                            )));
-                        }
-                        let api_base = section.api_base.trim();
-                        if !kian_superagent::wechat::is_http_base(api_base) {
-                            return Err(invalid(format!(
-                                "superagent.channels `{name}`.wechat.api_base must be an \
-                                 http(s):// URL with a non-empty host (https in production; \
-                                 http:// is accepted for local mocks), got `{}`",
-                                section.api_base
-                            )));
-                        }
-                    }
-                    (Some(_), other) => {
-                        return Err(invalid(format!(
-                            "superagent.channels `{name}`: the `wechat:` section belongs to \
-                             `type: wechat` channels only (this channel is `type: {other}`)"
-                        )));
-                    }
-                    (None, "wechat") => {
-                        return Err(invalid(format!(
-                            "superagent.channels `{name}` (type wechat) requires a `wechat:` \
-                             section (api_base?, credentials_file, topics, poll_timeout_ms?)"
-                        )));
-                    }
-                    (None, _) => {}
-                }
-                // the `imessage:` section is presence-locked to
-                // `type: imessage` in both directions; its shape
-                // validates fail-closed. The bridge token is env-only
-                // and checked at assembly (`to_runtime`) — never here.
-                match (&channel.imessage, channel.channel_type.as_str()) {
-                    (Some(section), "imessage") => {
-                        if section.bridge_url.trim().is_empty() {
-                            return Err(invalid(format!(
-                                "superagent.channels `{name}`.imessage.bridge_url is required \
-                                 (the macOS bridge base URL; loopback/tunnel)"
-                            )));
-                        }
-                        if !kian_superagent::is_http_base(section.bridge_url.trim()) {
-                            return Err(invalid(format!(
-                                "superagent.channels `{name}`.imessage.bridge_url must be an \
-                                 http(s):// URL with a non-empty host, got `{}`",
-                                section.bridge_url
-                            )));
-                        }
-                        if section.topics.is_empty() {
-                            return Err(invalid(format!(
-                                "superagent.channels `{name}`.imessage.topics must declare at \
-                                 least one handle → topic entry (the receive and send allowlist)"
-                            )));
-                        }
-                        for (handle, topic) in &section.topics {
-                            if handle.trim().is_empty() || topic.trim().is_empty() {
-                                return Err(invalid(format!(
-                                    "superagent.channels `{name}`.imessage.topics entries must \
-                                     be non-empty (`{handle}`)"
-                                )));
-                            }
-                        }
-                        if let Err(error) =
-                            kian_superagent::ImessageService::parse(&section.service)
-                        {
-                            return Err(invalid(format!(
-                                "superagent.channels `{name}`.imessage.service: {error}"
-                            )));
-                        }
-                        if section.wait_ms > kian_superagent::imessage::bridge::MAX_WAIT_MS {
-                            return Err(invalid(format!(
-                                "superagent.channels `{name}`.imessage.wait_ms must be at most \
-                                 {} (the bridge's long-poll cap)",
-                                kian_superagent::imessage::bridge::MAX_WAIT_MS
-                            )));
-                        }
-                        if section.poll_timeout_ms <= section.wait_ms.saturating_add(5_000) {
-                            return Err(invalid(format!(
-                                "superagent.channels `{name}`.imessage.poll_timeout_ms must \
-                                 exceed wait_ms by more than 5 s"
-                            )));
-                        }
-                        if section.send_timeout_ms == 0 {
-                            return Err(invalid(format!(
-                                "superagent.channels `{name}`.imessage.send_timeout_ms must be \
-                                 > 0"
-                            )));
-                        }
-                        if section.max_send_chars < 100 {
-                            return Err(invalid(format!(
-                                "superagent.channels `{name}`.imessage.max_send_chars must be \
-                                 at least 100"
-                            )));
-                        }
-                        if section.attachments == AttachmentMode::Bytes && self.media.is_none() {
-                            return Err(invalid(format!(
-                                "superagent.channels `{name}`.imessage.attachments is `bytes` \
-                                 but the config has no `media:` section: the fetched bytes have \
-                                 no edge to consume them and would reach the model as text — \
-                                 add `media:` (with `artifacts:`) or use `attachments: metadata`"
-                            )));
-                        }
-                        if section.voice && self.media.is_none() {
-                            return Err(invalid(format!(
-                                "superagent.channels `{name}`.imessage.voice is `true` but the \
-                                 config has no `media:` section: a voice reply is synthesized by \
-                                 the media edge and stored in the artifact store before the \
-                                 adapter can send it — add `media:` (with `artifacts:`) or use \
-                                 `voice: false`"
-                            )));
-                        }
-                    }
-                    (Some(_), other) => {
-                        return Err(invalid(format!(
-                            "superagent.channels `{name}`: the `imessage:` section belongs to \
-                             `type: imessage` channels only (this channel is `type: {other}`)"
-                        )));
-                    }
-                    (None, "imessage") => {
-                        return Err(invalid(format!(
-                            "superagent.channels `{name}` (type imessage) requires an \
-                             `imessage:` section (bridge_url, topics, service?, timing?)"
-                        )));
-                    }
-                    (None, _) => {}
-                }
             }
             // at most one `type: github` channel — the single
             // `POST /webhooks/github` route feeds exactly one channel
@@ -5198,33 +4616,6 @@ impl ServeConfig {
                 return Err(invalid(
                     "superagent.channels may declare at most one `type: github` channel (the \
                      single POST /webhooks/github route feeds exactly one)",
-                ));
-            }
-            // at most one `type: wechat` channel — phase 1 is a
-            // single-account channel (CHANNEL-WECHAT §12; the
-            // credential file names one bot token).
-            let wechat_count = sa
-                .channels
-                .values()
-                .filter(|channel| channel.channel_type == kian_superagent::WECHAT_CHANNEL_TYPE)
-                .count();
-            if wechat_count > 1 {
-                return Err(invalid(
-                    "superagent.channels may declare at most one `type: wechat` channel \
-                     (phase 1 is single-account: one credential file, one bot token)",
-                ));
-            }
-            // at most one `type: imessage` channel — one bridge is one
-            // Messages account in phase 1 (CHANNEL-IMESSAGE §7).
-            let imessage_count = sa
-                .channels
-                .values()
-                .filter(|channel| channel.channel_type == kian_superagent::IMESSAGE_CHANNEL_TYPE)
-                .count();
-            if imessage_count > 1 {
-                return Err(invalid(
-                    "superagent.channels may declare at most one `type: imessage` channel \
-                     (phase 1 is single-account: one bridge, one Messages account)",
                 ));
             }
             // (CRON-MODEL §3.3) the cron declarations validate
@@ -5509,6 +4900,15 @@ impl ServeConfig {
             return Err(invalid("sse.poll_interval_ms must be > 0"));
         }
 
+        // The `extensions:` section (ADR-098) is opaque to the kernel: an
+        // out-of-tree host interprets its own entries. Only the names are
+        // checked here — a blank name is a typo, not a section.
+        for name in self.extensions.keys() {
+            if name.trim().is_empty() {
+                return Err(invalid("extensions: section names must not be blank"));
+            }
+        }
+
         // The recovery section must parse through 's fail-closed
         // loader (unknown classes / malformed actions are errors).
         self.policy()?;
@@ -5615,10 +5015,11 @@ impl ServeConfig {
 
     /// The bundle-edge tools ride the mounted list, not the YAML: when a
     /// section is enabled its tool names are appended to every compiled
-    /// agent — `artifact_read` for `artifacts:` (ADR-056), `web_search`
-    /// / `web_fetch` for `web:` (ADR-057). The matching plugin always
-    /// registers those names whenever the section is on, so the mounted
-    /// name resolves; absent sections leave the list untouched.
+    /// agent — `artifact_read` for `artifacts:` (ADR-056), the extension
+    /// host's schemas (ADR-098, including the ADR-104 media tools). The
+    /// matching plugin always registers those
+    /// names whenever the provider is mounted, so the mounted name resolves;
+    /// absent sections leave the list untouched.
     fn with_bundle_tools(&self, mut def: AgentDef) -> AgentDef {
         let mut mount = |name: &str, enabled: bool| {
             if enabled && !def.tools.iter().any(|tool| tool == name) {
@@ -5626,11 +5027,9 @@ impl ServeConfig {
             }
         };
         mount("artifact_read", self.artifacts.is_some());
-        mount("web_search", self.web.is_some());
-        mount("web_fetch", self.web.is_some());
-        mount("image_ocr", self.media.is_some());
-        mount("audio_transcribe", self.media.is_some());
-        mount("speech_synthesize", self.media.is_some());
+        for name in &self.extension_tools {
+            mount(name.as_str(), true);
+        }
         def
     }
 
@@ -5893,7 +5292,7 @@ pub struct CronDiskSection {
 
 impl CronDiskSection {
     /// The section with §6.4's defaults applied — what
-    /// [`crate::cron_worktree::WorktreePolicy`] is built from.
+    /// [`WorktreePolicy`] is built from.
     pub fn resolved(&self) -> CronDiskLimits {
         CronDiskLimits {
             min_free_gib: self.min_free_gib.unwrap_or(CRON_DEFAULT_MIN_FREE_GIB),
@@ -6002,7 +5401,7 @@ pub struct CronHarnessSection {
 
 impl CronHarnessSection {
     /// The section with the documented defaults applied — what
-    /// [`crate::cron_worktree::DshTurnRunner`] is built from.
+    /// the bundle's worktree dispatcher is built from.
     pub fn resolved(&self) -> CronHarnessSettings {
         let profile = if self.raw {
             None
@@ -6206,7 +5605,7 @@ pub struct CronWorktreePlan {
     /// `worktree.repo`; `None` = the process's working directory.
     pub repo: Option<std::path::PathBuf>,
     /// The resolved §6.2/§6.4 policy.
-    pub policy: crate::cron_worktree::WorktreePolicy,
+    pub policy: WorktreePolicy,
 }
 
 /// Wire form of a schedule's `target` (CRON-MODEL §3.2): the untagged pair
@@ -6622,7 +6021,7 @@ impl CronSection {
                 None => None,
                 Some(CronWorktreeDef::Flag(false)) => None,
                 Some(declared) => {
-                    let mut policy = crate::cron_worktree::WorktreePolicy::from_section(self);
+                    let mut policy = WorktreePolicy::from_section(self);
                     let mut repo: Option<std::path::PathBuf> = None;
                     if let CronWorktreeDef::Policy(declared) = declared {
                         if let Some(raw) = declared.repo.as_deref() {
@@ -6764,14 +6163,125 @@ pub fn reject_cron_targeting_the_rotating_router(
     Ok(())
 }
 
+/// Default retention for *preserved* worktrees (§6.4), hours.
+pub const DEFAULT_RETAIN_HOURS: u64 = 72;
+/// Default cap on the captured `git diff` (§6.2), KiB.
+pub const DEFAULT_MAX_DIFF_KB: u64 = 512;
+/// Default total cap across *all* cron worktrees (CRON-MODEL §6.4), MiB.
+pub const DEFAULT_DISK_CAP_MB: u64 = 20480;
+/// Default free-space preflight floor (§6.4), MiB (80 GiB, sized for Rust build
+/// trees) — the effective floor is the larger of this and
+/// [`DEFAULT_MIN_FREE_PERCENT`] (25%) of the filesystem.
+pub const DEFAULT_MIN_FREE_MIB: u64 = 81920;
+/// Default free-space preflight floor, percent of the filesystem (§6.4).
+pub const DEFAULT_MIN_FREE_PERCENT: u64 = 25;
+/// Default cap on a *single* worktree (§6.4), MiB.
+pub const DEFAULT_MAX_WORKTREE_MIB: u64 = 2048;
+/// Default bound on each stored stdout/stderr/diff of a firing (§6.2), KiB.
+pub const DEFAULT_MAX_OUTPUT_KIB: u64 = 256;
+
+/// The `worktree:` policy of a schedule (§3.1/§6), resolved with §6's
+/// defaults. `CronRuntimeSchedule` carries no policy of its own yet, so the
+/// dispatcher owns the resolved copy and the future config plumbing feeds it
+/// here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreePolicy {
+    /// `worktree.root`; `None` means `<repo>/.git/kian-worktrees` (§6.3).
+    pub root: Option<std::path::PathBuf>,
+    /// `worktree.base`; `None` means `HEAD` of `worktree.repo` (§6.2).
+    pub base: Option<String>,
+    /// Leave a failed firing's worktree behind for inspection (§6.2).
+    pub keep_on_failure: bool,
+    /// Bound on the total size of `root`, MiB (§6.4).
+    pub disk_cap_mb: u64,
+    /// Age at which a preserved worktree is GC'd, hours (§6.4).
+    pub retain_hours: u64,
+    /// Cap on the captured diff, KiB (§6.2).
+    pub max_diff_kb: u64,
+    /// Free-space preflight floor (§6.4), MiB.
+    pub min_free_mib: u64,
+    /// Free-space preflight floor as a percent of the filesystem (§6.4).
+    pub min_free_percent: u64,
+    /// Cap on a single worktree (§6.4), MiB.
+    pub max_worktree_mib: u64,
+    /// Bound on each stored stdout/stderr/diff of a firing (§6.2), KiB.
+    pub max_output_kib: u64,
+}
+
+impl Default for WorktreePolicy {
+    fn default() -> Self {
+        Self {
+            root: None,
+            base: None,
+            keep_on_failure: true,
+            disk_cap_mb: DEFAULT_DISK_CAP_MB,
+            retain_hours: DEFAULT_RETAIN_HOURS,
+            max_diff_kb: DEFAULT_MAX_DIFF_KB,
+            min_free_mib: DEFAULT_MIN_FREE_MIB,
+            min_free_percent: DEFAULT_MIN_FREE_PERCENT,
+            max_worktree_mib: DEFAULT_MAX_WORKTREE_MIB,
+            max_output_kib: DEFAULT_MAX_OUTPUT_KIB,
+        }
+    }
+}
+
+impl WorktreePolicy {
+    /// The disk cap in bytes.
+    pub fn disk_cap_bytes(&self) -> u64 {
+        self.disk_cap_mb.saturating_mul(1024 * 1024)
+    }
+
+    /// The diff cap in bytes.
+    pub fn max_diff_bytes(&self) -> usize {
+        self.max_diff_kb.saturating_mul(1024) as usize
+    }
+}
+
+impl WorktreePolicy {
+    /// The §6.4 per-worktree cap in bytes.
+    pub fn max_worktree_bytes(&self) -> u64 {
+        self.max_worktree_mib.saturating_mul(1024 * 1024)
+    }
+
+    /// The §6.2 bound on each stored stdout/stderr/diff, in bytes.
+    pub fn max_output_bytes(&self) -> usize {
+        self.max_output_kib.saturating_mul(1024) as usize
+    }
+
+    /// The §6.4 free-space floor: `min_free_mib`, or `min_free_percent` of
+    /// `total_bytes`, whichever is larger.
+    pub fn min_free_floor_bytes(&self, total_bytes: u64) -> u64 {
+        let by_size = self.min_free_mib.saturating_mul(1024 * 1024);
+        // One division, in u128: `total / 100 * percent` would drop the
+        // remainder twice over and land the floor below the documented value.
+        let by_percent = u64::try_from(
+            u128::from(total_bytes) * u128::from(self.min_free_percent.min(100)) / 100,
+        )
+        .unwrap_or(u64::MAX);
+        by_size.max(by_percent)
+    }
+
+    /// The policy the `superagent.cron.disk` knobs resolve to (§3.1/§6.4).
+    pub fn from_section(section: &CronSection) -> Self {
+        let disk = section.disk.resolved();
+        Self {
+            disk_cap_mb: disk.total_cap_mib,
+            min_free_mib: disk.min_free_gib.saturating_mul(1024),
+            min_free_percent: disk.min_free_percent,
+            max_worktree_mib: disk.max_worktree_mib,
+            max_output_kib: disk.max_output_kib,
+            ..Self::default()
+        }
+    }
+}
+
 /// The worktree arm(s) the resident ticker arms: one dispatcher per
 /// schedule that asked for isolation, keyed by schedule id. Each schedule
 /// keeps its own `worktree.repo` — a global "first schedule wins" rule
 /// silently ran one repo's audit in another repo's tree.
 pub fn cron_worktree_plans(
     schedules: &[CronRuntimeSchedule],
-) -> std::collections::BTreeMap<String, (std::path::PathBuf, crate::cron_worktree::WorktreePolicy)>
-{
+) -> std::collections::BTreeMap<String, (std::path::PathBuf, WorktreePolicy)> {
     schedules
         .iter()
         .filter_map(|schedule| {
@@ -8267,7 +7777,7 @@ jobs:
     }
 
     /// the answer surface (phase 3a): absent = off, declared
-    /// mock-im/imessage channels convert, and every unsound
+    /// mock-im channels convert, and every unsound
     /// declaration refuses to boot instead of answering nothing.
     #[test]
     fn superagent_confirm_answers_parse_and_convert() {
@@ -8355,160 +7865,6 @@ jobs:
             error.contains("must not be empty"),
             "unexpected error: {error}"
         );
-    }
-
-    // -----------------------------------------------------------------------
-    // the lark channel wire layer
-    // -----------------------------------------------------------------------
-
-    /// A lark channel declaration spliced into the golden fixture (the
-    /// section carries no credentials — they are env-only).
-    fn lark_yaml(extra: &str) -> String {
-        superagent_yaml().replacen(
-            "  channels:\n    mock-im:",
-            &format!("  channels:\n    lark:\n      type: lark\n{extra}    mock-im:"),
-            1,
-        )
-    }
-
-    #[test]
-    fn lark_channel_config_parses_with_defaults() {
-        let yaml = lark_yaml(
-            "      lark:\n        topics:\n          oc_chat1: ci\n          oc_chat2: ops\n",
-        );
-        let cfg = ServeConfig::parse(&yaml).expect("lark config parses");
-        let sa = cfg.superagent.as_ref().unwrap();
-        let lark = sa.channels["lark"].lark.as_ref().expect("lark section");
-        assert_eq!(lark.api_base, "https://open.feishu.cn");
-        assert_eq!(lark.poll_interval_ms, 5_000);
-        assert_eq!(
-            lark.topics,
-            BTreeMap::from([
-                ("oc_chat1".to_string(), "ci".to_string()),
-                ("oc_chat2".to_string(), "ops".to_string())
-            ])
-        );
-
-        // Explicit overrides parse.
-        let yaml = lark_yaml(
-            "      lark:\n        api_base: \"https://feishu.private\"\n        poll_interval_ms: 500\n        topics:\n          oc_chat1: ci\n",
-        );
-        let cfg = ServeConfig::parse(&yaml).expect("lark overrides parse");
-        let lark = cfg.superagent.as_ref().unwrap().channels["lark"]
-            .lark
-            .as_ref()
-            .unwrap();
-        assert_eq!(lark.api_base, "https://feishu.private");
-        assert_eq!(lark.poll_interval_ms, 500);
-    }
-
-    #[test]
-    fn lark_channel_config_fails_closed_both_directions() {
-        // `type: lark` without a `lark:` section.
-        let error = ServeConfig::parse(&lark_yaml("")).unwrap_err().to_string();
-        assert!(
-            error.contains("requires a `lark:` section"),
-            "unexpected error: {error}"
-        );
-
-        // A `lark:` section on a non-lark channel.
-        let misplaced = superagent_yaml().replacen(
-            "    mock-im:\n      type: mock-im",
-            "    mock-im:\n      type: mock-im\n      lark:\n        topics:\n          oc_chat1: ci",
-            1,
-        );
-        let error = ServeConfig::parse(&misplaced).unwrap_err().to_string();
-        assert!(
-            error.contains("belongs to `type: lark` channels only"),
-            "unexpected error: {error}"
-        );
-
-        // Empty topic table / empty entries / zero cadence.
-        for (extra, needle) in [
-            ("      lark:\n        topics: {}\n", "at least one chat id"),
-            (
-                "      lark:\n        topics:\n          \"\": ci\n",
-                "must be non-empty",
-            ),
-            (
-                "      lark:\n        poll_interval_ms: 0\n        topics:\n          oc_chat1: ci\n",
-                "poll_interval_ms must be > 0",
-            ),
-        ] {
-            let error = ServeConfig::parse(&lark_yaml(extra))
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains(needle), "unexpected error: {error}");
-        }
-    }
-
-    #[test]
-    fn lark_credentials_fail_closed_at_startup() {
-        let cfg = ServeConfig::parse(&lark_yaml(
-            "      lark:\n        topics:\n          oc_chat1: ci\n",
-        ))
-        .expect("config parses (credentials are checked at conversion)");
-        let sa = cfg.superagent.as_ref().unwrap();
-        let section = sa.channels["lark"].lark.as_ref().unwrap();
-
-        // Absent credentials → a startup error naming the env vars.
-        let error = section
-            .to_runtime("lark", None, None)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("KIAN_LARK_APP_ID") && error.contains("never live in kian.yaml"),
-            "unexpected error: {error}"
-        );
-        // Blank app id is a missing credential; same for the secret.
-        let error = section
-            .to_runtime("lark", Some("  ".into()), Some("s".into()))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("KIAN_LARK_APP_ID"),
-            "unexpected error: {error}"
-        );
-        let error = section
-            .to_runtime("lark", Some("cli_x".into()), Some("".into()))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("KIAN_LARK_APP_SECRET"),
-            "unexpected error: {error}"
-        );
-
-        // Present credentials convert to a validated runtime config.
-        let runtime = section
-            .to_runtime("lark", Some("cli_x".into()), Some("sec".into()))
-            .expect("credentials build");
-        assert_eq!(runtime.app_id, "cli_x");
-        assert_eq!(runtime.topics["oc_chat1"], "ci");
-        assert_eq!(runtime.poll_interval.as_millis(), 5_000);
-    }
-
-    #[test]
-    fn lark_channels_are_untrusted_by_default() {
-        let yaml = lark_yaml("      lark:\n        topics:\n          oc_chat1: ci\n");
-        let cfg = ServeConfig::parse(&yaml).expect("lark config parses");
-        let sa = cfg.superagent.as_ref().unwrap();
-
-        // Not listed in untrusted_channels…
-        assert!(sa.untrusted_channels.is_empty());
-        // …but the runtime set (what assembly passes to the bundle)
-        // includes the lark-typed channel, and only it.
-        let set = sa.runtime_untrusted_set().expect("runtime set converts");
-        assert_eq!(
-            set,
-            std::collections::BTreeSet::from(["lark".to_string()]),
-            "real channels are untrusted by default"
-        );
-
-        // Without any lark channel the runtime set equals the legacy
-        // configured set exactly (behavior unchanged).
-        let plain = ServeConfig::parse(&superagent_yaml()).expect("golden parses");
-        let sa = plain.superagent.as_ref().unwrap();
-        assert!(sa.runtime_untrusted_set().unwrap().is_empty());
     }
 
     #[test]
@@ -8620,19 +7976,38 @@ jobs:
     }
 
     #[test]
-    fn superagent_unknown_channel_type_is_rejected() {
-        // note: the fixture originally used `lark` as the unknown
-        // type; lark is a real adapter now. note: same story for
-        // `github` — the probe rides a still-unknown spelling so the
-        // unknown-type arm keeps its subject.
-        let err =
-            ServeConfig::parse(&superagent_yaml().replace("type: mock-im", "type: carrier-pigeon"))
-                .unwrap_err();
-        assert!(
-            err.to_string().contains("unknown type `carrier-pigeon`"),
-            "{}",
-            err
+    fn superagent_unknown_channel_type_parses_as_an_extension_channel() {
+        // ADR-100: a type the kernel does not know is an out-of-tree
+        // channel; its own section is opaque, captured for the host that
+        // claims the type at assembly.
+        let yaml = superagent_yaml().replacen(
+            "    mock-im:\n      type: mock-im",
+            "    mock-im:\n      type: carrier-pigeon\n      carrier-pigeon:\n        coops: 2",
+            1,
         );
+        let cfg = ServeConfig::parse(&yaml).expect("extension channel parses");
+        cfg.validate().expect("extension channel validates");
+        let sa = cfg.superagent.as_ref().expect("superagent section");
+        assert_eq!(sa.channels["mock-im"].channel_type, "carrier-pigeon");
+        assert_eq!(
+            sa.channels["mock-im"].extension["carrier-pigeon"]["coops"].as_i64(),
+            Some(2),
+            "the opaque section is captured for the host"
+        );
+    }
+
+    #[test]
+    fn a_known_channel_type_rejects_unknown_keys() {
+        // the flatten map must not turn a typo in an in-tree channel into a
+        // silently ignored key: a known type accepts only its documented
+        // section.
+        let yaml = superagent_yaml().replacen(
+            "    mock-im:\n      type: mock-im",
+            "    mock-im:\n      type: mock-im\n      bogus_section:\n        x: 1",
+            1,
+        );
+        let err = ServeConfig::parse(&yaml).unwrap_err();
+        assert!(err.to_string().contains("has unknown keys"), "{err}");
     }
 
     // -------------------------------------------------------------------
@@ -8760,367 +8135,6 @@ jobs:
         // A blank token is a missing token.
         let err = github.to_runtime("github", Some("  ".into())).unwrap_err();
         assert!(err.to_string().contains("KIAN_GITHUB_TOKEN"), "{err}");
-    }
-
-    // -----------------------------------------------------------------------
-    // the wechat channel wire layer (CHANNEL-WECHAT §7)
-    // -----------------------------------------------------------------------
-
-    fn wechat_yaml(extra: &str) -> String {
-        superagent_yaml().replacen(
-            "  channels:\n    mock-im:",
-            &format!("  channels:\n    wechat:\n      type: wechat\n{extra}    mock-im:"),
-            1,
-        )
-    }
-
-    /// A wechat section over a temp credential path (the file itself is
-    /// written by the caller — `to_runtime` loads it fail-closed).
-    fn wechat_section_with_credentials(tag: &str) -> (String, std::path::PathBuf) {
-        let path = std::env::temp_dir().join(format!(
-            "kian-wechat-cfg-{tag}-{}.json",
-            uuid::Uuid::new_v4()
-        ));
-        kian_superagent::wechat::credentials::save(
-            &path,
-            &kian_superagent::wechat::credentials::WechatCredentials::new(
-                "https://ilinkai.weixin.qq.com",
-                "fake-bot-token-cfg",
-                "fake-bot-1",
-                "fake-user-1",
-                1730000000000,
-            ),
-        )
-        .expect("write credential fixture");
-        (
-            format!(
-                "      wechat:\n        credentials_file: \"{}\"\n        topics:\n          oUSER@im.wechat: wechat\n",
-                path.display()
-            ),
-            path,
-        )
-    }
-
-    #[test]
-    fn wechat_channel_config_parses_with_defaults() {
-        let (section, cred) = wechat_section_with_credentials("defaults");
-        let cfg = ServeConfig::parse(&wechat_yaml(&section)).expect("wechat config parses");
-        let sa = cfg.superagent.as_ref().unwrap();
-        let wechat = sa.channels["wechat"].wechat.as_ref().expect("section");
-        assert_eq!(wechat.api_base, "https://ilinkai.weixin.qq.com");
-        assert_eq!(wechat.poll_timeout_ms, 45_000);
-        assert_eq!(wechat.context_ttl_ms, 3_600_000);
-        assert_eq!(
-            wechat.topics,
-            BTreeMap::from([("oUSER@im.wechat".to_string(), "wechat".to_string())])
-        );
-        let runtime = wechat.to_runtime("wechat").expect("credentials exist");
-        assert_eq!(runtime.context_ttl, std::time::Duration::from_secs(3600));
-        assert_eq!(
-            runtime.context_state_file,
-            kian_superagent::wechat::context_state::default_state_path(&cred),
-            "default state file sits beside the credential file"
-        );
-
-        // Explicit overrides parse and reach the runtime config.
-        let state = format!("{}.state", cred.display());
-        let overrides = section.replace(
-            "      wechat:\n",
-            &format!(
-                "      wechat:\n        api_base: \"http://127.0.0.1:9\"\n        poll_timeout_ms: 5000\n        context_ttl_ms: 60000\n        context_state_file: \"{state}\"\n"
-            ),
-        );
-        let cfg = ServeConfig::parse(&wechat_yaml(&overrides)).expect("overrides parse");
-        let wechat = cfg.superagent.as_ref().unwrap().channels["wechat"]
-            .wechat
-            .as_ref()
-            .unwrap();
-        assert_eq!(wechat.api_base, "http://127.0.0.1:9");
-        assert_eq!(wechat.poll_timeout_ms, 5_000);
-        assert_eq!(wechat.context_ttl_ms, 60_000);
-        let runtime = wechat.to_runtime("wechat").expect("credentials exist");
-        assert_eq!(runtime.context_ttl, std::time::Duration::from_secs(60));
-        assert_eq!(runtime.context_state_file, std::path::PathBuf::from(&state));
-    }
-
-    #[test]
-    fn wechat_channel_section_is_fail_closed() {
-        // `type: wechat` without a `wechat:` section.
-        let err = ServeConfig::parse(&wechat_yaml("")).unwrap_err();
-        assert!(
-            err.to_string().contains("requires a `wechat:` section"),
-            "{err}"
-        );
-
-        // A `wechat:` section on a non-wechat channel.
-        let misplaced = superagent_yaml().replacen(
-            "    mock-im:\n      type: mock-im",
-            "    mock-im:\n      type: mock-im\n      wechat:\n        credentials_file: ./x.json\n        topics:\n          oU: wechat",
-            1,
-        );
-        let err = ServeConfig::parse(&misplaced).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("belongs to `type: wechat` channels only"),
-            "{err}"
-        );
-
-        // Degenerate shapes refuse (fail-closed, never defaults).
-        for (extra, needle) in [
-            (
-                "      wechat:\n        topics:\n          oUSER@im.wechat: wechat\n",
-                "credentials_file",
-            ),
-            (
-                "      wechat:\n        credentials_file: \"  \"\n        topics:\n          oU: wechat\n",
-                "credentials_file",
-            ),
-            (
-                "      wechat:\n        credentials_file: ./x.json\n        topics: {}\n",
-                "at least one user id",
-            ),
-            (
-                "      wechat:\n        credentials_file: ./x.json\n        topics:\n          \"\": wechat\n",
-                "must be non-empty",
-            ),
-            (
-                "      wechat:\n        credentials_file: ./x.json\n        topics:\n          oU: \"  \"\n",
-                "must be non-empty",
-            ),
-            (
-                "      wechat:\n        credentials_file: ./x.json\n        poll_timeout_ms: 0\n        topics:\n          oU: wechat\n",
-                "poll_timeout_ms must be > 0",
-            ),
-            (
-                "      wechat:\n        credentials_file: ./x.json\n        api_base: \"ftp://bad\"\n        topics:\n          oU: wechat\n",
-                "http(s):// URL",
-            ),
-            (
-                "      wechat:\n        credentials_file: ./x.json\n        api_base: \"http://\"\n        topics:\n          oU: wechat\n",
-                "non-empty host",
-            ),
-        ] {
-            let err = ServeConfig::parse(&wechat_yaml(extra)).unwrap_err();
-            assert!(err.to_string().contains(needle), "unexpected: {err}");
-        }
-    }
-
-    #[test]
-    fn wechat_context_state_is_fail_closed() {
-        // Parse-level: a zero TTL and a blank explicit path refuse.
-        for (extra, needle) in [
-            (
-                "      wechat:\n        credentials_file: ./x.json\n        context_ttl_ms: 0\n        topics:\n          oU: wechat\n",
-                "context_ttl_ms must be > 0",
-            ),
-            (
-                "      wechat:\n        credentials_file: ./x.json\n        context_state_file: \"  \"\n        topics:\n          oU: wechat\n",
-                "context_state_file must",
-            ),
-        ] {
-            let err = ServeConfig::parse(&wechat_yaml(extra)).unwrap_err();
-            assert!(err.to_string().contains(needle), "{err}");
-        }
-        // Runtime-level: the state file may not be the credential file.
-        let (section, cred) = wechat_section_with_credentials("state-same");
-        let same = format!(
-            "      wechat:\n        credentials_file: \"{}\"\n        context_state_file: \"{}\"\n        topics:\n          oUSER@im.wechat: wechat\n",
-            cred.display(),
-            cred.display()
-        );
-        let cfg = ServeConfig::parse(&wechat_yaml(&same)).expect("shape parses");
-        let err = cfg.superagent.as_ref().unwrap().channels["wechat"]
-            .wechat
-            .as_ref()
-            .unwrap()
-            .to_runtime("wechat")
-            .unwrap_err();
-        assert!(err.to_string().contains("must differ"), "{err}");
-        let _ = section;
-    }
-
-    #[test]
-    fn at_most_one_wechat_channel_per_config() {
-        let doubled = superagent_yaml().replacen(
-            "  channels:\n    mock-im:",
-            "  channels:\n    wx1:\n      type: wechat\n      wechat:\n        credentials_file: ./a.json\n        topics:\n          oU: wechat\n    wx2:\n      type: wechat\n      wechat:\n        credentials_file: ./b.json\n        topics:\n          oV: wechat\n    mock-im:",
-            1,
-        );
-        let err = ServeConfig::parse(&doubled).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("at most one `type: wechat` channel"),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn wechat_credentials_fail_closed_at_conversion_naming_the_command() {
-        // Parse is credential-agnostic (login runs before the file
-        // exists); `to_runtime` (serve assembly) is the fail-closed
-        // gate.
-        let missing = "      wechat:\n        credentials_file: ./does-not-exist-wechat.json\n        topics:\n          oUSER@im.wechat: wechat\n";
-        let cfg =
-            ServeConfig::parse(&wechat_yaml(missing)).expect("config parses without the file");
-        let sa = cfg.superagent.as_ref().unwrap();
-        let section = sa.channels["wechat"].wechat.as_ref().unwrap();
-        let err = section.to_runtime("wechat").unwrap_err().to_string();
-        assert!(
-            err.contains("kian wechat login"),
-            "the startup error must name the command: {err}"
-        );
-
-        // A present, valid file converts to the runtime config with
-        // the contract fields.
-        let (section_yaml, path) = wechat_section_with_credentials("converts");
-        let cfg = ServeConfig::parse(&wechat_yaml(&section_yaml)).expect("parses");
-        let section = cfg.superagent.as_ref().unwrap().channels["wechat"]
-            .wechat
-            .as_ref()
-            .unwrap();
-        let runtime = section.to_runtime("wechat").expect("converts");
-        assert_eq!(runtime.api_base, "https://ilinkai.weixin.qq.com");
-        assert_eq!(runtime.credentials_file, path);
-        assert_eq!(runtime.poll_timeout.as_millis(), 45_000);
-        assert_eq!(runtime.topics["oUSER@im.wechat"], "wechat");
-        std::fs::remove_file(&path).ok();
-    }
-
-    #[test]
-    fn wechat_channels_are_untrusted_by_default_and_cross_reference() {
-        let (section, path) = wechat_section_with_credentials("untrusted");
-        // A subscription + speak rule + untrusted_channels listing all
-        // reference the wechat channel by name and validate.
-        let yaml = wechat_yaml(&section)
-            .replace(
-                "  subscriptions:",
-                "  subscriptions:\n    - channel: wechat\n      match: always\n      route: router",
-            )
-            .replace("  channels:", "  untrusted_channels: [wechat]\n  channels:");
-        let cfg = ServeConfig::parse(&yaml).expect("cross-references validate");
-        let sa = cfg.superagent.as_ref().unwrap();
-        // Forced untrusted: listed or not, the wechat channel is in
-        // the runtime set (no opt-out).
-        let set = sa.runtime_untrusted_set().expect("set converts");
-        assert!(set.contains("wechat"), "wechat is untrusted by default");
-
-        // An unknown cross-reference still refuses.
-        let bad = wechat_yaml(&section).replace(
-            "  subscriptions:",
-            "  subscriptions:\n    - channel: wechat-ghost\n      match: always\n      route: router",
-        );
-        let err = ServeConfig::parse(&bad).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("not declared in superagent.channels"),
-            "{err}"
-        );
-        std::fs::remove_file(&path).ok();
-    }
-
-    // -----------------------------------------------------------------------
-    // the imessage channel wire layer (CHANNEL-IMESSAGE §7)
-    // -----------------------------------------------------------------------
-
-    const IMESSAGE_TOKEN_ENV: &str = "KIAN_IMESSAGE_BRIDGE_TOKEN";
-
-    fn imessage_yaml(extra: &str) -> String {
-        superagent_yaml().replacen(
-            "  channels:\n    mock-im:",
-            &format!("  channels:\n    imessage:\n      type: imessage\n{extra}    mock-im:"),
-            1,
-        )
-    }
-
-    const IMESSAGE_SECTION: &str = "      imessage:\n        bridge_url: http://127.0.0.1:7420\n        topics:\n          \"+1 (415) 555-1212\": imessage\n";
-
-    #[test]
-    fn imessage_channel_config_parses_with_defaults() {
-        let cfg =
-            ServeConfig::parse(&imessage_yaml(IMESSAGE_SECTION)).expect("imessage config parses");
-        let sa = cfg.superagent.as_ref().unwrap();
-        let section = sa.channels["imessage"].imessage.as_ref().expect("section");
-        assert_eq!(section.bridge_url, "http://127.0.0.1:7420");
-        assert_eq!(section.service, "auto");
-        assert_eq!(section.wait_ms, 20_000);
-        assert_eq!(section.poll_timeout_ms, 35_000);
-        assert_eq!(section.send_timeout_ms, 30_000);
-        assert_eq!(section.max_send_chars, 2_000);
-        assert_eq!(
-            section.topics,
-            BTreeMap::from([("+1 (415) 555-1212".to_string(), "imessage".to_string())])
-        );
-
-        // The env-only bridge token is the fail-closed assembly gate.
-        let err = section
-            .to_runtime("imessage", None)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains(IMESSAGE_TOKEN_ENV), "names the env var: {err}");
-
-        let runtime = section
-            .to_runtime("imessage", Some("fake-bridge-token-0123456789".to_string()))
-            .expect("converts");
-        assert_eq!(runtime.bridge_url, "http://127.0.0.1:7420");
-        assert_eq!(runtime.service, kian_superagent::ImessageService::Auto);
-        assert_eq!(runtime.wait.as_millis(), 20_000);
-        assert_eq!(runtime.poll_timeout.as_millis(), 35_000);
-        assert_eq!(
-            runtime.topics.keys().cloned().collect::<Vec<_>>(),
-            vec!["+14155551212".to_string()],
-            "config keys normalize (CHANNEL-IMESSAGE §6)"
-        );
-
-        // Explicit overrides reach the runtime config.
-        let overrides = IMESSAGE_SECTION.replace(
-            "        bridge_url: http://127.0.0.1:7420\n",
-            "        bridge_url: https://bridge.example:7420\n        service: imessage\n        wait_ms: 1000\n        poll_timeout_ms: 7000\n        send_timeout_ms: 5000\n        max_send_chars: 500\n",
-        );
-        let cfg = ServeConfig::parse(&imessage_yaml(&overrides)).expect("overrides parse");
-        let runtime = cfg.superagent.as_ref().unwrap().channels["imessage"]
-            .imessage
-            .as_ref()
-            .unwrap()
-            .to_runtime("imessage", Some("fake-bridge-token-0123456789".to_string()))
-            .expect("converts");
-        assert_eq!(runtime.service, kian_superagent::ImessageService::Imessage);
-        assert_eq!(runtime.max_send_chars, 500);
-    }
-
-    #[test]
-    fn imessage_attachment_bytes_refuse_without_a_media_section() {
-        let section = IMESSAGE_SECTION.replace(
-            "        topics:\n",
-            "        attachments: bytes\n        topics:\n",
-        );
-        let err = ServeConfig::parse(&imessage_yaml(&section))
-            .expect_err("bytes without a media: section refuses startup")
-            .to_string();
-        assert!(err.contains("attachments is `bytes`"), "{err}");
-        assert!(err.contains("`media:`"), "{err}");
-    }
-
-    #[test]
-    fn imessage_attachment_bytes_convert_when_media_is_configured() {
-        let section = IMESSAGE_SECTION.replace(
-            "        topics:\n",
-            "        attachments: bytes\n        topics:\n",
-        );
-        let yaml = format!(
-            "artifacts:\n  dir: /tmp/kian-test-artifacts\nmedia:\n  base_url: http://127.0.0.1:9\n{}",
-            imessage_yaml(&section)
-        );
-        let cfg = ServeConfig::parse(&yaml).expect("bytes with media: parse");
-        let runtime = cfg.superagent.as_ref().unwrap().channels["imessage"]
-            .imessage
-            .as_ref()
-            .unwrap()
-            .to_runtime("imessage", Some("fake-bridge-token-0123456789".to_string()))
-            .expect("converts");
-        assert_eq!(
-            runtime.attachments,
-            kian_superagent::ImessageAttachments::Bytes
-        );
     }
 
     // -----------------------------------------------------------------------
@@ -9282,114 +8296,6 @@ jobs:
             .vision_budget();
         assert_eq!(budget.max_images_per_turn, 6);
         assert_eq!(budget.max_image_bytes_per_turn, 1_048_576);
-    }
-
-    #[test]
-    fn imessage_channel_section_is_fail_closed() {
-        // `type: imessage` without an `imessage:` section.
-        let err = ServeConfig::parse(&imessage_yaml("")).unwrap_err();
-        assert!(
-            err.to_string().contains("requires an `imessage:` section"),
-            "{err}"
-        );
-
-        // A section on a non-imessage channel.
-        let misplaced = superagent_yaml().replacen(
-            "    mock-im:\n      type: mock-im",
-            "    mock-im:\n      type: mock-im\n      imessage:\n        bridge_url: http://127.0.0.1:7420\n        topics:\n          \"+1\": imessage",
-            1,
-        );
-        let err = ServeConfig::parse(&misplaced).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("belongs to `type: imessage` channels only"),
-            "{err}"
-        );
-
-        // Degenerate shapes refuse (fail-closed, never defaults).
-        for (extra, needle) in [
-            (
-                "      imessage:\n        topics:\n          \"+1\": imessage\n",
-                "bridge_url",
-            ),
-            (
-                "      imessage:\n        bridge_url: \"  \"\n        topics:\n          \"+1\": imessage\n",
-                "bridge_url",
-            ),
-            (
-                "      imessage:\n        bridge_url: \"ftp://bad\"\n        topics:\n          \"+1\": imessage\n",
-                "http(s):// URL",
-            ),
-            (
-                "      imessage:\n        bridge_url: http://127.0.0.1:7420\n        topics: {}\n",
-                "at least one handle",
-            ),
-            (
-                "      imessage:\n        bridge_url: http://127.0.0.1:7420\n        topics:\n          \"\": imessage\n",
-                "must be non-empty",
-            ),
-            (
-                "      imessage:\n        bridge_url: http://127.0.0.1:7420\n        topics:\n          \"+1\": imessage\n        service: sms\n",
-                "phase 1",
-            ),
-            (
-                "      imessage:\n        bridge_url: http://127.0.0.1:7420\n        topics:\n          \"+1\": imessage\n        service: carrier-pigeon\n",
-                "auto or imessage",
-            ),
-            (
-                "      imessage:\n        bridge_url: http://127.0.0.1:7420\n        topics:\n          \"+1\": imessage\n        wait_ms: 26000\n",
-                "at most 25000",
-            ),
-            (
-                "      imessage:\n        bridge_url: http://127.0.0.1:7420\n        topics:\n          \"+1\": imessage\n        wait_ms: 20000\n        poll_timeout_ms: 20000\n",
-                "must exceed wait_ms",
-            ),
-            (
-                "      imessage:\n        bridge_url: http://127.0.0.1:7420\n        topics:\n          \"+1\": imessage\n        max_send_chars: 10\n",
-                "at least 100",
-            ),
-        ] {
-            let err = ServeConfig::parse(&imessage_yaml(extra)).unwrap_err();
-            assert!(err.to_string().contains(needle), "unexpected: {err}");
-        }
-    }
-
-    #[test]
-    fn at_most_one_imessage_channel_per_config() {
-        let doubled = superagent_yaml().replacen(
-            "  channels:\n    mock-im:",
-            "  channels:\n    im1:\n      type: imessage\n      imessage:\n        bridge_url: http://127.0.0.1:7420\n        topics:\n          \"+1\": imessage\n    im2:\n      type: imessage\n      imessage:\n        bridge_url: http://127.0.0.1:7421\n        topics:\n          \"+2\": imessage\n    mock-im:",
-            1,
-        );
-        let err = ServeConfig::parse(&doubled).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("at most one `type: imessage` channel"),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn imessage_channels_are_untrusted_by_default_and_cross_reference() {
-        let yaml = imessage_yaml(IMESSAGE_SECTION).replace(
-            "  subscriptions:",
-            "  subscriptions:\n    - channel: imessage\n      match: always\n      route: router",
-        );
-        let cfg = ServeConfig::parse(&yaml).expect("cross-references validate");
-        let sa = cfg.superagent.as_ref().unwrap();
-        let set = sa.runtime_untrusted_set().expect("set converts");
-        assert!(set.contains("imessage"), "imessage is forced untrusted");
-
-        let bad = imessage_yaml(IMESSAGE_SECTION).replace(
-            "  subscriptions:",
-            "  subscriptions:\n    - channel: imessage-ghost\n      match: always\n      route: router",
-        );
-        let err = ServeConfig::parse(&bad).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("not declared in superagent.channels"),
-            "{err}"
-        );
     }
 
     #[test]
@@ -10760,11 +9666,9 @@ jobs:
             "cron-jobs".to_string(),
             ChannelConfig {
                 channel_type: "mock-im".into(),
-                imessage: None,
-                lark: None,
                 timer: None,
                 github: None,
-                wechat: None,
+                extension: Default::default(),
             },
         );
         channels
@@ -11280,13 +10184,8 @@ schedules:
             .expect("claude mount");
         assert_eq!(mount.name, "claude-code");
         assert_eq!(mount.max_steps, 32);
-        assert_eq!(
-            mount
-                .policy
-                .decide("Bash", &serde_json::json!({"command": "rm -rf /"}))
-                .0,
-            kian_harness::approval::Decision::Deny
-        );
+        assert_eq!(mount.policy.default, BridgeDecision::Deny);
+        assert!(mount.policy.rules.is_empty());
     }
 
     #[test]
@@ -11328,10 +10227,7 @@ schedules:
         let default = mount("    claude:\n      command: /usr/bin/true\n")
             .expect("mount resolves")
             .expect("claude mount");
-        assert_eq!(
-            default.step_timeout_ms,
-            kian_harness::driver::DEFAULT_STEP_TIMEOUT_MS
-        );
+        assert_eq!(default.step_timeout_ms, DEFAULT_STEP_TIMEOUT_MS);
         assert_eq!(default.step_timeout_ms, 1_800_000, "30 min default");
 
         let explicit =
@@ -11370,10 +10266,7 @@ schedules:
             .expect("dsh section")
             .to_runtime()
             .expect("dsh runtime");
-        assert_eq!(
-            runtime.step_timeout_ms,
-            kian_dsh::driver::DEFAULT_STEP_TIMEOUT_MS
-        );
+        assert_eq!(runtime.step_timeout_ms, DEFAULT_STEP_TIMEOUT_MS);
         assert_eq!(runtime.step_timeout_ms, 1_800_000);
 
         let yaml =
@@ -11596,10 +10489,8 @@ schedules:
             .expect("mount")
             .expect("a mounted harness")
             .policy;
-        assert_eq!(
-            policy.decide("Bash", &serde_json::json!({"command": "ls"})),
-            (kian_harness::approval::Decision::Ask, "default".to_owned())
-        );
+        assert_eq!(policy.default, BridgeDecision::Ask);
+        assert!(policy.rules.is_empty());
 
         let bypass = with_harness(
             "    claude:\n      command: /usr/bin/true\n      args: [\"--permission-mode=bypassPermissions\"]\n",
@@ -11628,18 +10519,24 @@ schedules:
         let sa = cfg.superagent.as_ref().expect("superagent");
         let mount = sa.harness.bridge_mount().expect("mount").expect("claude");
         assert_eq!(
-            mount
-                .policy
-                .decide("Bash", &serde_json::json!({"command": "git status"}))
-                .0,
-            kian_harness::approval::Decision::Allow
-        );
-        assert_eq!(
-            mount
-                .policy
-                .decide("Bash", &serde_json::json!({"command": "rm -rf /"}))
-                .0,
-            kian_harness::approval::Decision::Deny
+            mount.policy.rules,
+            vec![
+                BridgeRule {
+                    tool: "Read".to_owned(),
+                    args_glob: None,
+                    decision: BridgeDecision::Allow,
+                },
+                BridgeRule {
+                    tool: "Bash".to_owned(),
+                    args_glob: Some("*git status*".to_owned()),
+                    decision: BridgeDecision::Allow,
+                },
+                BridgeRule {
+                    tool: "Bash".to_owned(),
+                    args_glob: None,
+                    decision: BridgeDecision::Deny,
+                },
+            ]
         );
     }
 
@@ -11786,75 +10683,55 @@ schedules:
     }
 
     #[test]
-    fn web_section_parses_defaults_and_mounts_the_two_tools() {
-        let yaml = format!("{}web: {{}}\n", valid_yaml());
-        let cfg = ServeConfig::parse(&yaml).expect("web section parses");
-        let web = cfg.web.as_ref().expect("web present");
-        assert_eq!(web.base_url, "https://api.deepseek.com");
-        assert_eq!(web.api_key_env, "DEEPSEEK_API_KEY");
-        assert_eq!(web.timeout_ms, 30_000);
-        assert_eq!(web.search.max_results, 10);
-        assert!(!web.search.need_content);
-        let def = cfg.agent_def();
-        assert!(def.tools.iter().any(|tool| tool == "web_search"));
-        assert!(def.tools.iter().any(|tool| tool == "web_fetch"));
-    }
-
-    #[test]
-    fn absent_web_section_keeps_the_mounted_tool_list_untouched() {
-        let cfg = ServeConfig::parse(&valid_yaml()).expect("config parses");
-        assert!(cfg.web.is_none());
-        let def = cfg.agent_def();
-        assert!(!def.tools.iter().any(|tool| tool == "web_search"));
-        assert!(!def.tools.iter().any(|tool| tool == "web_fetch"));
-    }
-
-    #[test]
-    fn web_section_misconfigurations_refuse_boot() {
-        let bad_url = format!("{}web:\n  base_url: api.deepseek.com\n", valid_yaml());
-        let err = ServeConfig::parse(&bad_url).unwrap_err().to_string();
-        assert!(err.contains("web.base_url"), "{err}");
-
-        let bad_scheme = format!("{}web:\n  base_url: ftp://api.deepseek.com\n", valid_yaml());
-        let err = ServeConfig::parse(&bad_scheme).unwrap_err().to_string();
-        assert!(err.contains("absolute http(s)"), "{err}");
-
-        let zero_timeout = format!("{}web:\n  timeout_ms: 0\n", valid_yaml());
-        let err = ServeConfig::parse(&zero_timeout).unwrap_err().to_string();
-        assert!(err.contains("web.timeout_ms"), "{err}");
-
-        let bad_count = format!("{}web:\n  search:\n    max_results: 0\n", valid_yaml());
-        let err = ServeConfig::parse(&bad_count).unwrap_err().to_string();
-        assert!(err.contains("max_results"), "{err}");
-
-        let blank_env = format!("{}web:\n  api_key_env: \"  \"\n", valid_yaml());
-        let err = ServeConfig::parse(&blank_env).unwrap_err().to_string();
-        assert!(err.contains("api_key_env"), "{err}");
-
-        let typo = format!("{}web:\n  base_ur: https://example.com\n", valid_yaml());
-        assert!(
-            ServeConfig::parse(&typo).is_err(),
-            "unknown keys refuse boot (deny_unknown_fields)"
+    fn extensions_section_parses_as_opaque_host_configuration() {
+        let yaml = format!(
+            "{}extensions:\n  web:\n    base_url: https://api.deepseek.com\n",
+            valid_yaml()
         );
+        let cfg = ServeConfig::parse(&yaml).expect("extensions section parses");
+        let web = cfg.extensions.get("web").expect("web entry present");
+        assert!(web.is_mapping(), "{web:?}");
+        // The kernel itself mounts nothing for an extension entry: the host's
+        // schemas drive the mounted list at assembly (ADR-098).
+        assert!(cfg.extension_tools.is_empty());
+        let mut cfg = cfg;
+        cfg.extension_tools.push("extension_probe_tool".into());
+        let def = cfg.agent_def();
+        assert!(def.tools.iter().any(|tool| tool == "extension_probe_tool"));
     }
 
-    // -- media tools (ADR-061, P5a) ----------------------------------
+    #[test]
+    fn a_blank_extensions_name_refuses_boot() {
+        let yaml = format!("{}extensions:\n  \"  \": {{}}\n", valid_yaml());
+        let err = ServeConfig::parse(&yaml).unwrap_err().to_string();
+        assert!(err.contains("extensions"), "{err}");
+    }
 
     #[test]
-    fn media_section_parses_defaults_and_mounts_the_three_tools() {
-        let yaml = format!("{}artifacts: {{}}\nmedia: {{}}\n", valid_yaml());
-        let cfg = ServeConfig::parse(&yaml).expect("media section parses");
-        let media = cfg.media.as_ref().expect("media present");
-        assert_eq!(media.base_url, "https://api.deepseek.com");
-        assert_eq!(media.api_key_env, "DEEPSEEK_API_KEY");
-        assert_eq!(media.timeout_ms, 30_000);
-        assert_eq!(media.max_input_bytes, 25 * 1024 * 1024);
-        assert!(media.default_voice.is_none());
-        assert_eq!(media.default_format, "mp3");
+    fn the_retired_web_section_refuses_boot() {
+        // ADR-098: the web tools left the kernel; the top-level `web:` key is
+        // gone and `deny_unknown_fields` refuses a config that still names it.
+        let yaml = format!("{}web: {{}}\n", valid_yaml());
+        let err = ServeConfig::parse(&yaml).unwrap_err().to_string();
+        assert!(err.contains("web"), "{err}");
+    }
+
+    // -- media tools (ADR-061, P5a; opaque since ADR-104) ------------
+
+    #[test]
+    fn the_media_section_is_opaque_and_left_to_the_extension_host() {
+        let yaml = format!(
+            "{}artifacts: {{}}
+media:
+  base_url: http://127.0.0.1:9
+  future_key: 1
+",
+            valid_yaml()
+        );
+        let cfg = ServeConfig::parse(&yaml).expect("an opaque media section parses");
+        assert!(cfg.media.is_some());
         let def = cfg.agent_def();
-        assert!(def.tools.iter().any(|tool| tool == "image_ocr"));
-        assert!(def.tools.iter().any(|tool| tool == "audio_transcribe"));
-        assert!(def.tools.iter().any(|tool| tool == "speech_synthesize"));
+        assert!(!def.tools.iter().any(|tool| tool == "image_ocr"));
     }
 
     #[test]
@@ -11865,61 +10742,6 @@ schedules:
         assert!(!def.tools.iter().any(|tool| tool == "image_ocr"));
         assert!(!def.tools.iter().any(|tool| tool == "audio_transcribe"));
         assert!(!def.tools.iter().any(|tool| tool == "speech_synthesize"));
-    }
-
-    #[test]
-    fn media_section_misconfigurations_refuse_boot() {
-        let without_store = format!("{}media: {{}}\n", valid_yaml());
-        let err = ServeConfig::parse(&without_store).unwrap_err().to_string();
-        assert!(err.contains("requires an artifacts: section"), "{err}");
-
-        let bad_url = format!(
-            "{}artifacts: {{}}\nmedia:\n  base_url: api.deepseek.com\n",
-            valid_yaml()
-        );
-        let err = ServeConfig::parse(&bad_url).unwrap_err().to_string();
-        assert!(err.contains("media.base_url"), "{err}");
-
-        let bad_scheme = format!(
-            "{}artifacts: {{}}\nmedia:\n  base_url: ftp://api.deepseek.com\n",
-            valid_yaml()
-        );
-        let err = ServeConfig::parse(&bad_scheme).unwrap_err().to_string();
-        assert!(err.contains("absolute http(s)"), "{err}");
-
-        let zero_timeout = format!("{}artifacts: {{}}\nmedia:\n  timeout_ms: 0\n", valid_yaml());
-        let err = ServeConfig::parse(&zero_timeout).unwrap_err().to_string();
-        assert!(err.contains("media.timeout_ms"), "{err}");
-
-        let blank_env = format!(
-            "{}artifacts: {{}}\nmedia:\n  api_key_env: \"  \"\n",
-            valid_yaml()
-        );
-        let err = ServeConfig::parse(&blank_env).unwrap_err().to_string();
-        assert!(err.contains("api_key_env"), "{err}");
-
-        let zero_bytes = format!(
-            "{}artifacts: {{}}\nmedia:\n  max_input_bytes: 0\n",
-            valid_yaml()
-        );
-        let err = ServeConfig::parse(&zero_bytes).unwrap_err().to_string();
-        assert!(err.contains("max_input_bytes"), "{err}");
-
-        let bad_format = format!(
-            "{}artifacts: {{}}\nmedia:\n  default_format: flac\n",
-            valid_yaml()
-        );
-        let err = ServeConfig::parse(&bad_format).unwrap_err().to_string();
-        assert!(err.contains("default_format"), "{err}");
-
-        let typo = format!(
-            "{}artifacts: {{}}\nmedia:\n  base_ur: https://example.com\n",
-            valid_yaml()
-        );
-        assert!(
-            ServeConfig::parse(&typo).is_err(),
-            "unknown keys refuse boot (deny_unknown_fields)"
-        );
     }
 
     // -- off-peak deferral (ADR-060, P4) --------------------------------

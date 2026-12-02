@@ -1,0 +1,44 @@
+[package]
+name = "kian-bin"
+description = "The kian binary: the kernel composition root (serve + operator CLI) over the assembly library"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+kian-cli.workspace = true
+kian-core.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+serde_json.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+# the process-spawning suites (CARGO_BIN_EXE_kian) live beside the bin target
+# that defines the variable.
+kian-testkit.workspace = true
+kian-core.workspace = true
+kian-store.workspace = true
+kian-superagent.workspace = true
+kian-orchestrator.workspace = true
+kian-exec.workspace = true
+kian-llm.workspace = true
+kian-loop.workspace = true
+axum.workspace = true
+reqwest.workspace = true
+sqlx.workspace = true
+futures.workspace = true
+uuid.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+chrono.workspace = true
+tracing-subscriber.workspace = true
+
+[[bin]]
+name = "kian"
+path = "src/main.rs"

@@ -54,7 +54,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::github;
-use crate::lark;
 use crate::provenance::parse_channel_marker;
 
 /// The neighbors-block key the derived thread key surfaces under (the
@@ -303,14 +302,27 @@ pub fn neighbors_with_thread_key(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SourceCursor {
-    /// Lark chat history: the last admitted `message_id` — offset
-    /// semantics, the next poll resumes after it
-    /// ([`crate::lark::payload_message_cursor`]).
+    /// Message-id chat history: the last admitted `message_id` — offset
+    /// semantics, the next poll resumes after it ([`payload_message_cursor`]).
+    /// The lark transport that uses it is out of tree (ADR-101); the cursor
+    /// vocabulary stays kernel-generic.
     LarkMessageId,
     /// GitHub REST list endpoints: the `since` timestamp — the
     /// `updated_at` of the issue/PR the payload belongs to
     /// ([`crate::github::payload_since_cursor`]).
     GitHubSince,
+}
+
+/// The message-id cursor field: the last admitted `message_id` in a raw
+/// payload, if any. Kernel-generic: the lark transport lives out of tree
+/// (ADR-101), but a message-id-based source kind keeps its vocabulary here
+/// beside the projection that derives it.
+pub fn payload_message_cursor(payload: &Value) -> Option<String> {
+    payload
+        .get("message_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
 }
 
 /// A derived source read position: the resume cursor, the payload
@@ -374,7 +386,7 @@ pub fn read_position(source: SourceCursor, admitted_tail: &[Event]) -> Option<Re
         };
         let derived = match source {
             SourceCursor::LarkMessageId => {
-                lark::payload_message_cursor(&raw).map(|cursor| (cursor, "message_id"))
+                payload_message_cursor(&raw).map(|cursor| (cursor, "message_id"))
             }
             SourceCursor::GitHubSince => {
                 github::payload_since_cursor(&raw).map(|cursor| (cursor, "updated_at"))
@@ -389,4 +401,22 @@ pub fn read_position(source: SourceCursor, admitted_tail: &[Event]) -> Option<Re
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::payload_message_cursor;
+    use serde_json::json;
+
+    /// A mapped history item carries its `message_id` — the offset a
+    /// restart's poll resumes after. Missing, empty or non-string ids are
+    /// honest `None`s (the caller re-polls under `event_id` dedupe).
+    #[test]
+    fn payload_message_cursor_reads_the_message_id_offset() {
+        let message = json!({"message_id": "om_8812", "chat_id": "oc_7f3a"});
+        assert_eq!(payload_message_cursor(&message).as_deref(), Some("om_8812"));
+        assert_eq!(payload_message_cursor(&json!({"chat_id": "oc_1"})), None);
+        assert_eq!(payload_message_cursor(&json!({"message_id": ""})), None);
+        assert_eq!(payload_message_cursor(&json!({"message_id": 42})), None);
+    }
 }
