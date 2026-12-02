@@ -90,14 +90,41 @@ fn the_seam_traits_stay_object_safe_through_the_facade() {
     fn object_safe<T: ?Sized>() {}
     // LoopDriver is deliberately absent: its Ctx associated type is the
     // orchestrator's drain handle, so an out-of-tree loop would need
-    // kian-orchestrator (and through it the store). The extension seams are
-    // the hook ports plus the channel/tool/model/exec seams below.
+    // kian-orchestrator (and through it the store). ExtensionLoopDriver is
+    // its object-safe replacement (ADR-105): the driver receives the
+    // store-free DrainAccess port instead of the concrete drain context.
     object_safe::<dyn kian_abi::seams::ChannelAdapter>();
     object_safe::<dyn kian_abi::seams::ModelProvider>();
     object_safe::<dyn kian_abi::seams::ToolProvider>();
     object_safe::<dyn kian_abi::seams::ExecBackend>();
     object_safe::<dyn kian_abi::seams::RecoveryPolicySource>();
     object_safe::<dyn kian_abi::seams::WatchdogSource>();
+    object_safe::<dyn kian_abi::seams::DrainAccess>();
+    object_safe::<dyn kian_abi::seams::ExtensionLoopDriver>();
+}
+
+/// An external loop driver: `kian-abi` + `futures` only — no orchestrator,
+/// no store, no kian-cli. At drive time the drain arrives as the
+/// object-safe `DrainAccess` handle, which is the only drain surface an
+/// out-of-tree loop can reach (ADR-105).
+struct ExternalLoop;
+
+impl kian_abi::seams::ExtensionLoopDriver for ExternalLoop {
+    fn drive(
+        &self,
+        drain: Arc<dyn kian_abi::seams::DrainAccess>,
+    ) -> futures::stream::BoxStream<'static, kian_abi::seams::LoopOutcome> {
+        Box::pin(futures::stream::once(async move {
+            let _session = drain.session();
+            kian_abi::seams::LoopOutcome::Settled
+        }))
+    }
+}
+
+#[test]
+fn an_external_type_can_implement_the_loop_driver_port() {
+    let driver: Arc<dyn kian_abi::seams::ExtensionLoopDriver> = Arc::new(ExternalLoop);
+    drop(driver);
 }
 
 #[test]

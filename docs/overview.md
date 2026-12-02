@@ -182,6 +182,12 @@ registry, subscription consumer, receipts and outbox as a built-in one, so trans
 the kernel while every channel semantic stays
 ([ADR-100](../design/decisions/ADR-100-extension-channels.md)).
 
+The drain itself is host-extensible for the bundle's benefit: `ExtensionHost::loop_driver` returns an
+out-of-tree `ExtensionLoopDriver`, and the engine runs it through the object-safe `DrainAccess` port
+while keeping the claim, the fencing CAS, the single end write and the recovery outcome; a
+contribution and the `superagent:` bundle are refused together, and the kernel host contributes none
+([ADR-105](../design/decisions/ADR-105-out-of-tree-loop-drivers.md)).
+
 A component can also leave while linking nothing kian: the macOS iMessage bridge is a standalone
 daemon behind a loopback HTTP ABI, so it moved to the same workspace as
 `kian-ext-imessage-bridge` without a seam or a wire change; the ABI contract stays in this repo

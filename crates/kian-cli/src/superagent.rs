@@ -989,6 +989,10 @@ pub enum ServeLoopDriver {
     /// Agent memory (round 8): plain sessions unchanged, the dreamer
     /// agent's DreamDriver for sessions carrying a dream request.
     Memory(Arc<crate::memory::MemoryLoopDriver>),
+    /// Out-of-tree: the host's extension loop through the drain port
+    /// (ADR-105). The kernel owns assembly, fencing and recovery; the host
+    /// owns the inner control flow only.
+    External(Arc<kian_orchestrator::ExtensionLoop>),
 }
 
 // ---------------------------------------------------------------------------
@@ -1277,6 +1281,7 @@ impl LoopDriver for ServeLoopDriver {
             Self::Plain(loop_) => loop_.drive(ctx),
             Self::SuperAgent(driver) => driver.drive(ctx),
             Self::Memory(driver) => driver.drive(ctx),
+            Self::External(driver) => driver.drive(ctx),
         }
     }
 }

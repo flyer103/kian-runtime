@@ -9,13 +9,15 @@
 //! 10).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::model::SlotName;
+use crate::events::{Event, EventKind};
+use crate::model::{Epoch, InputRow, SessionId, SlotName};
 use crate::secrets::Redaction;
 
 // ---------------------------------------------------------------------------
@@ -265,6 +267,63 @@ pub const TERMINAL_CANCEL_STOP_REASON: &str = "terminal cancel requested";
 pub trait LoopDriver: Send + Sync {
     type Ctx: Send;
     fn drive(&self, ctx: Self::Ctx) -> BoxStream<'static, LoopOutcome>;
+}
+
+/// The drain surface an out-of-tree [`ExtensionLoopDriver`] may use.
+///
+/// This is the narrowed form of the orchestrator's drain context: the same
+/// read/append contract the built-in loop gets, with every engine-private
+/// authority removed. Fencing and the expected-sequence CAS stay inside the
+/// engine (each `append` performs them); the port cannot express an epoch or
+/// a sequence number, so a driver can never write past a stolen claim
+/// (constraint 5). The end write is not proxied at all — the drain alone ends
+/// the session (constraint 4). Budget gating is a pure projection over
+/// [`DrainAccess::events`] (`kian_core::budget`), not a port capability.
+///
+/// `Fenced` is terminal for a driver: the claim it was writing under no
+/// longer holds, so it must stop instead of retrying.
+pub trait DrainAccess: Send + Sync {
+    fn session(&self) -> SessionId;
+    fn epoch(&self) -> Epoch;
+    fn in_turn(&self) -> bool;
+    fn interrupt_requested(&self) -> bool;
+    fn events(&self) -> BoxFuture<'static, Result<Arc<Vec<Event>>, DrainAccessError>>;
+    fn append(
+        &self,
+        kind: EventKind,
+        bytes: Value,
+    ) -> BoxFuture<'static, Result<Event, DrainAccessError>>;
+    fn begin_turn(&self, bytes: Value) -> BoxFuture<'static, Result<Event, DrainAccessError>>;
+    fn end_turn(&self, bytes: Value) -> BoxFuture<'static, Result<Event, DrainAccessError>>;
+    fn take_eligible_inputs(&self) -> BoxFuture<'static, Result<Vec<InputRow>, DrainAccessError>>;
+    fn has_eligible_inputs(&self) -> BoxFuture<'static, Result<bool, DrainAccessError>>;
+    fn artifact_bytes(&self, artifact_id: String) -> BoxFuture<'static, Option<Vec<u8>>>;
+}
+
+/// A loop driver implemented outside the runtime (ADR-105).
+///
+/// [`LoopDriver`] leaves `Ctx` abstract so the orchestrator can hand the
+/// built-in loop its concrete context; an out-of-tree driver cannot name that
+/// type without depending on the orchestrator (and through it the store).
+/// This port closes the gap: the driver receives [`DrainAccess`] — object-safe
+/// and store-free — and `kian-orchestrator` adapts a `DrainCtx` onto it.
+pub trait ExtensionLoopDriver: Send + Sync {
+    fn drive(&self, drain: Arc<dyn DrainAccess>) -> BoxStream<'static, LoopOutcome>;
+}
+
+/// A [`DrainAccess`] call the drain refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DrainAccessError {
+    #[error("cannot take inputs for {session:?}: a provider turn is in flight")]
+    NotAtSafeBoundary { session: SessionId },
+    #[error("append fenced: {session:?} no longer holds the claim")]
+    Fenced { session: SessionId },
+    #[error("append retry budget exhausted for {session:?}")]
+    AppendRetryExhausted { session: SessionId },
+    #[error("session {session:?} is terminal")]
+    SessionTerminal { session: SessionId },
+    #[error("drain stream failure: {reason}")]
+    Stream { reason: String },
 }
 
 // ---------------------------------------------------------------------------

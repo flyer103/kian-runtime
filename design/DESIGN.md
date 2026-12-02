@@ -2271,6 +2271,16 @@ host process and the kernel binary mounts none
 ([ADR-104](decisions/ADR-104-media-tools-out-of-tree.md)). The one-way rule still holds — capability crates depend on `kian-abi` only, and the host
 binary is the composition root that may depend on the assembly crate.
 
+**Extension-contributed loop drivers.** The control flow inside a drain is host-extensible too:
+`ExtensionHost::loop_driver` returns an `Arc<dyn kian_core::seams::ExtensionLoopDriver>`, and the
+engine runs it through `kian-orchestrator::ExtensionLoop`, which adapts the drain onto the
+object-safe `DrainAccess` port ([ADR-105](decisions/ADR-105-out-of-tree-loop-drivers.md)). The engine
+keeps the durable half — the claim, the fencing epoch, the `expectedSeq` CAS, the single atomic end
+write and the recovery outcome; the host owns only the control flow. A contribution and the
+`superagent:` bundle are refused together (one driver per session), and the kernel host contributes
+none, so the kernel binary's driver selection is unchanged. No event kind, wire method or session
+byte changes.
+
 **Extension-contributed channels.** A host can also contribute channel *transports*:
 `ExtensionHost::channels` returns a `ChannelContribution` — named `ChannelAdapter`s, the subset it
 declares trusted, and the subset that opts into voice

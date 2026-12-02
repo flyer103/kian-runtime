@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use kian_core::seams::{ChannelAdapter, ToolProvider};
+use kian_core::seams::{ChannelAdapter, ExtensionLoopDriver, ToolProvider};
 
 use crate::config::ServeConfig;
 use crate::server::ServeError;
@@ -107,9 +107,26 @@ pub trait ExtensionHost: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// The engine loop driver when the host owns the whole drain (ADR-105).
+    ///
+    /// The kernel's own binary contributes none, so every session runs the
+    /// in-tree driver selection. A host that returns one takes over each
+    /// ordinary session's drain through an object-safe, drain-scoped port: the
+    /// engine keeps the fencing, the single end write and the recovery
+    /// semantics; the host owns only the control flow inside a drain. Exactly
+    /// one driver exists per session, so a contribution is refused
+    /// (fail-closed) when the config declares the `superagent:` bundle.
+    fn loop_driver(
+        &self,
+        config: &ServeConfig,
+    ) -> Result<Option<Arc<dyn ExtensionLoopDriver>>, ServeError> {
+        let _ = config;
+        Ok(None)
+    }
+
     /// Environment variable names the host's adapters read as secrets.
     ///
-    /// They join the assembly's redactor known-value list; the config is passed so a, so a contributed
+    /// They join the assembly's redactor known-value list; the config is passed so a contributed
     /// transport's credential never leaks through exec output. Returning an
     /// empty vector keeps the kernel's own list byte-identical.
     fn secret_env_names(&self, config: &ServeConfig) -> Vec<String> {

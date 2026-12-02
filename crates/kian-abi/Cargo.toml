@@ -21,3 +21,8 @@ kian-core.workspace = true
 # talks to a running kian.
 kian-sdk.workspace = true
 
+[dev-dependencies]
+# The drain access port returns `futures` stream/future types, so the
+# out-of-tree proof below compiles against the same futures version the
+# runtime uses.
+futures.workspace = true

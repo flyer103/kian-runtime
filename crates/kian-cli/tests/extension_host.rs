@@ -22,8 +22,8 @@ use kian_cli::config::ServeConfig;
 use kian_cli::host::{ChannelContribution, ExtensionHost};
 use kian_cli::server::{ServeError, Server};
 use kian_core::seams::{
-    ChannelAdapter, ChannelDelivery, ChannelError, ChannelEvent, SendReceipt, ToolCall, ToolError,
-    ToolProvider, ToolResult, ToolSchema,
+    ChannelAdapter, ChannelDelivery, ChannelError, ChannelEvent, DrainAccess, ExtensionLoopDriver,
+    LoopOutcome, SendReceipt, ToolCall, ToolError, ToolProvider, ToolResult, ToolSchema,
 };
 
 const PROBE_TOOL: &str = "extension_probe_tool";
@@ -448,4 +448,182 @@ async fn a_media_block_needs_the_host_and_its_artifact_store() {
     Server::from_config_with(config, Arc::new(common::MediaProbeHost))
         .await
         .expect("the probe host supplies the media provider");
+}
+
+// ---------------------------------------------------------------------------
+// ADR-105: host-contributed loop drivers
+// ---------------------------------------------------------------------------
+
+/// A host that owns the drain through the object-safe port.
+struct ProbeDriverHost {
+    drove: Arc<AtomicUsize>,
+}
+
+impl ExtensionHost for ProbeDriverHost {
+    fn name(&self) -> &str {
+        "probe-driver-host"
+    }
+
+    fn loop_driver(
+        &self,
+        _config: &ServeConfig,
+    ) -> Result<Option<Arc<dyn ExtensionLoopDriver>>, ServeError> {
+        Ok(Some(Arc::new(ProbeDriver {
+            drove: Arc::clone(&self.drove),
+        })))
+    }
+}
+
+/// The out-of-tree control flow: one turn, no provider call. Everything it
+/// reaches goes through the drain port, so the kernel's fencing and end write
+/// stay authoritative.
+struct ProbeDriver {
+    drove: Arc<AtomicUsize>,
+}
+
+impl ExtensionLoopDriver for ProbeDriver {
+    fn drive(
+        &self,
+        drain: Arc<dyn DrainAccess>,
+    ) -> futures::stream::BoxStream<'static, LoopOutcome> {
+        let drove = Arc::clone(&self.drove);
+        Box::pin(futures::stream::once(async move {
+            drove.fetch_add(1, Ordering::SeqCst);
+            drain
+                .begin_turn(serde_json::json!({"probe_driver": true}))
+                .await
+                .expect("begin turn through the port");
+            // The engine takes the admitted input at the safe boundary before
+            // the driver runs; reading the stream proves the port sees it.
+            let events = drain.events().await.expect("read the stream");
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e.kind == kian_core::events::EventKind::InputAdmitted),
+                "the driver port did not see the admitted input"
+            );
+            drain
+                .end_turn(serde_json::json!({"probe_driver": true}))
+                .await
+                .expect("end turn through the port");
+            LoopOutcome::Settled
+        }))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_loop_driver_runs_the_drain_and_the_kernel_writes_the_end() {
+    force_no_proxy();
+    let dir = temp_dir("ext-host-loop");
+    let sqlite = dir.join("kian.sqlite");
+    let (provider_base, mock) = spawn_mock_provider(0).await;
+    let config = write_config(&dir, &sqlite, &provider_base, "127.0.0.1:7345");
+    let config = ServeConfig::load(&config).expect("config loads");
+    let drove = Arc::new(AtomicUsize::new(0));
+    let server = Server::from_config_with(
+        config,
+        Arc::new(ProbeDriverHost {
+            drove: Arc::clone(&drove),
+        }),
+    )
+    .await
+    .expect("assemble with the host driver");
+    let base = serve(Arc::new(server)).await;
+    let client = reqwest::Client::new();
+    let out = rpc(&client, &base, "create_session", serde_json::json!({})).await;
+    let sid = out["result"]["session"]
+        .as_str()
+        .expect("session id")
+        .to_owned();
+    rpc(
+        &client,
+        &base,
+        "submit",
+        serde_json::json!({"session": sid, "content": "hello", "idempotency_key": "ext-driver-1"}),
+    )
+    .await;
+
+    let mut completed = false;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    while tokio::time::Instant::now() < deadline {
+        let state = rpc(
+            &client,
+            &base,
+            "projection",
+            serde_json::json!({"session": sid}),
+        )
+        .await;
+        if state["result"]["state"].as_str() == Some("completed") {
+            completed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(completed, "the host-driven session never completed");
+    assert_eq!(
+        drove.load(Ordering::SeqCst),
+        1,
+        "the host driver must run exactly once"
+    );
+    assert_eq!(
+        mock.requests.load(Ordering::SeqCst),
+        0,
+        "the in-tree loop must not run when the host owns the drain"
+    );
+
+    let store = kian_store::EventStore::open(&sqlite).await.expect("store");
+    let session_id = kian_core::model::SessionId(sid.parse().expect("uuid"));
+    let events = store.rebuild(session_id).await.expect("events");
+    assert!(
+        events.iter().any(|e| {
+            e.kind == kian_core::events::EventKind::TurnStart
+                && e.bytes.get("probe_driver") == Some(&serde_json::json!(true))
+        }),
+        "the host driver's turn/start never landed"
+    );
+    assert!(
+        events.iter().any(|e| {
+            e.kind == kian_core::events::EventKind::TurnEnd
+                && e.bytes.get("probe_driver") == Some(&serde_json::json!(true))
+        }),
+        "the host driver's turn/end never landed"
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            e.kind,
+            kian_core::events::EventKind::SessionEnded {
+                reason: kian_core::events::EndReason::Completed
+            }
+        )),
+        "the kernel never wrote the single end write"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_driver_and_the_superagent_bundle_are_refused_together() {
+    force_no_proxy();
+    let dir = temp_dir("ext-host-loop-conflict");
+    let (provider_base, _mock) = spawn_mock_provider(0).await;
+    let config = write_channel_config(&dir, &provider_base, false);
+    let config = ServeConfig::load(&config).expect("config loads");
+    let drove = Arc::new(AtomicUsize::new(0));
+    let err = match Server::from_config_with(
+        config,
+        Arc::new(ProbeDriverHost {
+            drove: Arc::clone(&drove),
+        }),
+    )
+    .await
+    {
+        Ok(_) => panic!("a session has exactly one driver"),
+        Err(err) => err,
+    };
+    let ServeError::Assembly(message) = err else {
+        panic!("expected an assembly refusal, got {err:?}");
+    };
+    assert!(
+        message.contains("exactly one driver"),
+        "unexpected refusal: {message}"
+    );
+    assert_eq!(drove.load(Ordering::SeqCst), 0);
 }

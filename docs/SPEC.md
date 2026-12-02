@@ -679,6 +679,13 @@ built-in type, or contributed adapters without a `superagent:` section all refus
 kernel binary still rejects every unknown channel type. A contributed channel is untrusted unless
 the host asserts trust, and voice is an opt-in wrapper over the assembled media edge.
 
+The drain itself follows the same seam for the bundle's benefit
+([ADR-105](../design/decisions/ADR-105-out-of-tree-loop-drivers.md)): `ExtensionHost::loop_driver`
+returns an out-of-tree `ExtensionLoopDriver`, and the engine runs it through the object-safe
+`DrainAccess` port while keeping the claim, the fencing CAS, the single end write and the recovery
+outcome. The kernel host contributes none, a contribution and the `superagent:` bundle are refused
+together, and no event, wire, store or metrics surface changes.
+
 The first capability to leave is the client-side web tools of
 [ADR-057](../design/decisions/ADR-057-client-side-web-tools.md): the `kian` binary no longer mounts
 `web_search` / `web_fetch`, and the separate `kian-ext` workspace (`kian-ext-web` + `kian-ext-host`)
@@ -700,6 +707,7 @@ binary mounts none of them.
 | P1 | kian-cli | `ExtensionHost::channels` + `ChannelContribution`; an unknown channel `type:` claimed at assembly over an opaque block; contributed adapters ride the existing registry, consumer, receipts and outbox path; untrusted by default, voice opt-in | landed |
 | P1 | kian-cli | `ExtensionHost::media`, a contribution point over the assembled artifact store (built after the tool slot); `media:` becomes an opaque host-owned block whose presence still gates shaping and the channel edge | landed |
 | P1 | kian-ext (separate workspace) | `kian-ext-media` (the OCR/ASR/TTS tools as a `kian-abi`-only `ToolProvider`); the kernel drops the `kian-media` crate | landed |
+| P2 (prerequisite) | kian-core, kian-orchestrator, kian-cli | `DrainAccess` / `ExtensionLoopDriver` in the narrow waist, the `ExtensionLoop` adapter, `ExtensionHost::loop_driver` and `ServeLoopDriver::External`; the engine keeps claim, fencing, end write and recovery, and a contribution plus the `superagent:` bundle refuses assembly | landed |
 
 Non-goals recorded with the phase: no plugin replacement (a plugin contributes typed `Ctx`
 services, not tool slots or routes), no wire method per capability, no per-extension config schema in

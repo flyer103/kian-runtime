@@ -1483,6 +1483,37 @@ startup when it is missing or the block is malformed. An absent block contribute
 binary mounts none of them, and a `media:` block it cannot honor (or one without `artifacts:`)
 refuses its assembly instead of serving without the edge.
 
+### Contributing a loop driver
+
+The control flow inside a drain is host-extensible too: `ExtensionHost::loop_driver` returns an
+`ExtensionLoopDriver`, which the engine runs through the object-safe `DrainAccess` port while it
+keeps the durable half — the claim, the fencing epoch, the single end write and the recovery outcome
+([ADR-105](../design/decisions/ADR-105-out-of-tree-loop-drivers.md)):
+
+```rust
+use std::sync::Arc;
+use futures::stream::BoxStream;
+use kian_abi::seams::{DrainAccess, ExtensionLoopDriver, LoopOutcome};
+
+struct MyDriver;
+
+impl ExtensionLoopDriver for MyDriver {
+    fn drive(&self, drain: Arc<dyn DrainAccess>) -> BoxStream<'static, LoopOutcome> {
+        Box::pin(futures::stream::once(async move {
+            drain.begin_turn(serde_json::json!({"driver": "my-driver"})).await.unwrap();
+            drain.end_turn(serde_json::json!({"driver": "my-driver"})).await.unwrap();
+            LoopOutcome::Settled
+        }))
+    }
+}
+```
+
+A host that returns `Some(...)` owns every ordinary session's control flow; the engine still writes
+the end and applies its recovery policy. Exactly one driver exists per session, so a contribution is
+refused when the config declares the `superagent:` bundle. The kernel host contributes none, so the
+`kian` binary's driver selection is unchanged. The out-of-tree `kian-ext-loop` crate is the worked
+example.
+
 ## Media tools and file ingest
 
 OCR, speech-to-text and text-to-speech are client-side tools over DeepSeek's media HTTP APIs, and

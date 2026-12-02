@@ -393,6 +393,21 @@ impl Server {
         // declared there).
         let host_channels = host.channels(&config)?;
 
+        // ADR-105: a host may own the drain through the narrow port. A
+        // session has exactly one driver, so the contribution and the
+        // built-in bundle are mutually exclusive — never a silent preference.
+        let host_loop = host.loop_driver(&config)?;
+        if host_loop.is_some() && config.superagent.is_some() {
+            return Err(ServeError::Assembly(
+                concat!(
+                    "the extension host contributes an external loop driver, but the ",
+                    "config declares the `superagent:` bundle — a session has exactly ",
+                    "one driver; remove the section or the host contribution"
+                )
+                .into(),
+            ));
+        }
+
         // The startup-order log for THIS assembly (test hook).
         let startup_order = crate::superagent::new_startup_order();
 
@@ -1180,7 +1195,16 @@ impl Server {
 
         // -- 3. driver resolution -----------------------------------------
         let (mut driver, assembled_services): (Arc<ServeLoopDriver>, Option<AssembledServices>) =
-            if superagent_cfg
+            if let Some(external) = host_loop {
+                // ADR-105: the host owns the drain; the engine keeps every
+                // semantic around it (fencing, end write, recovery).
+                (
+                    Arc::new(ServeLoopDriver::External(Arc::new(
+                        kian_orchestrator::ExtensionLoop::new(external),
+                    ))),
+                    None,
+                )
+            } else if superagent_cfg
                 .as_ref()
                 .is_some_and(|sa| !sa.router.is_disabled())
             {
@@ -1265,6 +1289,8 @@ impl Server {
                         // exist — validation refuses it): keep it.
                         memory_driver.plain().clone()
                     }
+                    ServeLoopDriver::External(external) => Arc::clone(external)
+                        as Arc<dyn kian_core::seams::LoopDriver<Ctx = kian_orchestrator::DrainCtx>>,
                 };
                 let router = Arc::new(MemoryLoopDriver::new(inner, dream));
                 driver = Arc::new(ServeLoopDriver::Memory(router));
