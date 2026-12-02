@@ -54,6 +54,20 @@ pub struct ChannelContribution {
     pub answer_types: BTreeSet<String>,
 }
 
+/// The validated channel contribution of one assembly (ADR-100/ADR-112).
+///
+/// Built once by the kernel from [`ChannelContribution`] after the declared
+/// channels are reconciled, then lent both to the bundle's assembly and to the
+/// registries that consume it. The fields are exactly the kernel's channel
+/// semantics (in-tree vs extension, trusted vs untrusted, voice opt-in); the
+/// bundle reads them, the kernel owns them.
+#[derive(Default)]
+pub struct HostChannels {
+    pub adapters: BTreeMap<String, Arc<dyn ChannelAdapter>>,
+    pub trusted: BTreeSet<String>,
+    pub voice: BTreeSet<String>,
+}
+
 /// The out-of-tree contribution seam (ADR-098).
 ///
 /// A host is the composition root of an extension binary. The kernel's own
@@ -145,6 +159,24 @@ pub trait ExtensionHost: Send + Sync + 'static {
     fn secret_env_names(&self, config: &ServeConfig) -> Vec<String> {
         let _ = config;
         Vec::new()
+    }
+
+    /// Assemble the capability bundle declared by the config (ADR-112).
+    ///
+    /// The host owns the policy assembly: it registers the bundle's plugins
+    /// into the lent set, builds the channels/loops/services and returns the
+    /// phase-two handle the kernel drives. The kernel's own binary returns
+    /// `None`, so a config that declares the bundle is refused at startup
+    /// (fail-closed) instead of silently serving without it.
+    fn assemble<'a>(
+        &'a self,
+        input: crate::bundle::BundleSeamInput<'a>,
+    ) -> futures::future::BoxFuture<
+        'a,
+        Result<Option<Box<dyn crate::bundle::BundleAssembly>>, ServeError>,
+    > {
+        let _ = input;
+        Box::pin(async { Ok(None) })
     }
 }
 

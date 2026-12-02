@@ -12,9 +12,22 @@
 //! kernel never constructed ([ADR-109](../design/decisions/ADR-109-bundle-runtime-handle.md)).
 
 use std::any::Any;
+use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use kian_store::EventStore;
+use kian_core::model::SessionId;
+use kian_core::secrets::SecretRedactor;
+use kian_orchestrator::{DrainCtx, Engine};
+use kian_plugin::{Ctx, PluginSet};
+use kian_store::{ArtifactStore, EventStore, InboxError};
+use kian_superagent::rearm::ResidentStream;
+
+use crate::config::{CronRuntimeSchedule, ServeConfig};
+use crate::host::HostChannels;
+use crate::job_config::JobCatalog;
+use crate::media_edge::MediaEdge;
+use crate::superagent::{SharedLoopDriver, StartupOrder};
+use crate::webhook::WebhookLimits;
 
 /// One mock-channel injection. The kernel renders the ops receipt from
 /// it, so the wire type never crosses the trait.
@@ -56,4 +69,190 @@ pub trait BundleRuntime: Send + Sync + 'static {
     /// Recover the concrete runtime type. The kernel itself never names
     /// it; an embedder or e2e test that assembled the bundle owns it.
     fn as_any(&self) -> &dyn Any;
+}
+
+/// Kernel-owned factory for the resident re-arm walk (ADR-112).
+///
+/// The walk reads the store and follows the archived markers, which is store
+/// semantics the kernel keeps. It lends that read as a closure so a bundle
+/// never needs the inbox internals of [`crate::rotation::resident_stream`].
+pub type RotationStreamFn =
+    dyn Fn(SessionId) -> BoxFuture<'static, Result<ResidentStream, InboxError>> + Send + Sync;
+
+/// What the kernel lends a bundle during assembly, before activation.
+///
+/// Mirrors [`crate::host::AssemblyContext`] and adds the mid-assembly handles
+/// that are not typed `Ctx` services yet (ADR-107): the opened store, the
+/// artifact store, the media edge, the claimed host channels and the re-arm
+/// factory. Everything here is borrowed for the duration of the call - the
+/// returned [`BundleAssembly`] must own whatever it keeps (ADR-112).
+pub struct BundleSeamInput<'a> {
+    /// The validated configuration being assembled.
+    pub config: &'a ServeConfig,
+    /// The opened event store.
+    pub store: &'a EventStore,
+    /// The content-addressed artifact store, when `artifacts:` is configured.
+    pub artifact_store: Option<&'a Arc<ArtifactStore>>,
+    /// The assembled media edge, when the host contributed one.
+    pub media_edge: Option<&'a Arc<MediaEdge>>,
+    /// The hook bus (mounted on the workers by the bundle's own plugins).
+    pub hooks: &'a kian_plugin::hooks::HookBus,
+    /// The assembly's startup-order recorder.
+    pub startup_order: &'a StartupOrder,
+    /// The channel adapters the host claimed.
+    pub channels: &'a HostChannels,
+    /// The assembly's secret redactor (extended by `secret_env_names`).
+    pub redactor: &'a SecretRedactor,
+    /// The plugin set, open for registration until `plugins.activate`.
+    pub plugins: &'a mut PluginSet,
+    /// The typed service registry the contribution may extend.
+    pub ctx: &'a mut Ctx,
+    /// The resident re-arm walk, borrowed from the kernel.
+    pub rotation_stream: &'a RotationStreamFn,
+}
+
+/// The `Server` fields a bundle supplies (ADR-112).
+///
+/// `Server`'s fields are private, so the kernel copies this value while it
+/// builds the server. Every field is the bundle's own derivable state (the
+/// GitHub webhook contract, the cron schedule vector, the job catalog, the
+/// child-inactivity plan); the kernel keeps the tickers that consume them.
+#[derive(Default)]
+pub struct BundleServerFields {
+    /// The GitHub webhook secret, when a channel supplies one.
+    pub webhook_secret: Option<String>,
+    /// The GitHub webhook body/rate limits.
+    pub webhook_limits: WebhookLimits,
+    /// The lowered cron schedules (kernel triggers, bundle targets).
+    pub cron_schedules: Vec<CronRuntimeSchedule>,
+    /// The global cron concurrency cap.
+    pub cron_max_concurrent: u32,
+    /// The job catalog the job ticker resolves runs through.
+    pub job_catalog: Option<Arc<JobCatalog>>,
+    /// The child-inactivity plan: the live binding plus its limits.
+    pub child_timeout: Option<(
+        Arc<kian_superagent::ResidentBinding>,
+        kian_superagent::MultiagentLimits,
+    )>,
+}
+
+/// What the kernel lends a bundle after the engine exists (ADR-112).
+///
+/// The bundle's `start` returns the [`BundleRuntime`] the kernel erases into
+/// [`crate::server::Server`]; everything else it needs (the boot rotation, the
+/// capture hub, the channel registry) it already owns from assembly.
+pub struct BundleStartInput<'a> {
+    /// The assembled engine (the bundle never replaces it).
+    pub engine: &'a Arc<Engine<SharedLoopDriver>>,
+    /// The opened event store.
+    pub store: &'a EventStore,
+    /// The assembly's startup-order recorder.
+    pub startup_order: &'a StartupOrder,
+    /// The kernel-owned session bootstrap seam, when the memory plane built one.
+    pub session_bootstrap: Option<&'a Arc<dyn kian_core::seams::SessionBootstrap>>,
+}
+
+/// A bundle assembled by an extension host (ADR-112).
+///
+/// The kernel drives it in two phases: [`ExtensionHost::assemble`](crate::host::ExtensionHost::assemble)
+/// builds it before `plugins.activate`, then the kernel asks it for the driver,
+/// installs its inbox, copies its server fields, keeps its resident rotation
+/// and finally calls [`Self::start`] once the engine exists. Object-safe on
+/// purpose: the kernel never names a bundle-owned type.
+pub trait BundleAssembly: Send + Sync + 'static {
+    /// The drain driver the engine runs (the kernel erases it once).
+    fn driver(&self) -> Arc<dyn kian_core::seams::LoopDriver<Ctx = DrainCtx>>;
+
+    /// Install the bundle's inbox into the engine (idempotent refusal kept).
+    fn install_inbox(
+        &self,
+        engine: Arc<Engine<SharedLoopDriver>>,
+    ) -> Result<(), crate::server::ServeError>;
+
+    /// The `Server` fields this bundle supplies.
+    fn server_fields(&self) -> BundleServerFields;
+
+    /// The resident rotation ticker's state, when the bundle keeps residents.
+    fn resident_rotation(
+        &self,
+        session_bootstrap: Option<&Arc<dyn kian_core::seams::SessionBootstrap>>,
+    ) -> Option<Arc<crate::rotation::RuntimeRotation>>;
+
+    /// Start the bundle's background services and hand back its runtime.
+    fn start(
+        self: Box<Self>,
+        input: BundleStartInput<'_>,
+    ) -> BoxFuture<'_, Result<Option<Arc<dyn BundleRuntime>>, crate::server::ServeError>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::StreamExt;
+    use kian_core::seams::{LoopDriver, LoopOutcome};
+
+    struct NoopDriver;
+
+    impl LoopDriver for NoopDriver {
+        type Ctx = DrainCtx;
+
+        fn drive(&self, _ctx: DrainCtx) -> futures::stream::BoxStream<'static, LoopOutcome> {
+            futures::stream::empty().boxed()
+        }
+    }
+
+    struct StubBundle {
+        driver: Arc<NoopDriver>,
+    }
+
+    impl BundleAssembly for StubBundle {
+        fn driver(&self) -> Arc<dyn LoopDriver<Ctx = DrainCtx>> {
+            self.driver.clone()
+        }
+
+        fn install_inbox(
+            &self,
+            _engine: Arc<Engine<SharedLoopDriver>>,
+        ) -> Result<(), crate::server::ServeError> {
+            Ok(())
+        }
+
+        fn server_fields(&self) -> BundleServerFields {
+            BundleServerFields::default()
+        }
+
+        fn resident_rotation(
+            &self,
+            _session_bootstrap: Option<&Arc<dyn kian_core::seams::SessionBootstrap>>,
+        ) -> Option<Arc<crate::rotation::RuntimeRotation>> {
+            None
+        }
+
+        fn start(
+            self: Box<Self>,
+            _input: BundleStartInput<'_>,
+        ) -> BoxFuture<'_, Result<Option<Arc<dyn BundleRuntime>>, crate::server::ServeError>>
+        {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    #[test]
+    fn the_bundle_assembly_seam_is_object_safe_and_defaults_to_an_empty_contribution() {
+        let bundle: Box<dyn BundleAssembly> = Box::new(StubBundle {
+            driver: Arc::new(NoopDriver),
+        });
+        let fields = bundle.server_fields();
+        assert!(fields.webhook_secret.is_none());
+        assert!(fields.cron_schedules.is_empty());
+        assert_eq!(fields.cron_max_concurrent, 0);
+        assert!(fields.job_catalog.is_none());
+        assert!(fields.child_timeout.is_none());
+        assert_eq!(
+            fields.webhook_limits.max_body_bytes,
+            WebhookLimits::default().max_body_bytes
+        );
+        assert!(bundle.resident_rotation(None).is_none());
+        let _ = bundle.driver();
+    }
 }

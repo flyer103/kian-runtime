@@ -728,6 +728,7 @@ binary mounts none of them.
 | P2 | kian-cli | `ExtensionHost::contribute` + `AssemblyContext` (plugin set, `Ctx`, opened event store) before activation; the kernel host registers nothing and a failed contribution refuses assembly | landed |
 | P2 (prerequisite) | kian-orchestrator, kian-cli | `SharedDriver`, an object-safe `LoopDriver` wrapper over `Arc<dyn LoopDriver<Ctx = DrainCtx>>`; assembly resolves the concrete driver, wraps the memory router, then erases once before `Engine::new`, so no kernel engine handle names a bundle driver type | landed |
 | P2 (prerequisite) | kian-cli | `BundleRuntime`, the kernel's only surface for an assembled bundle (`metrics_fragment`, mock-channel injection, GitHub ingest, `as_any` for the owning caller); `Server` stores `Arc<dyn BundleRuntime>` and names no bundle type | landed |
+| P2 (prerequisite) | kian-cli | `BundleAssembly` + `ExtensionHost::assemble`: the host owns the bundle's two-phase assembly (plugins before activation, driver/inbox/server fields/rotation/start after the engine exists); the kernel keeps every durable semantic and refuses a `superagent:` config with no bundle | landed |
 
 Non-goals recorded with the phase: no plugin replacement (a plugin contributes typed `Ctx`
 services, not tool slots or routes), no wire method per capability, no per-extension config schema in

@@ -36,6 +36,7 @@ use crate::api::{
 use crate::bundle::BundleRuntime;
 use crate::config::{DshHarnessConfig, ServeConfig};
 use crate::cron_engine::EngineTurn;
+use crate::host::HostChannels;
 use crate::memory::{MemoryAssembly, MemoryLoopDriver, render_transcript};
 use crate::ops::{
     DreamAdmitReceipt, MockSendReceipt, OpsError, OpsPlane, ResetReceipt, WakeReceipt,
@@ -267,14 +268,6 @@ struct WorkerReleaseMaintenance {
 /// empty-string secret).
 fn env_credential(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.trim().is_empty())
-}
-
-/// The validated channel contribution of an extension host (ADR-100).
-#[derive(Default)]
-struct HostChannels {
-    adapters: std::collections::BTreeMap<String, Arc<dyn kian_core::seams::ChannelAdapter>>,
-    trusted: std::collections::BTreeSet<String>,
-    voice: std::collections::BTreeSet<String>,
 }
 
 /// ADR-100: reconcile the host's channel contribution with the declared
@@ -1303,6 +1296,8 @@ impl Server {
                         memory_driver.plain().clone()
                     }
                     ServeLoopDriver::External(external) => Arc::clone(external)
+                        as Arc<dyn kian_core::seams::LoopDriver<Ctx = kian_orchestrator::DrainCtx>>,
+                    ServeLoopDriver::Host(host_driver) => Arc::clone(host_driver)
                         as Arc<dyn kian_core::seams::LoopDriver<Ctx = kian_orchestrator::DrainCtx>>,
                 };
                 let router = Arc::new(MemoryLoopDriver::new(inner, dream));

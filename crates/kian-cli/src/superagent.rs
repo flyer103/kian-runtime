@@ -1000,6 +1000,10 @@ pub enum ServeLoopDriver {
     /// (ADR-105). The kernel owns assembly, fencing and recovery; the host
     /// owns the inner control flow only.
     External(Arc<kian_orchestrator::ExtensionLoop>),
+    /// The assembled bundle's own driver, erased by the composition root
+    /// (ADR-112). The kernel names no bundle driver type: it keeps one
+    /// object-safe drain port and hands it to the engine like any other.
+    Host(Arc<dyn kian_core::seams::LoopDriver<Ctx = DrainCtx>>),
 }
 
 // ---------------------------------------------------------------------------
@@ -1289,6 +1293,7 @@ impl LoopDriver for ServeLoopDriver {
             Self::SuperAgent(driver) => driver.drive(ctx),
             Self::Memory(driver) => driver.drive(ctx),
             Self::External(driver) => driver.drive(ctx),
+            Self::Host(driver) => driver.as_ref().drive(ctx),
         }
     }
 }
