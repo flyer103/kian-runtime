@@ -1123,7 +1123,6 @@ dependencies = [
  "axum",
  "chrono",
  "futures",
- "kian-bundle",
  "kian-cli",
  "kian-core",
  "kian-exec",
@@ -1143,31 +1142,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kian-bundle"
-version = "0.5.0"
-dependencies = [
- "chrono",
- "futures",
- "kian-cli",
- "kian-core",
- "kian-cron",
- "kian-llm",
- "kian-loop",
- "kian-orchestrator",
- "kian-plugin",
- "kian-store",
- "kian-superagent",
- "kian-testkit",
- "serde",
- "serde_json",
- "serde_yaml",
- "sha2",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
 name = "kian-cli"
 version = "0.5.0"
 dependencies = [
@@ -1177,7 +1151,6 @@ dependencies = [
  "criterion",
  "futures",
  "hmac",
- "kian-bundle",
  "kian-core",
  "kian-cron",
  "kian-endpoint",
@@ -1399,10 +1372,7 @@ version = "0.5.0"
 dependencies = [
  "axum",
  "futures",
- "kian-bundle",
  "kian-cli",
- "kian-core",
- "kian-store",
  "serde_json",
  "tokio",
  "uuid",

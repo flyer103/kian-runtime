@@ -442,7 +442,7 @@ declaration at assembly with an actionable error, and only an extension host ser
 | `kian-ext-codex` | Codex adapter: spawn, JSON-RPC client, thread/turn lifecycle, approval translation |
 | `kian-ext-dsh` | dsh adapter: v0 contract, mapping, its own driver and ctx port |
 | `kian-cli` | config + assembly: the per-harness mounts (`HarnessMounts`: one erased `ExtensionLoopDriver` handle per declared harness, a host-contributed driver being the only source, [ADR-119](decisions/ADR-119-harness-contribution-seam.md)), the per-agent inner-loop selection, the adapter-neutral launch plans the config resolves ([ADR-121](decisions/ADR-121-adapter-neutral-harness-launch-plans.md)), and the per-spawn `session/created` marker |
-| `kian-bundle` | reference bundle: reconciles the declared `superagent.harness` names against the drivers the host contributes (fail-closed both ways), returns the mount table and the session markers ([ADR-122](decisions/ADR-122-harness-bridges-out-of-tree.md)) |
+| `kian-bundle` (out of tree) | reference bundle: reconciles the declared `superagent.harness` names against the drivers the host contributes (fail-closed both ways), returns the mount table and the session markers ([ADR-122](decisions/ADR-122-harness-bridges-out-of-tree.md)) |
 | `kian-ext-host` | the composition root: parses its own `superagent.harness.*` sections, builds the adapters and the request-capture proxy, and returns them from `ExtensionHost::harnesses` |
 
 Assembly follows the existing dsh mount ([`plugins.rs`](../crates/kian-cli/src/plugins.rs) lines

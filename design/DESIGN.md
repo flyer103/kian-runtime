@@ -1831,7 +1831,7 @@ finding names the session and seq that evidence it. It is read-only in-process (
 transcript (content is counted, never shown). The report is a diagnostic slice, not a snapshot:
 several queries, with the slice's observed `ts` bounds reported so clock skew stays visible.
 
- Refinement (evidence pack, as implemented by `kian-cli`): `kian self evidence --session <uuid>
+ Refinement (evidence pack, as implemented by the reference bundle): `kian-ext-host self evidence --session <uuid>
 --seq <n> --out <dir> [--context <k>]` names one anchor row and writes a five-file directory —
 `events.ndjson` (the raw envelope slice through `kian-cli::archive::export_bytes`),
 `session.json` (state via `kian_core::state::project`, the end writes and the last end reason),
@@ -1878,9 +1878,9 @@ providers, executing tools, vision re-materialization, compaction, postgres, hoo
 cross-session fan-out; the replay runs with the current config's agent, permissions and gate, and
 the fork is deleted unless `--keep-fork` is passed.
 
- Refinement (self-dev admission, as implemented by `kian-cli`): a job whose plan declares a
+ Refinement (self-dev admission, as implemented by the reference bundle): a job whose plan declares a
 `patch_paths_allowed` check is a **self-dev job**, and its manual trigger must carry an evidence
-pack (SELF-EVOLUTION-MODEL §4). `kian job run <job> --pack <dir> [--base <commit>] [--force]`
+pack (SELF-EVOLUTION-MODEL §4). `kian-ext-host job run <job> --pack <dir> [--base <commit>] [--force]`
 verifies the pack in-process with `kian_bundle::self_evidence::verify_pack` **before** the inbox store
 is opened, so a refusal (wrong `format_version`, a missing file, a byte-length or sha256 mismatch,
 a bad aggregate digest, an `events.ndjson` line that is not an `Event`) exits 2 and leaves no row.
@@ -1903,10 +1903,10 @@ The breaker is a trigger rule over the operator projection: the last
 `limits.consecutive_failures` (default 3, 0 disables, V25 bounds it at 10) settled
 `evidence/verdict`s of gate `run` for that job must not all be `failed`; an open circuit writes
 nothing and exits 2, and `--force` admits one run and records `circuit_overridden: true` in the
-frozen value. `kian job run` returns exit 2 for every admission refusal and exit 1 only for a
+frozen value. `kian-ext-host job run` returns exit 2 for every admission refusal and exit 1 only for a
 store failure.
 
- Refinement (the publish tool, as implemented by `kian-cli`): a publishing step is an ordinary
+ Refinement (the publish tool, as implemented by the reference bundle): a publishing step is an ordinary
 agent step that declares `publish_ok`; the deployment mounts a session-scoped tool scope
 (`kian_loop::ToolScope`, resolved once per drive) whose provider for a self-dev job child composes
 the worker's tools with one `publish` tool. The tool takes no arguments and derives its whole
@@ -1919,12 +1919,12 @@ child-stream pair the conductor and the verifier both read. A prior call with a 
 receipt; a prior call without one refuses ("a prior publish attempt is unresolved"), and the write
 step then settles `needs_operator` with the effect ledger rather than retrying — the step pins
 `retries: 0` (V33). The repository work is the frozen sequence behind the same `GitPublishPort`
-(`crates/kian-bundle/src/selfdev_publish.rs`), with the gate and the credential from
+(`kian-ext/crates/kian-bundle/src/selfdev_publish.rs`), with the gate and the credential from
 `selfdev.publish`; the credential is exported only into the tool's git children, every spawn goes
 through `git_command::git_command()`, and a push that landed while its pull request failed is
 `Partial`/`needs_operator`. The conductor judges `publish_ok` as exactly one call with empty
 arguments, a matching result, `ok: true`, a 40-hex commit, the derived `selfdev/<run_session>`
-branch, and an exit-zero gate when configured; `kian self verify` reads the same child receipt for a
+branch, and an exit-zero gate when configured; `kian-ext-host self verify` reads the same child receipt for a
 tool-based plan.
 
  Refinement (the retired conductor publish action, replay only): this is a **frozen-plan replay**
@@ -1955,20 +1955,20 @@ missing variable fails the step with `credential <name> is not set` before the w
 push that landed while its pull request failed is `Partial`: the attempt settles `needs_operator`,
 the branch stays on the remote, and no receipt is written. The repository work sits behind a
 `PublishPort` the kernel never implements (`kian-bundle` does, in
-`crates/kian-bundle/src/selfdev_publish.rs`), so every spawn goes through
+`kian-ext/crates/kian-bundle/src/selfdev_publish.rs`), so every spawn goes through
 `git_command::git_command()` and the inherited `GIT_*` environment cannot redirect a write into
 the caller's checkout; a gate that outlives its bound settles `needs_operator` with the commit in
 the detail rather than failing as if nothing was written.
 
  Refinement (landing, as implemented by `kian-bundle`): S3 adds no merge command. The owner merges the
-reviewed pull request with a merge commit, and `kian self verify <run> [--merged]` recomputes the
+reviewed pull request with a merge commit, and `kian-ext-host self verify <run> [--merged]` recomputes the
 audit chain from the run streams and the local repository: the frozen plan digest, the artifact
 bytes through its producer ref, the publish receipt, the commit's parent and diff, its `Kian-*`
 trailers and the branch, plus the merge's place in the base branch. It opens the store read-only,
 spawns git only through `git_command::git_command()`, never fetches and writes no event, row or
 ref; a broken link exits 2 as `audit chain broken at <link>`. A squash or rebase merge is reported
 unmerged because the artifact commit is unreachable (ADR-075). The verifier lives in
-`crates/kian-bundle/src/self_verify.rs`: success prints one line per link, `--json` emits
+`kian-ext/crates/kian-bundle/src/self_verify.rs`: success prints one line per link, `--json` emits
 `{ok, run, links, merged?}`, and a broken chain exits 2 naming the link.
 
  Refinement (operational commands, as implemented by `kian-cli`): the SPEC §3.2 set lands as six
@@ -2145,7 +2145,6 @@ graph TB
  KIB[kian-ext-imessage-bridge<br/>out of tree (ADR-099):<br/>loopback HTTP over imsg rpc]
  KCL[kian-cli<br/>assembly library:<br/>serve/run/inspect/replay/export]
  KCB[kian-bin<br/>the kian binary:<br/>serve + operator CLI]
- KBN[kian-bundle<br/>in-tree reference bundle assembly]
  KSDK[kian-sdk<br/>wire-only embedded SDK]
  KABI[kian-abi<br/>extension contract facade:<br/>kian-core + kian-sdk re-exports]
  KDD[kiand<br/>endpoint daemon = kian-endpoint + main]
@@ -2160,8 +2159,6 @@ graph TB
  KCL --> KO
  KCL --> KCR
  KCB --> KCL
- KCB --> KBN
- KBN --> KCL
  KDD --> KEP
  KE -.->|dials over TCP| KEP
  KSDK -.->| JSON-RPC + SSE over HTTP| KCL
@@ -2180,8 +2177,7 @@ graph TB
 | kian-endpoint | Endpoint SDK library: KiandProto's endpoint-side implementation, embeddable in any process | `Endpoint::serve`, `Endpoint::embed` |
 | kian-plugin | Ctx registry, Plugin trait, five-mode dispatch, Disposer | `Ctx`, `Plugin`, `Disposer` |
 | kian-superagent | super-agent bundle: Router/Worker templates, the declarative job conductor and trigger coordinator, subscription rules, channel output policies, and the real in-tree channel adapter (github) plus the mock channel; the lark, wechat and imessage transports live in the extension host ([ADR-101](decisions/ADR-101-lark-transport-out-of-tree.md), [ADR-102](decisions/ADR-102-wechat-transport-out-of-tree.md), [ADR-103](decisions/ADR-103-imessage-transport-out-of-tree.md)). The conductor owns async `ArtifactBlobPort`, `ChildCancelPort`, `EventSourcePort` and `RunLookupPort`. Ports are bundle-local traits; no `kian-store` type or storage path crosses this boundary. | profile assembly; `ArtifactBlobPort`, `ChildCancelPort`, `EventSourcePort`, `RunLookupPort` |
-| kian-bin | The `kian` binary: the kernel composition root. It declares `[[bin]] name = "kian"` and links `kian-cli` plus the in-tree bundle; keeping the bin target in its own package is what lets the bundle depend on the assembly library without a package cycle, and it is the target whose `CARGO_BIN_EXE_kian` the process-spawning suites use ([ADR-111](decisions/ADR-111-binary-is-its-own-package.md)) | `main` (argv → `kian-cli` commands) |
-| kian-bundle | The in-tree reference super-agent bundle assembly: `BundleHost` implementing `ExtensionHost::assemble` over the assembly library, owning plugin registration, the loop construction, the channel adapters for the in-tree types, the cron schedule/job catalog lowering, the cron policy loop and its worktree executor, the job policy (the conductor wiring, its alert port and the trigger coordinator's install/initialize/ticker, [ADR-117](decisions/ADR-117-job-policy-in-the-bundle.md)), the job CLI verbs (admission, cancel, status views, resume), the conductor store/port adapters (`job_runtime`), the self-evidence/self-verify verbs (`kian self evidence`, `kian self verify`), the publish tool and the worker tool scope it mounts (`selfdev_publish`, `selfdev_tool`), the harness mount reconciliation (matching every declared `superagent.harness` name against the drivers the extension host contributes, fail-closed both ways, [ADR-122](decisions/ADR-122-harness-bridges-out-of-tree.md)), and the bundle background services. The kernel keeps every durable semantic - the cron/firing tables stay in `kian-store`; this crate owns policy assembly only ([ADR-112](decisions/ADR-112-host-owned-bundle-assembly.md), [ADR-113](decisions/ADR-113-bundle-assembly-crate.md), [ADR-116](decisions/ADR-116-job-trigger-coordinator-in-the-bundle.md), [ADR-117](decisions/ADR-117-job-policy-in-the-bundle.md)) | `BundleHost`, `SuperAgentAssembly`, `job_policy::BundleJobPolicy`, `job_cli::run`, `job_runtime::{JobTriggerAssembly, JobAlertPort}`, `self_evidence::run`, `self_verify::run`, `selfdev_publish::GitPublishPort`, `selfdev_tool::SelfdevToolScope`, `cron::{engine, tick, worktree, cli}` |
+| kian-bin | The `kian` binary: the kernel composition root. It declares `[[bin]] name = "kian"` and links `kian-cli` only; it compiles in no bundle and refuses a `superagent:` config, so a super-agent is served by an extension host instead ([ADR-111](decisions/ADR-111-binary-is-its-own-package.md), [ADR-123](decisions/ADR-123-reference-bundle-leaves-the-kernel-repo.md)) | `main` (argv → `kian-cli` commands) |
 | kian-cli | The assembly library: serve/run/inspect/replay/export; job-status HTTP/RPC/SSE and cost rendering, and `kian self inspect`; re-exports the SDK client so `commands` speak the same wire. It builds the server (`Server::from_config` / `from_config_with`), so both composition roots — the in-tree binary and an out-of-tree extension host — link this crate. It resolves the `superagent.harness.*` sections into adapter-neutral launch plans (`BridgeMountSpec`/`BridgeLaunch`/`BridgeApprovalPolicy`/`DshMountSpec`, [ADR-121](decisions/ADR-121-adapter-neutral-harness-launch-plans.md)), so the kernel production graph names no adapter crate; the extension host converts the plans into its own adapter configs ([ADR-122](decisions/ADR-122-harness-bridges-out-of-tree.md)). It adapts `kian-store::ArtifactStore` to `ArtifactBlobPort` through `spawn_blocking`, exposes the kernel-owned `JobBundlePolicy` seam the bundle wires its job policy through, and mounts the worker tool scope that policy contributes. | `commands`, `client` (re-export of `KianClient`) |
 | kian-sdk | Wire-only embedded SDK: the frozen client surface over HTTP — JSON-RPC transport, typed methods (`create_session`, `submit`, `steer`, `queue`, `interrupt`, `projection`), the `events` SSE helper, ops wrappers (`wake_now`, `recovery_budget_reset`, `mock_channel_send`) and matchable typed errors. Depends on no kian crate (reqwest/serde/serde_json/futures/thiserror only) — embeddable anywhere | `KianClient`, `ClientError`, `SseFrame` |
 | kian-abi | The out-of-tree extension contract: a facade that re-exports the narrow waist (`kian-core`, including the `hook` port contract) and the frozen wire types (`kian-sdk`), so an extension crate depends on this one crate and nothing else. The runtime never depends on an extension; the facade adds no semantics of its own (ADR-097) | `kian_abi::{hook, seams, events, control, model, state, …}`, `kian_abi::wire` |
@@ -2194,8 +2190,19 @@ keeps the config grammar, the per-assignee selection, the assembly validation an
 the contributed drivers, and the in-tree `kian` binary refuses a `superagent.harness.*`
 declaration because it compiles in no adapter.
 
+**The reference bundle is out of tree.** `kian-bundle` (the `BundleHost` implementation, the
+cron policy loop and its worktree executor, the job policy and trigger coordinator, the job
+conductor adapters, the publish tool and the bundle operator verbs) and its bootstrap
+fixtures (`kian-testkit`) live in the `kian-ext` workspace
+([ADR-123](decisions/ADR-123-reference-bundle-leaves-the-kernel-repo.md)). `kian-ext-host` links
+them and serves the bundle; the in-tree `kian` binary links no bundle and refuses a
+`superagent:` config, so the kernel workspace compiles no bundle policy. The kernel keeps every
+durable semantic and every seam: the schedule/firing tables and cursor, the inbox, channel
+admission/dedupe/receipts/outbox/routing, the job read planes, `BundleAssembly`/`BundleRuntime`,
+`JobBundlePolicy` and the `superagent:` grammar.
+
 | kian-cron | Wall-clock scheduling core (CRON-MODEL, ADR-034): five-field grammar and aliases, IANA zone resolution, DST gap/overlap-aware next-fire math, and misfire/coalescing plans. Pure — no I/O, no clock read, no store; the reference bundle owns the loop (ADR-115) | `CronExpr`, `next_fire_after`, `misfire::plan` |
-| kian-testkit | Test-only e2e fixtures (`publish = false`): the scripted mock openai-compat provider, the `kian.yaml` writer with its drain/lease tuning knobs, the `NO_PROXY`/key bootstrap and the media probe host. Depends on the assembly crate, so it is a dev-dependency only and never enters the product graph | `MockProvider`, `spawn_scripted_provider`, `write_config_with`, `MediaProbeHost` |
+| kian-testkit | Test-only e2e fixtures (`publish = false`): the scripted mock openai-compat provider, the `kian.yaml` writer with its drain/lease tuning knobs and the `NO_PROXY`/key bootstrap. Its `assemble`/`assemble_file` boot the kernel host exactly as the `kian` binary does; it depends on the assembly library and never enters the product graph | `MockProvider`, `spawn_scripted_provider`, `write_config_with`, `assemble` |
 | kiand | Endpoint stateless daemon (kian-endpoint + thin main) + watchdog | command execution + health events |
 
 **Cron scheduling (CRON-MODEL — P0/P1 landed).** The wall-clock loop is policy, so the reference
@@ -2315,7 +2322,7 @@ mounts are per-assignee inner worker loops inside a bundle serve.
 
 **The kernel holds a bundle handle, not a bundle type.** The assembled bundle (the `superagent:` section runtime) is stored as `Arc<dyn BundleRuntime>`: a metrics fragment, the mock-channel names and injection, the GitHub webhook hand-off, plus an `as_any` hatch for a caller that owns the concrete type ([ADR-109](decisions/ADR-109-bundle-runtime-handle.md)). Assembly erases the runtime once; the kernel never names it, so an out-of-tree host can hand back a runtime the kernel did not construct.
 
-**The host owns the bundle assembly.** `ExtensionHost::assemble` is the second half of ADR-098's composition root: the host receives a borrowed `BundleSeamInput` (config, opened store, artifact store, media edge, hook bus, startup-order recorder, claimed host channels, redactor, open plugin set, typed service registry, and a kernel-lent `RotationStreamFn` for the resident re-arm walk) and returns `Option<Box<dyn BundleAssembly>>` ([ADR-112](decisions/ADR-112-host-owned-bundle-assembly.md)). The seam has two phases because the assembly straddles activation: the handle registers the bundle's plugins before `plugins.activate`, and only after the engine exists does the kernel ask it for the drain driver, install its inbox, run its one-time `initialize`, copy its `Server` fields (webhook secret/limits and the child-inactivity plan), keep its resident rotation and call `start` for the bundle's background services and the cron loop, and, through the kernel-owned `JobBundlePolicy` seam, mount the conductor and the worker tool scope that policy wires and run the job trigger coordinator and its poll from `initialize` once the rebuild has settled (ADR-115, ADR-116, ADR-117). The kernel keeps every durable semantic - engine, fencing, single end write, recovery, the tickers that consume those fields, channel admission/dedupe/receipts/routing and the read planes - and refuses a `superagent:` config whose host supplies no bundle. No wire, event, store or config shape changes. The reference implementation of that seam lives in its own in-tree crate, `kian-bundle`: `kian-bin` links it and serves the bundle through `BundleHost`, and the kernel holds no assembly of its own - a `superagent:` config whose host supplies none is refused at startup ([ADR-113](decisions/ADR-113-bundle-assembly-crate.md), [ADR-114](decisions/ADR-114-kernel-holds-no-bundle-assembly.md)).
+**The host owns the bundle assembly.** `ExtensionHost::assemble` is the second half of ADR-098's composition root: the host receives a borrowed `BundleSeamInput` (config, opened store, artifact store, media edge, hook bus, startup-order recorder, claimed host channels, redactor, open plugin set, typed service registry, and a kernel-lent `RotationStreamFn` for the resident re-arm walk) and returns `Option<Box<dyn BundleAssembly>>` ([ADR-112](decisions/ADR-112-host-owned-bundle-assembly.md)). The seam has two phases because the assembly straddles activation: the handle registers the bundle's plugins before `plugins.activate`, and only after the engine exists does the kernel ask it for the drain driver, install its inbox, run its one-time `initialize`, copy its `Server` fields (webhook secret/limits and the child-inactivity plan), keep its resident rotation and call `start` for the bundle's background services and the cron loop, and, through the kernel-owned `JobBundlePolicy` seam, mount the conductor and the worker tool scope that policy wires and run the job trigger coordinator and its poll from `initialize` once the rebuild has settled (ADR-115, ADR-116, ADR-117). The kernel keeps every durable semantic - engine, fencing, single end write, recovery, the tickers that consume those fields, channel admission/dedupe/receipts/routing and the read planes - and refuses a `superagent:` config whose host supplies no bundle. No wire, event, store or config shape changes. The reference implementation of that seam lives in the `kian-ext` workspace as `kian-bundle`: `kian-ext-host` links it and serves the bundle through `BundleHost`, while the kernel `kian` binary links no bundle and refuses a `superagent:` config whose host supplies none ([ADR-113](decisions/ADR-113-bundle-assembly-crate.md), [ADR-114](decisions/ADR-114-kernel-holds-no-bundle-assembly.md), [ADR-123](decisions/ADR-123-reference-bundle-leaves-the-kernel-repo.md)).
 
 **Extension-contributed channels.** A host can also contribute channel *transports*:
 `ExtensionHost::channels` returns a `ChannelContribution` — named `ChannelAdapter`s, the subset it

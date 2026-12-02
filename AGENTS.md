@@ -107,6 +107,11 @@ and crate mappings consistent — `cargo test -p kian-cli --test docs_map`, whic
 - `LICENSE` — Apache-2.0 (the whole workspace; `license.workspace = true` in every crate).
 - `docs/advanced.md` — the capability and usage guide: the full capability list and one runnable
   snippet per capability, out of the README.
+- The reference bundle and the extension host live in the sibling `kian-ext` checkout:
+  `kian-bundle` (the `BundleHost` assembly and the bundle operator verbs) and its bootstrap
+  fixtures `kian-testkit` are out of tree, `kian-ext-host` links and serves them, and the in-tree
+  `kian` binary compiles no bundle and refuses a `superagent:` config
+  ([ADR-123](design/decisions/ADR-123-reference-bundle-leaves-the-kernel-repo.md)).
 
 ## Version control
 
@@ -146,7 +151,7 @@ when the owner asks. Negative results commit documentation only — never broken
   stay in API-CONTRACT. **Any serving/read-surface change starts here**.
 - `design/CRON-MODEL.md` — the normative wall-clock-scheduling contract (source of truth, P0/P1
   landed): cron expressions, timezones and DST rules, the durable schedule cursor, misfire and
-  overlap policy, worktree-backed firings and disk guards, the `kian cron` CLI and the
+  overlap policy, worktree-backed firings and disk guards, the `kian-ext-host cron` CLI and the
   "why didn't it run" records. **Any scheduling-semantic change starts here**; a firing is an
   ordinary turn, so the kind bytes stay in EVENT-MODEL and the wire in API-CONTRACT.
 - `design/CHANNEL-WECHAT.md` — the normative WeChat iLink channel contract (source of truth,

@@ -32,11 +32,11 @@
   versioning/drift marking, and the `kian tickets` stage board.
 - **Scheduled turns** — declarative `superagent.cron` schedules execute as ordinary durable turns
   (resident, or a detached per-firing git worktree), with a durable slot cursor, DST-correct
-  next-fire math, misfire coalescing, disk guards and a `kian cron list|run-now|logs|rm` surface.
+  next-fire math, misfire coalescing, disk guards and a `kian-ext-host cron list|run-now|logs|rm` surface.
 - **Declarative jobs** — `superagent.jobs` declares a plan of capability-addressed steps:
   a trigger starts a run (an ordinary durable session), one child session runs each step, text
   artifacts move by reference, each step is proven by the evidence gate, delivery is the channel
-  adapter's receipt, and a failed run raises an alert run — with `kian job list|status|run|cancel`
+  adapter's receipt, and a failed run raises an alert run — with `kian-ext-host job list|status|run|cancel`
   ([JOB-MODEL](../design/JOB-MODEL.md)).
 - **Durable worker binding** — each delegated worker session is bound 1:1 to one `kiand`
   worker (Router-chosen from the worker catalog, recorded as additive event bytes,
@@ -737,13 +737,14 @@ superagent:
 
 Every due slot is claimed once in `cron_firings` and runs as an ordinary turn — on the resident
 engine, or in a detached worktree when `worktree:` is declared (disk guards and
-`keep_on_failure` apply). Inspect and drive it from the CLI:
+`keep_on_failure` apply). Inspect and drive it from the CLI (the `kian-ext-host` binary of the `kian-ext`
+checkout):
 
 ```bash
-target/debug/kian cron list   --config kian.yaml            # declarations, next fire, last outcome
-target/debug/kian cron logs   --schedule night-audit --limit 20
-target/debug/kian cron run-now night-audit --config kian.yaml   # one explicit slot
-target/debug/kian cron rm     night-audit --config kian.yaml    # drop the store row
+kian-ext-host cron list   --config kian.yaml            # declarations, next fire, last outcome
+kian-ext-host cron logs   --schedule night-audit --limit 20
+kian-ext-host cron run-now night-audit --config kian.yaml   # one explicit slot
+kian-ext-host cron rm     night-audit --config kian.yaml    # drop the store row
 ```
 
 Semantics: [design/CRON-MODEL.md](../design/CRON-MODEL.md); decision:
@@ -804,17 +805,18 @@ The alert channel must differ from every deliver channel of the job (a failure o
 cannot be reported through itself): a single-channel deployment needs a second channel before it can
 alert on that channel's own failures.`
 
-Inspect and drive runs from the CLI:
+Inspect and drive runs from the CLI (the `kian-ext-host` binary of the `kian-ext`
+checkout):
 
 ```bash
-target/debug/kian job list   --config kian.yaml             # jobs, plan digests, triggers, alerts
-target/debug/kian job status digest@2026-11-23T01:00:00Z    # one run: steps, attempts, workers, outcomes
-target/debug/kian job status digest                         # one job: header + recent firings
-target/debug/kian job run    digest --config kian.yaml      # a manual slot (never deduped with a cron slot)
-target/debug/kian job cancel digest@manual:01JBQ4Z7Q9K3YV6N8M2X0T5R4E
+kian-ext-host job list   --config kian.yaml             # jobs, plan digests, triggers, alerts
+kian-ext-host job status digest@2026-11-23T01:00:00Z    # one run: steps, attempts, workers, outcomes
+kian-ext-host job status digest                         # one job: header + recent firings
+kian-ext-host job run    digest --config kian.yaml      # a manual slot (never deduped with a cron slot)
+kian-ext-host job cancel digest@manual:01JBQ4Z7Q9K3YV6N8M2X0T5R4E
 ```
 
-`kian job status --json` emits the projection fields defined by [JOB-MODEL §15](../design/JOB-MODEL.md#15-status-and-the-cli):
+`kian-ext-host job status --json` emits the projection fields defined by [JOB-MODEL §15](../design/JOB-MODEL.md#15-status-and-the-cli):
 run `status`, `reason`, `plan_source`, `plan_author` and `status_basis`, plus each step's
 `next_due_ms` and the settled attempt's `gate` and `checks`. Legacy A1 rows omit the provenance
 fields instead of fabricating them; `status_basis: "stream_only"` marks a read without the runtime
@@ -824,7 +826,7 @@ What the contract guarantees: a run's plan is frozen at admit, so editing `jobs:
 run in flight; a retry is a new attempt on a fresh child (never a rebind); an unwritable effect is
 refused rather than repeated; a step that is not proven done makes the run `unverified`, never
 `succeeded`; and a run's outcome is written before the run ends, so the settlement sweep, the alert
-and `kian job status` all read the same fact.
+and `kian-ext-host job status` all read the same fact.
 
 ### Structured output
 
@@ -852,14 +854,14 @@ artifact; a valid value is stored byte-for-byte as the step's result artifact.
 
 A step's `timeout_ms` is enforced by the parent: the conductor settles the attempt `timed_out`,
 writes a terminal child-cancel intent into the child's inbox and never appends to the child stream.
-`kian job cancel <run>` does the same for every outstanding child and commits exactly one
+`kian-ext-host job cancel <run>` does the same for every outstanding child and commits exactly one
 `cancelled` run verdict after the intents. A write whose external effect is unknown settles
 `needs_operator` and leaves the run interrupted with no verdict; once the operator has verified
 that the effect did not happen, one explicit assumption authorizes one continuation.
 
 ```bash
-target/debug/kian job cancel digest@manual:01JBQ4Z7Q9K3YV6N8M2X0T5R4E
-target/debug/kian job resume digest@manual:01JBQ4Z7Q9K3YV6N8M2X0T5R4E \
+kian-ext-host job cancel digest@manual:01JBQ4Z7Q9K3YV6N8M2X0T5R4E
+kian-ext-host job resume digest@manual:01JBQ4Z7Q9K3YV6N8M2X0T5R4E \
   --step compose --assume-no-effect --reason "verified no write reached the remote" \
   --config kian.yaml
 ```
@@ -886,7 +888,7 @@ A run can be admitted from a local document instead of `superagent.jobs`: the fi
 secret scan, canonical digest, identity-conflict check, inbox admission).
 
 ```bash
-target/debug/kian job run digest --plan ./digest-plan.yaml --config kian.yaml
+kian-ext-host job run digest --plan ./digest-plan.yaml --config kian.yaml
 ```
 
 ### Binary artifacts
@@ -991,8 +993,8 @@ not that it was merged.
 Produce the pack, then trigger the run:
 
 ```bash
-target/debug/kian self evidence --session <uuid> --seq <n> --out evidence/incident --config kian.yaml
-target/debug/kian job run self-dev --pack evidence/incident --config kian.yaml --json
+kian-ext-host self evidence --session <uuid> --seq <n> --out evidence/incident --config kian.yaml
+kian-ext-host job run self-dev --pack evidence/incident --config kian.yaml --json
 ```
 
 `--pack` verifies the package before anything is written (each file's sha256, the per-file digest
@@ -1033,7 +1035,7 @@ superagent:
             target: { handle: "+8613800000000" }
             content:
               text: |
-                A self-dev proposal is ready in the kian stream; read it with kian job status.
+                A self-dev proposal is ready in the kian stream; read it with kian-ext-host job status.
             verify:
               - check: delivery_receipt
                 channel: imessage
@@ -1112,9 +1114,9 @@ already exists, or an attempt whose receipt was never written, settles `needs_op
 the worktree for a human; a patch that does not apply fails the step with git's own stderr; a gate
 that exits non-zero fails the step with its exit code in the receipt and nothing is pushed.
 The child stream's receipt carries the branch, the commit, the gate's exit code, `push` and the
-pull request URL; the step's `publish_ok` check judges it, `kian job status` shows that verdict, and
-`kian self verify` recomputes the chain from the same receipt. A plan frozen before the tool landed
-still replays the conductor copy, and `kian self verify` reads whichever receipt its run produced.
+pull request URL; the step's `publish_ok` check judges it, `kian-ext-host job status` shows that verdict, and
+`kian-ext-host self verify` recomputes the chain from the same receipt. A plan frozen before the tool landed
+still replays the conductor copy, and `kian-ext-host self verify` reads whichever receipt its run produced.
 
 The gate inherits `CARGO_TARGET_DIR` from `target_dir`; point it at a directory no other working tree
 builds into, or each tree's build replaces the other's artifacts. A branch already on the remote
@@ -1122,11 +1124,11 @@ refuses the push instead of being overwritten, and a push that landed while the 
 settles `needs_operator` with the branch on the remote: open the pull request by hand or delete the
 branch.
 
-The chain survives the merge, and `kian self verify` checks it without writing or fetching:
+The chain survives the merge, and `kian-ext-host self verify` checks it without writing or fetching:
 
 ```bash
-target/debug/kian self verify self-dev@manual --config kian.yaml
-target/debug/kian self verify self-dev@manual --merged --base main --json
+kian-ext-host self verify self-dev@manual --config kian.yaml
+kian-ext-host self verify self-dev@manual --merged --base main --json
 ```
 
 It recomputes the frozen plan digest, the artifact bytes through their producer ref, the publish
@@ -1434,11 +1436,15 @@ method, and what a capability crate may depend on — is
 [ADR-098](../design/decisions/ADR-098-extension-host-composition-root.md).
 
 Serving the `superagent:` bundle from a host is the same composition seam one level up: the host
-depends on the reference `kian-bundle` crate and delegates `ExtensionHost::assemble` to it, or
-implements the seam itself ([ADR-112](../design/decisions/ADR-112-host-owned-bundle-assembly.md),
-[ADR-113](../design/decisions/ADR-113-bundle-assembly-crate.md)). The in-tree `kian` binary does
-exactly that through `BundleHost`; a kernel-only binary refuses a `superagent:` config instead of
-assembling the bundle silently ([ADR-114](../design/decisions/ADR-114-kernel-holds-no-bundle-assembly.md)).
+links the reference `kian-bundle` crate from the `kian-ext` workspace and delegates
+`ExtensionHost::assemble` to it, or implements the seam itself
+([ADR-112](../design/decisions/ADR-112-host-owned-bundle-assembly.md),
+[ADR-113](../design/decisions/ADR-113-bundle-assembly-crate.md)). `kian-ext-host` does exactly
+that through `BundleHost`, and it publishes the bundle operator verbs (`job`, `cron`,
+`self evidence`, `self verify`); the in-tree `kian` binary compiles no bundle and refuses a
+`superagent:` config instead of assembling the bundle silently
+([ADR-114](../design/decisions/ADR-114-kernel-holds-no-bundle-assembly.md),
+[ADR-123](../design/decisions/ADR-123-reference-bundle-leaves-the-kernel-repo.md)).
 
 ### Contributing an assembly plugin
 
@@ -1771,7 +1777,7 @@ target/debug/kian cost --config kian.yaml --json
 
 Unpriced models are counted, never priced at zero; an absent `pricing:` section reports no cost.
 
-A job run carries the same projection scoped to its child turns: `kian job status <run> --json`
+A job run carries the same projection scoped to its child turns: `kian-ext-host job status <run> --json`
 adds a `cost` object to the run, every step and every settled attempt, with token components,
 request counts (`with_usage`, `usage_unknown`, `unpriced`, `priced`), usage/pricing coverage, the
 priced subtotal and a total estimate that is present only when every included request has complete
@@ -1779,7 +1785,7 @@ usage and a matching price. Attempt cost stops at the attempt's first committed 
 action costs nothing, and unknown usage stays unknown instead of becoming zero.
 
 ```bash
-target/debug/kian job status digest@manual:01JBQ4Z7Q9K3YV6N8M2X0T5R4E --json
+kian-ext-host job status digest@manual:01JBQ4Z7Q9K3YV6N8M2X0T5R4E --json
 ```
 
 Semantics: [JOB-MODEL §15](../design/JOB-MODEL.md#15-status-and-the-cli),
@@ -1802,7 +1808,7 @@ Semantics: [JOB-MODEL §15](../design/JOB-MODEL.md#15-status-and-the-cli),
 | `kian session request <id> --seq <n> [--expand]` | One request's audit copy: the stored payload as recorded, or the exact wire body rebuilt from its artifact references with `body_sha256` verified |
 | `kian cache-stats [--json]` | Prefix-cache stability report from the durable stream |
 | `kian self inspect [--window <dur>] [--session <uuid>] [--json]` | Windowed read-only diagnostic report (default `1h`): event volume by kind, session ends by reason, turn outcomes and provider error classes, tool failures by tool, media items with and without a transcript (counts, never content), evidence verdicts, store/artifact footprint, plus `findings` that name the session and seq evidencing each one |
-| `kian self evidence --session <uuid> --seq <n> --out <dir> [--context <k>]` | Handoff package for one anchor row: the raw ±k envelope slice, session state and end writes, repo commit/branch/dirty and crate map, the `self inspect` projection, and a manifest with every file's sha256 (payload text stays inside the package — never on stdout) |
+| `kian-ext-host self evidence --session <uuid> --seq <n> --out <dir> [--context <k>]` | Handoff package for one anchor row: the raw ±k envelope slice, session state and end writes, repo commit/branch/dirty and crate map, the `self inspect` projection, and a manifest with every file's sha256 (payload text stays inside the package — never on stdout) |
 | `kian wake-now`, `kian lease inspect`, `kian recovery budget reset` | Operational actions |
 | `GET /metrics` | Engine, cache, usage and super-agent counters |
 | `GET /healthz` | Liveness: `200` from process state alone — no projection, no token — the probe a supervisor points at ([ADR-076](../design/decisions/ADR-076-liveness-is-a-probe.md)) |
@@ -1841,7 +1847,7 @@ When the aggregate view names the row but the diagnosis needs the rows themselve
 evidence` writes a handoff package for one anchor row instead:
 
 ```bash
-target/debug/kian self evidence --config kian.yaml \
+kian-ext-host self evidence --config kian.yaml \
   --session <uuid> --seq 42 --context 10 --out ./evidence-42
 ```
 

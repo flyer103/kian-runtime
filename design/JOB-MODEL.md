@@ -1465,7 +1465,7 @@ Only a trusted operator may make an explicit, audited one-shot assumption that t
 not land:
 
 ~~~text
-kian job resume <run-id> --step <id> --assume-no-effect --reason <text> [--requested-by <id>]
+kian-ext-host job resume <run-id> --step <id> --assume-no-effect --reason <text> [--requested-by <id>]
 ~~~
 
 The command admits the reserved row
@@ -2125,7 +2125,7 @@ Derivation rules:
 
 ### 15.2 The run index
 
-kian job list and kian job status <job> need to find runs by job. The serving layer keeps a
+kian-ext-host job list and kian-ext-host job status <job> need to find runs by job. The serving layer keeps a
 **rebuildable read index** keyed by job_id and run_id, derived from the A1 keys on admitted inputs.
 The index stores run_id, job_id, slot, started_ms and the current status; it is a cache, not truth.
 
@@ -2142,11 +2142,11 @@ are enumerable from their A1 trigger and deterministic slots. There is no hidden
 ### 15.3 CLI
 
 ~~~text
-kian job list [--config PATH] [--json]
-kian job status <run-id | job-id> [--json]
-kian job run <job-id> [--slot TOKEN] [--plan FILE] [--config PATH]
-kian job resume <run-id> --step <id> --assume-no-effect --reason <text> [--requested-by <id>]
-kian job cancel <run-id> [--config PATH]
+kian-ext-host job list [--config PATH] [--json]
+kian-ext-host job status <run-id | job-id> [--json]
+kian-ext-host job run <job-id> [--slot TOKEN] [--plan FILE] [--config PATH]
+kian-ext-host job resume <run-id> --step <id> --assume-no-effect --reason <text> [--requested-by <id>]
+kian-ext-host job cancel <run-id> [--config PATH]
 ~~~
 
 * list prints declared jobs and triggers, plus the last run per job from the index. A job with no

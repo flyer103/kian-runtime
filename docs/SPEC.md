@@ -210,7 +210,7 @@ is recorded in [overview.md](overview.md) §5.
   unknown keys); it runs offline against `--db` without a server, and it never writes, starts or
   stops execution. Content-bearing payloads are counted, never printed; every finding names the
   session and seq that evidence it.
-- Evidence pack: `kian self evidence --session <uuid> --seq <n> --out <dir>` names one anchor row
+- Evidence pack: `kian-ext-host self evidence --session <uuid> --seq <n> --out <dir>` names one anchor row
   and writes a handoff package a reviewer — human or agent — can read without the store: the raw
   envelope slice (±`--context` rows, default 10, refused above 200), `session.json` (projected
   state and the end writes), `repo.json` (checkout commit/branch/dirty and the crate map),
@@ -726,6 +726,8 @@ artifact store, which the kernel builds after the slot. `media:` therefore stays
 mounts `image_ocr` / `audio_transcribe` / `speech_synthesize` only in a host process while the kernel
 binary mounts none of them.
 
+The reference bundle followed the same rule: `kian-bundle` and the end-to-end suites that boot it live in the `kian-ext` workspace, the kernel binary links no bundle and refuses a `superagent:` config, and `kian-ext-host` serves the bundle and its operator verbs ([ADR-123](../design/decisions/ADR-123-reference-bundle-leaves-the-kernel-repo.md)).
+
 | Phase | Module | Contents | Status |
 |-------|--------|----------|--------|
 | P1 | kian-cli | `ExtensionHost` composition-root seam (`Server::from_config_with`); a host's tool providers folded into the single provider slot and into the runtime-only mounted list; one opaque `extensions:` config map; `KernelHost` as the default | landed |
@@ -739,18 +741,19 @@ binary mounts none of them.
 | P2 (prerequisite) | kian-orchestrator, kian-cli | `SharedDriver`, an object-safe `LoopDriver` wrapper over `Arc<dyn LoopDriver<Ctx = DrainCtx>>`; assembly resolves the concrete driver, wraps the memory router, then erases once before `Engine::new`, so no kernel engine handle names a bundle driver type | landed |
 | P2 (prerequisite) | kian-cli | `BundleRuntime`, the kernel's only surface for an assembled bundle (`metrics_fragment`, mock-channel injection, GitHub ingest, `as_any` for the owning caller); `Server` stores `Arc<dyn BundleRuntime>` and names no bundle type | landed |
 | P2 (prerequisite) | kian-cli | `BundleAssembly` + `ExtensionHost::assemble`: the host owns the bundle's two-phase assembly (plugins before activation, driver/inbox/server fields/rotation/start after the engine exists); the kernel keeps every durable semantic and refuses a `superagent:` config with no bundle | landed |
-| P2 (prerequisite) | kian-cli, kian-bundle, kian-testkit | the kernel holds no bundle assembly: `kian-bundle` owns the only reference assembly (`BundleHost`), `kian-bin` and `kian-ext-host` link it, and a `superagent:` config whose host returns no `BundleAssembly` is refused at startup (`ServeError::Assembly`); kernel plan observation is read-only (`views_maintenance_armed`, `views_plan_board_enabled`, `child_inactivity_ticker_armed`) and in-process e2e boots through `kian-testkit::assemble` / `assemble_file` | landed |
-| P3.1 | kian-bundle | the cron policy loop (1s ticker, resident/worktree dispatchers, `kian cron` verbs) is the reference bundle's, armed by `BundleAssembly::start`; `kian-cli` keeps only the `superagent.cron` config surface and `kian-store` keeps the schedule/firing tables and cursor — no event, wire, store or metric change (ADR-115) | landed |
-| P3.2 | kian-bundle | the job trigger coordinator's install, one-time `initialize` and 1s `pass()` ticker move to the reference bundle (`BundleAssembly::initialize` + `start`); `BundleServerFields` drops the job catalog and the kernel's `serve` arms no job ticker — trigger admission, fired rows and the job read planes are unchanged (ADR-116) | landed |
-| P3.2 | kian-cli, kian-bundle | the job conductor wiring, its ports and the trigger coordinator move behind the kernel-owned `JobBundlePolicy` seam: both apply paths mount what the policy wires and an absent policy keeps the honest unmounted path, while the job-status/metrics/cost read planes and every event, wire, store and config shape stay unchanged (ADR-117) | landed |
-| P3.3 | kian-bundle | the job CLI verbs (`kian job run/resume/cancel/status/list`) and the self-evidence/self-verify verbs move to the reference bundle; `kian-cli` keeps the job-status/metrics/cost read planes, the `superagent.jobs` config surface and `kian self inspect`, and every event, wire, store and config shape is unchanged | landed |
-| P3.4 | kian-bundle | the conductor's store/port adapters (`job_runtime`: the drain run port, the alert/child-cancel/run-lookup ports, the trigger assembly and the clock) move to the reference bundle; the kernel keeps the whole-`superagent` default directory and the honest unmounted-run verdict, and no event, wire, store or config shape changes | landed |
-| P3.5 | kian-bundle | the publish tool and its worker tool scope (`selfdev_publish`, `selfdev_tool`) move to the reference bundle behind a `JobBundlePolicy::tool_scope` hook; the kernel mounts what the policy contributes and names no selfdev type, and no event, wire, store or config shape changes | landed |
-| P3.6 (harness seam) | kian-cli, kian-bundle | `ExtensionHost::harnesses` + `HarnessContribution`: named out-of-tree harness drivers, validated against the declared `superagent.harness` sections and mounted ahead of the in-tree adapter (`WorkerInnerDriver::Host`); selection, the `session/created.bridge` marker, the config grammar and every event, wire and store shape stay unchanged ([ADR-119](../design/decisions/ADR-119-harness-contribution-seam.md)) | landed |
-| P3.7 (harness ownership) | kian-bundle | the harness request-capture proxy (`capture`) and the bridge `tool/pre` port (`harness_hooks`) move to the reference bundle; the kernel keeps the `superagent.harness.capture` grammar, `CaptureSettings`, the `request_bytes` classification and the `session/created.bridge` marker, and no event, wire, store or config shape changes ([ADR-120](../design/decisions/ADR-120-bundle-owned-capture-and-tool-pre-port.md)) | landed |
-| P3.8 (harness launch plans) | kian-cli, kian-bundle | the kernel config resolves adapter-neutral launch plans (`BridgeMountSpec`/`BridgeLaunch`/`BridgeApprovalPolicy`/`DshMountSpec`) and the extension host converts them into its `kian-ext-claude`/`kian-ext-codex`/`kian-ext-dsh` configs; `kian-cli` production dependencies drop the four adapter crates, while the grammar, validation messages, selection, markers and every event, wire and store shape stay unchanged ([ADR-121](../design/decisions/ADR-121-adapter-neutral-harness-launch-plans.md)) | landed |
-| P3.9 (harness out of tree) | kian-cli, kian-bundle | the bridge adapters leave the kernel: `kian-harness`, `kian-claude`, `kian-codex` and `kian-dsh` move to the `kian-ext` workspace as `kian-ext-harness`/`kian-ext-claude`/`kian-ext-codex`/`kian-ext-dsh`, together with the request-capture proxy and the bridge `tool/pre` port; the kernel keeps the `superagent.harness.*` grammar, the adapter-neutral plans, the per-assignee selection, the assembly validation and the `session/created.bridge` marker, the reference bundle reconciles declared names against the host's contributed drivers (fail-closed both ways), and the in-tree `kian` binary refuses a declared harness at assembly; no event, wire, store or config shape changes ([ADR-122](../design/decisions/ADR-122-harness-bridges-out-of-tree.md)) | landed |
+| P2 (prerequisite) | kian-cli, kian-testkit | the kernel holds no bundle assembly: the reference assembly (`BundleHost`) lives in the `kian-ext` workspace and an extension host links it, and a `superagent:` config whose host returns no `BundleAssembly` is refused at startup (`ServeError::Assembly`); kernel plan observation is read-only (`views_maintenance_armed`, `views_plan_board_enabled`, `child_inactivity_ticker_armed`) and in-process e2e boots through `kian-testkit::assemble` / `assemble_file`, which boot the kernel host ([ADR-123](../design/decisions/ADR-123-reference-bundle-leaves-the-kernel-repo.md)) | landed |
+| P3.1 | reference bundle | the cron policy loop (1s ticker, resident/worktree dispatchers, `kian-ext-host cron` verbs) is the reference bundle's, armed by `BundleAssembly::start`; `kian-cli` keeps only the `superagent.cron` config surface and `kian-store` keeps the schedule/firing tables and cursor — no event, wire, store or metric change (ADR-115) | landed |
+| P3.2 | reference bundle | the job trigger coordinator's install, one-time `initialize` and 1s `pass()` ticker move to the reference bundle (`BundleAssembly::initialize` + `start`); `BundleServerFields` drops the job catalog and the kernel's `serve` arms no job ticker — trigger admission, fired rows and the job read planes are unchanged (ADR-116) | landed |
+| P3.2 | kian-cli, reference bundle | the job conductor wiring, its ports and the trigger coordinator move behind the kernel-owned `JobBundlePolicy` seam: both apply paths mount what the policy wires and an absent policy keeps the honest unmounted path, while the job-status/metrics/cost read planes and every event, wire, store and config shape stay unchanged (ADR-117) | landed |
+| P3.3 | reference bundle | the job CLI verbs (`kian-ext-host job run/resume/cancel/status/list`) and the self-evidence/self-verify verbs move to the reference bundle; `kian-cli` keeps the job-status/metrics/cost read planes, the `superagent.jobs` config surface and `kian self inspect`, and every event, wire, store and config shape is unchanged | landed |
+| P3.4 | reference bundle | the conductor's store/port adapters (`job_runtime`: the drain run port, the alert/child-cancel/run-lookup ports, the trigger assembly and the clock) move to the reference bundle; the kernel keeps the whole-`superagent` default directory and the honest unmounted-run verdict, and no event, wire, store or config shape changes | landed |
+| P3.5 | reference bundle | the publish tool and its worker tool scope (`selfdev_publish`, `selfdev_tool`) move to the reference bundle behind a `JobBundlePolicy::tool_scope` hook; the kernel mounts what the policy contributes and names no selfdev type, and no event, wire, store or config shape changes | landed |
+| P3.6 (harness seam) | kian-cli, reference bundle | `ExtensionHost::harnesses` + `HarnessContribution`: named out-of-tree harness drivers, validated against the declared `superagent.harness` sections and mounted ahead of the in-tree adapter (`WorkerInnerDriver::Host`); selection, the `session/created.bridge` marker, the config grammar and every event, wire and store shape stay unchanged ([ADR-119](../design/decisions/ADR-119-harness-contribution-seam.md)) | landed |
+| P3.7 (harness ownership) | reference bundle | the harness request-capture proxy (`capture`) and the bridge `tool/pre` port (`harness_hooks`) move to the reference bundle; the kernel keeps the `superagent.harness.capture` grammar, `CaptureSettings`, the `request_bytes` classification and the `session/created.bridge` marker, and no event, wire, store or config shape changes ([ADR-120](../design/decisions/ADR-120-bundle-owned-capture-and-tool-pre-port.md)) | landed |
+| P3.8 (harness launch plans) | kian-cli, reference bundle | the kernel config resolves adapter-neutral launch plans (`BridgeMountSpec`/`BridgeLaunch`/`BridgeApprovalPolicy`/`DshMountSpec`) and the extension host converts them into its `kian-ext-claude`/`kian-ext-codex`/`kian-ext-dsh` configs; `kian-cli` production dependencies drop the four adapter crates, while the grammar, validation messages, selection, markers and every event, wire and store shape stay unchanged ([ADR-121](../design/decisions/ADR-121-adapter-neutral-harness-launch-plans.md)) | landed |
+| P3.9 (harness out of tree) | kian-cli, reference bundle | the bridge adapters leave the kernel: `kian-harness`, `kian-claude`, `kian-codex` and `kian-dsh` move to the `kian-ext` workspace as `kian-ext-harness`/`kian-ext-claude`/`kian-ext-codex`/`kian-ext-dsh`, together with the request-capture proxy and the bridge `tool/pre` port; the kernel keeps the `superagent.harness.*` grammar, the adapter-neutral plans, the per-assignee selection, the assembly validation and the `session/created.bridge` marker, the reference bundle reconciles declared names against the host's contributed drivers (fail-closed both ways), and the in-tree `kian` binary refuses a declared harness at assembly; no event, wire, store or config shape changes ([ADR-122](../design/decisions/ADR-122-harness-bridges-out-of-tree.md)) | landed |
 | P1 (closure) | kian-cli, kian-store | the read model, cost/economics and the off-peak deferral stay kernel semantics: the serving form over the event stream, the frozen job-status/metrics read plane, and the inbox eligibility gate that commits with the admitted row. An extension builds its own projections from the export/SSE surface instead ([ADR-118](../design/decisions/ADR-118-read-model-cost-and-off-peak-stay-in-the-kernel.md)) | landed |
+| P4 (reference bundle out of tree) | kian-ext (separate workspace) | `kian-bundle` and `kian-testkit` move to the `kian-ext` workspace; `kian` becomes kernel-only and `kian serve` refuses a `superagent:` config; the bundle operator verbs (`job`, `cron`, `self evidence`, `self verify`) are served by `kian-ext-host`; the bundle-booting end-to-end suites move with them; no event, wire, store or config shape changes ([ADR-123](../design/decisions/ADR-123-reference-bundle-leaves-the-kernel-repo.md)) | landed |
 
 Non-goals recorded with the phase: no plugin replacement (a plugin contributes typed `Ctx`
 services, not tool slots or routes), no wire method per capability, no per-extension config schema in
@@ -1112,9 +1115,9 @@ engine, no new event kinds. The normative contract is
 
 | Phase | Module | Contents | Status |
 |-------|--------|----------|--------|
-| P0 | kian-cron, kian-store, kian-cli | Five-field/`@`-alias grammar with IANA zones and DST gap/overlap rules; durable `cron_schedules`/`cron_firings` (sqlite + postgres, migration v7); claim-before-dispatch cursor; `kian cron list\|run-now\|logs\|rm`; config-only declarations, fail-closed at load | landed |
+| P0 | kian-cron, kian-store, kian-cli | Five-field/`@`-alias grammar with IANA zones and DST gap/overlap rules; durable `cron_schedules`/`cron_firings` (sqlite + postgres, migration v7); claim-before-dispatch cursor; `kian-ext-host cron list\|run-now\|logs\|rm`; config-only declarations, fail-closed at load | landed |
 | P1 | kian-cli | Worktree-backed firings: detached per-firing git tree, harness invocation, diff/stderr capture, `keep_on_failure`, free-space floor and total-cap GC; catch-up coalescing; one JSON tick report per decision; per-schedule isolation repos; **firing settlement** (the worktree arm's known outcome, the resident arm's recorded-session sweep) so `cron list`/`cron logs` answer "did it run"; **frozen-target firing-session succession** (a recurring resident schedule keeps running after its plain target ends, one deterministic session per slot, recorded on the firing row); the resident arm's `skip` overlap judgement (`Engine::has_open_work`); **non-blocking worktree dispatch** (a spawned turn, a global ceiling `superagent.cron.max_concurrent` default 4, outcomes drained on a later tick) | landed |
-| P2 | kian-cli, kian-store | Config-writing `kian cron add`, store-scoped schedules, per-firing `sandbox.*` knobs, `queue`/`kill-previous` overlap enforcement (refused at load in v1), durable worktree detail (diff/stdout beyond `state`/`path`/`error`) | designed |
+| P2 | kian-cli, kian-store | Config-writing `kian-ext-host cron add`, store-scoped schedules, per-firing `sandbox.*` knobs, `queue`/`kill-previous` overlap enforcement (refused at load in v1), durable worktree detail (diff/stdout beyond `state`/`path`/`error`) | designed |
 
 No new event kinds: a **resident** firing is an ordinary admitted turn. The admitted input carries
 the additive, non-context `cron` key plus a `cron:<firing_id>` idempotency key, so the model
@@ -1135,7 +1138,7 @@ table, no second scheduler, no new event kinds. The normative contract is
 
 | Phase | Module | Contents | Status |
 |-------|--------|----------|--------|
-| P0 | kian-superagent, kian-cli | The four axes (trigger / plan / placement / evidence); a run is an ordinary session whose stateless conductor parks (so a run may wait hours without ending); the plan frozen into the admitted row with its digest; capability-only step declarations with placement computed once per attempt; a step attempt is an ordinary child thread; delivery as a conductor action over the channel adapter; one run verdict as the outcome record; alerts as deliver-only runs; `kian job list\|status\|run\|cancel` | landed |
+| P0 | kian-superagent, kian-cli | The four axes (trigger / plan / placement / evidence); a run is an ordinary session whose stateless conductor parks (so a run may wait hours without ending); the plan frozen into the admitted row with its digest; capability-only step declarations with placement computed once per attempt; a step attempt is an ordinary child thread; delivery as a conductor action over the channel adapter; one run verdict as the outcome record; alerts as deliver-only runs; `kian-ext-host job list\|status\|run\|cancel` | landed |
 | P1 | kian-superagent | The kernel: dependency-ordered readiness, per-attempt retries with a bounded backoff, the effect gate (`needs_operator` for an unknown write), text artifacts by reference with a cap breach as a failure, the run deadline, the outcome lattice | landed |
 | P2 | kian-superagent, kian-cli, kian-sdk | Worker binding view, versioned HTTP/JSON-RPC/SSE status, sweep-side alerting, one-shot `resume --assume-no-effect`, structured-output checks, keyed channel delivery, and shared config/inline/Router plan admission | landed |
 | P3 | kian-superagent, kian-cli | Binary artifacts by content-addressed reference, parent-enforced step timeouts with terminal child-cancel intent, and per-attempt/step/run token and estimated-cost reporting | landed |
@@ -1173,7 +1176,7 @@ state. Binary produces name an explicit child tool receipt and reference a dispo
 content-addressed blob; a missing or ambiguous receipt or missing blob is `artifact_unavailable`,
 never empty bytes or success, and binary artifacts initially feed delivery only. Each attempt,
 step and run reports known token components, unknown/unpriced request counts, coverage, priced
-subtotal and a total estimate only when complete, through `kian job status --json`. The parent-
+subtotal and a total estimate only when complete, through `kian-ext-host job status --json`. The parent-
 enforced timeout and terminal child cancellation (ADR-091), the binary artifact path (ADR-092) and
 the cost projection (ADR-093) are landed.
 
@@ -1202,12 +1205,12 @@ key on the admitted row. The normative contract is
 
 | Phase | Contents | Status |
 |-------|----------|--------|
-| S1 propose | `kian job run --pack <dir>` verifies the pack before admitting, the `job.selfdev` key, the `patch_paths_allowed` surface check, the `consecutive_failures` breaker, the proposal delivered as artifacts on the run | landed |
+| S1 propose | `kian-ext-host job run --pack <dir>` verifies the pack before admitting, the `job.selfdev` key, the `patch_paths_allowed` surface check, the `consecutive_failures` breaker, the proposal delivered as artifacts on the run | landed |
 | S2a publish-local | a publish step is an agent step declaring `publish_ok`; its child calls the mounted publish tool, which prepares one derived worktree and branch at the frozen base, applies and commits the patch artifact with the audit trailers, and re-runs the configured scoped gates inside the worktree — no credential | landed |
 | S2b publish-remote | one non-forced push of that branch and one pull request whose body carries the audit chain, with the credential read from the environment at publish time | landed |
-| S3 land | the owner merges the reviewed pull request; `kian self verify <run>` recomputes the audit chain (read-only) and `--merged` reports the merge | landed |
+| S3 land | the owner merges the reviewed pull request; `kian-ext-host self verify <run>` recomputes the audit chain (read-only) and `--merged` reports the merge | landed |
 
-A symptom is packaged by `kian self evidence` (§3.1). A proposal's `succeeded` means "a reviewable
+A symptom is packaged by `kian-ext-host self evidence` (§3.1). A proposal's `succeeded` means "a reviewable
 patch exists inside the declared surface", never "the defect is fixed": the patch is evidence, and
 the merge is the owner's decision on the pull request.
 
@@ -1228,7 +1231,7 @@ tool derives both from committed events and the operator's configuration
 
 S2a lands that sequence with no credential and no network write: the child receipt carries the
 branch, the commit and the gate's exit code; the step's `publish_ok` check judges it and
-`kian self verify` recomputes the chain from it. An operator whose configuration has no
+`kian-ext-host self verify` recomputes the chain from it. An operator whose configuration has no
 `selfdev.publish` section never mounts the tool, so the step fails its check instead of writing
 anything, and the gate is the operator's configuration — a plan cannot choose the evidence that
 judges its own proposal. A worktree already on disk, or an intent whose receipt was never written,
@@ -1239,10 +1242,10 @@ S2b carries that receipt to the code host: one non-forced push of `selfdev/<run_
 pull request whose body carries the audit chain, with the credential read from
 `selfdev.publish.token_env` at publish time and exported only into the tool's git processes. A
 push that landed while its pull request failed settles `needs_operator` with the branch on the
-remote; the child receipt and `kian self verify` carry `pushed` and the pull request URL alongside
+remote; the child receipt and `kian-ext-host self verify` carry `pushed` and the pull request URL alongside
 the commit.
 
-S3 keeps the merge with the owner: no `land` verb, no auto-merge, no credential. `kian self verify
+S3 keeps the merge with the owner: no `land` verb, no auto-merge, no credential. `kian-ext-host self verify
 <run>` reads the run streams and the local repository and recomputes the chain — the frozen plan,
 the artifact bytes, the commit's parent, diff and `Kian-*` trailers, the branch — and `--merged`
 reports whether the commit is in the base branch's history. It writes nothing and never fetches; a

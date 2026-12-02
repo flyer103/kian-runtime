@@ -16,8 +16,6 @@ const JOB_RUNTIME_FILES: &[&str] = &[
     "crates/kian-superagent/src/job/conduct.rs",
     "crates/kian-superagent/src/job/status.rs",
     "crates/kian-superagent/src/job/alert.rs",
-    "crates/kian-bundle/src/job_runtime.rs",
-    "crates/kian-bundle/src/job_cli.rs",
     "crates/kian-cli/src/job_config.rs",
 ];
 

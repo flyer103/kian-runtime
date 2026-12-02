@@ -353,86 +353,13 @@ where
     }
 }
 
-/// ADR-104: a host that contributes the media tools provider — enough for the
-/// channel-edge and request-body suites, where the observable is the converted
-/// artifact reference, not the transcript text. `image_ocr` answers with a
-/// fixed transcript; the kernel binary contributes none, so a `media:` block
-/// under [`kian_cli::host::KernelHost`] refuses assembly.
-#[allow(dead_code)] // each integration test compiles this module separately
-pub struct MediaProbeHost;
-
-#[allow(dead_code)]
-impl MediaProbeHost {
-    /// The transcript every probe `image_ocr` call returns.
-    pub const TRANSCRIPT: &str = "Total 42";
-}
-
-#[allow(dead_code)]
-impl kian_cli::host::ExtensionHost for MediaProbeHost {
-    fn name(&self) -> &str {
-        "media-probe-host"
-    }
-
-    fn media(
-        &self,
-        config: &kian_cli::config::ServeConfig,
-        _artifacts: Arc<kian_store::ArtifactStore>,
-    ) -> Result<Option<Arc<dyn kian_core::seams::ToolProvider>>, kian_cli::server::ServeError> {
-        if config.media.is_none() {
-            return Ok(None);
-        }
-        Ok(Some(Arc::new(MediaProbeTools)))
-    }
-
-    fn assemble<'a>(
-        &'a self,
-        input: kian_cli::bundle::BundleSeamInput<'a>,
-    ) -> futures::future::BoxFuture<
-        'a,
-        Result<Option<Box<dyn kian_cli::bundle::BundleAssembly>>, kian_cli::server::ServeError>,
-    > {
-        assemble_bundle(input)
-    }
-}
-
-struct MediaProbeTools;
-
-impl kian_core::seams::ToolProvider for MediaProbeTools {
-    fn schemas(&self) -> Vec<kian_core::seams::ToolSchema> {
-        vec![kian_core::seams::ToolSchema {
-            name: "image_ocr".into(),
-            description: "A probe OCR tool contributed by the extension host.".into(),
-            parameters: serde_json::json!({"type": "object", "properties": {}}),
-        }]
-    }
-
-    fn invoke(
-        &self,
-        call: kian_core::seams::ToolCall,
-    ) -> futures::future::BoxFuture<
-        'static,
-        Result<kian_core::seams::ToolResult, kian_core::seams::ToolError>,
-    > {
-        Box::pin(async move {
-            Ok(kian_core::seams::ToolResult {
-                call_id: call.id,
-                output: serde_json::json!({"text": MediaProbeHost::TRANSCRIPT}),
-                is_error: false,
-                redactions: Vec::new(),
-            })
-        })
-    }
-}
-
-/// Boot the full assembly with the reference bundle host (ADR-113): the
-/// composition a binary performs, available to in-tree tests now that the
-/// bundle assembly lives outside the kernel. A config without a superagent
-/// section assembles exactly as the kernel host does: the host contributes no
-/// bundle.
+/// Boot the kernel assembly exactly as the `kian` binary does: the kernel
+/// host. A config with a `superagent:` section is refused by design — the
+/// reference bundle lives out of tree (ADR-123).
 pub async fn assemble(
     config: kian_cli::config::ServeConfig,
 ) -> Result<kian_cli::server::Server, kian_cli::server::ServeError> {
-    kian_cli::server::Server::from_config_with(config, Arc::new(kian_bundle::BundleHost)).await
+    kian_cli::server::Server::from_config_with(config, Arc::new(kian_cli::host::KernelHost)).await
 }
 
 /// assemble() from a kian.yaml path; mirrors Server::from_config_file
@@ -445,19 +372,3 @@ pub async fn assemble_file(
     let server = assemble(config.clone()).await?;
     Ok((server, config))
 }
-
-/// Delegate the bundle half of an assembly to the reference bundle host, so a
-/// test host can contribute its own capability and still serve a config with a
-/// superagent section (ADR-113).
-pub fn assemble_bundle<'a>(
-    input: kian_cli::bundle::BundleSeamInput<'a>,
-) -> futures::future::BoxFuture<
-    'a,
-    Result<Option<Box<dyn kian_cli::bundle::BundleAssembly>>, kian_cli::server::ServeError>,
-> {
-    Box::pin(kian_bundle::assembly::assemble(input))
-}
-
-/// The reference bundle host, so a test that composes its own host can
-/// delegate the bundle half to it.
-pub use kian_bundle::BundleHost;

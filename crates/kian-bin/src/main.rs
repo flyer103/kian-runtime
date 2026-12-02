@@ -90,12 +90,6 @@ const USAGE: &str = "usage:
   kian self inspect [--db <sqlite>] [--config <path>] [--window <dur>] [--session <uuid>] [--json]
                                          one window of the durable stream (default 1h):
                                          what the runtime did and where it is failing
-  kian self evidence --session <uuid> --seq <n> --out <dir> [--context <k>] [--db <sqlite>] [--config <path>] [--json]
-                                         one anchor row -> a handoff package: raw slice,
-                                         session/repo identity, inspect projection, sha256s
-  kian self verify <run> [--merged] [--base <branch>] [--config <path>] [--json]
-                                         recompute one self-dev run's audit chain
-                                         (read-only; exit 2 names the broken link)
   kian tickets [--db <sqlite>] [--config <path>] [--json]
                                          Ticket stage board: every worker session's
                                          'what is it waiting for' stage
@@ -122,10 +116,6 @@ const USAGE: &str = "usage:
                                          same superagent.board.enabled gate)
   kian recovery budget reset <uuid> [--reason <text>] [--url <base>] [--config <path>] [--json]
                                          explicit recovery/budget-reset event
-                                         WeChat QR login → the channel's 0600 credential file
-                                         (prints account/user ids, never the token)
-                                         iMessage bridge preflight (read-only): protocol, imsg
-                                         rpc, Full Disk Access, automation, allowlist diff
   kian mock-channel-send <channel> [--text <text> | --payload <json>] [--topic <topic>]
                                   [--url <base>] [--config <path>] [--json]
                                          demo channel injection via ops
@@ -144,25 +134,6 @@ const USAGE: &str = "usage:
                                          one note by event id or subject
   kian memory verify --session <uuid> [--db <sqlite>] [--config <path>] [--json]
                                          re-check derived_from ranges against the sources
-  kian cron list [--config <path>] [--json]
-                                         declared schedules: expr, tz, next fire, enabled, last outcome
-  kian cron run-now <id> [--config <path>] [--json]
-                                         admit one firing immediately (same slot key, worktree dispatcher)
-  kian cron logs --schedule <id> [--limit N] [--config <path>] [--json]
-                                         recent firings: state, fire time, duration, skip reason
-  kian cron rm <id> [--config <path>] [--json]
-                                         drop the store row (the config declaration still needs editing)
-  kian job list [--config <path>] [--json]
-                                         declared jobs: steps, plan digest, triggers, alerts
-  kian job status <run|job> [--config <path>] [--json]
-                                         a run's steps and attempts, or a job's recent firings
-  kian job run <job> [--pack <dir>] [--base <commit>] [--force] [--slot <token>] [--config <path>] [--json]
-                                         admit one manual run (a fresh manual:<token> slot by default);
-                                         --pack hands a self-dev job its verified pack, --force overrides the breaker
-  kian job resume <run> --step <id> --assume-no-effect --reason <text> [--requested-by <id>] [--config <path>] [--json]
-                                         authorize exactly one continuation of a needs_operator effect hold
-  kian job cancel <run> [--config <path>] [--json]
-                                         ask the run's conductor to end the run cancelled
   kian --version                        print the version
 ";
 
@@ -189,8 +160,6 @@ fn main() -> ExitCode {
         Some("lease") => lease(&args[2..]),
         Some("self") => self_cmd(&args[2..]),
         Some("tickets") => tickets(&args[2..]),
-        Some("cron") => cron(&args[2..]),
-        Some("job") => job(&args[2..]),
         Some("workers") => workers(&args[2..]),
         Some("board") => board(&args[2..]),
         Some("tasks") => tasks(&args[2..]),
@@ -203,32 +172,6 @@ fn main() -> ExitCode {
         Some(other) => {
             eprintln!("kian: unknown command `{other}`\n{USAGE}");
             ExitCode::from(2)
-        }
-    }
-}
-
-fn job(args: &[String]) -> ExitCode {
-    match kian_bundle::job_cli::run(args) {
-        Ok(out) => {
-            print!("{out}");
-            ExitCode::SUCCESS
-        }
-        Err(e) => {
-            eprintln!("kian: {}", e.message());
-            ExitCode::from(e.exit_code())
-        }
-    }
-}
-
-fn cron(args: &[String]) -> ExitCode {
-    match kian_bundle::cron::cli::run(args) {
-        Ok(out) => {
-            print!("{out}");
-            ExitCode::SUCCESS
-        }
-        Err(e) => {
-            eprintln!("kian: {}", e.message());
-            ExitCode::from(e.exit_code())
         }
     }
 }
@@ -290,7 +233,7 @@ fn serve(args: &[String]) -> ExitCode {
     runtime.block_on(async move {
         let server = match kian_cli::server::Server::from_config_with(
             config,
-            std::sync::Arc::new(kian_bundle::BundleHost),
+            std::sync::Arc::new(kian_cli::host::KernelHost),
         )
         .await
         {
@@ -1665,15 +1608,13 @@ fn lease(args: &[String]) -> ExitCode {
 fn self_cmd(args: &[String]) -> ExitCode {
     let Some(sub) = args.first() else {
         eprintln!(
-            "kian: `kian self` needs a subcommand (`inspect`, `evidence`, `verify`)
+            "kian: `kian self` needs a subcommand (`inspect`)
 {USAGE}"
         );
         return ExitCode::from(2);
     };
     match sub.as_str() {
         "inspect" => self_inspect_cmd(&args[1..]),
-        "evidence" => self_evidence_cmd(&args[1..]),
-        "verify" => self_verify_cmd(&args[1..]),
         other => {
             eprintln!(
                 "kian: unknown self subcommand `{other}`
@@ -1778,188 +1719,6 @@ fn self_inspect_cmd(args: &[String]) -> ExitCode {
         session,
     };
     run_command(kian_cli::self_inspect::run(opts, json), "self inspect")
-}
-
-/// `kian self evidence --session <uuid> --seq <n> --out <dir>` — one anchor
-/// row becomes a handoff package (read-only embedded; SPEC §3.1). `--out` is
-/// required: the package carries payload text, so it is written where the
-/// caller names it and never to stdout.
-fn self_evidence_cmd(args: &[String]) -> ExitCode {
-    let mut config = std::path::PathBuf::from("kian.yaml");
-    let mut db: Option<std::path::PathBuf> = None;
-    let mut session = None;
-    let mut seq: Option<u64> = None;
-    let mut context = kian_bundle::self_evidence::DEFAULT_CONTEXT;
-    let mut out: Option<std::path::PathBuf> = None;
-    let mut json = false;
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--config" => match iter.next() {
-                Some(p) => config = p.into(),
-                None => {
-                    eprintln!("kian: --config requires a path\n{USAGE}");
-                    return ExitCode::from(2);
-                }
-            },
-            "--db" => match iter.next() {
-                Some(p) => db = Some(p.into()),
-                None => {
-                    eprintln!("kian: --db requires a path\n{USAGE}");
-                    return ExitCode::from(2);
-                }
-            },
-            "--session" => match iter.next() {
-                Some(raw) => match kian_cli::commands::parse_session(raw) {
-                    Ok(id) => session = Some(id),
-                    Err(e) => {
-                        eprintln!("kian: {e}\n{USAGE}");
-                        return ExitCode::from(2);
-                    }
-                },
-                None => {
-                    eprintln!("kian: --session requires a uuid\n{USAGE}");
-                    return ExitCode::from(2);
-                }
-            },
-            "--seq" => match iter.next() {
-                Some(raw) => match raw.parse::<u64>() {
-                    Ok(n) => seq = Some(n),
-                    Err(_) => {
-                        eprintln!(
-                            "kian: --seq `{raw}` is not an event seq (a positive integer)\n{USAGE}"
-                        );
-                        return ExitCode::from(2);
-                    }
-                },
-                None => {
-                    eprintln!("kian: --seq requires an event seq\n{USAGE}");
-                    return ExitCode::from(2);
-                }
-            },
-            "--context" => match iter.next() {
-                Some(raw) => match raw.parse::<u64>() {
-                    Ok(n) => context = n,
-                    Err(_) => {
-                        eprintln!("kian: --context `{raw}` is not a row count\n{USAGE}");
-                        return ExitCode::from(2);
-                    }
-                },
-                None => {
-                    eprintln!("kian: --context requires a row count\n{USAGE}");
-                    return ExitCode::from(2);
-                }
-            },
-            "--out" => match iter.next() {
-                Some(p) => out = Some(p.into()),
-                None => {
-                    eprintln!("kian: --out requires a directory\n{USAGE}");
-                    return ExitCode::from(2);
-                }
-            },
-            "--json" => json = true,
-            other => {
-                eprintln!("kian: unknown self evidence option `{other}`\n{USAGE}");
-                return ExitCode::from(2);
-            }
-        }
-    }
-    let (Some(session), Some(seq), Some(out)) = (session, seq, out) else {
-        eprintln!("kian: `kian self evidence` needs --session, --seq and --out\n{USAGE}");
-        return ExitCode::from(2);
-    };
-    let opts = kian_bundle::self_evidence::Options {
-        config_path: &config,
-        db: db.as_deref(),
-        session,
-        seq,
-        context,
-        out: &out,
-    };
-    run_command(kian_bundle::self_evidence::run(opts, json), "self evidence")
-}
-
-/// `kian self verify <run> [--merged] [--base <branch>] [--config <path>]
-/// [--json]` — recompute one self-dev run's audit chain (read-only;
-/// SELF-EVOLUTION §18.3). The report prints on stdout; a broken chain prints
-/// exactly one `audit chain broken at <link>: <detail>` line on stderr.
-fn self_verify_cmd(args: &[String]) -> ExitCode {
-    let mut config = std::path::PathBuf::from("kian.yaml");
-    let mut run: Option<String> = None;
-    let mut base: Option<String> = None;
-    let mut merged = false;
-    let mut json = false;
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--config" => match iter.next() {
-                Some(p) => config = p.into(),
-                None => {
-                    eprintln!("kian: --config requires a path\n{USAGE}");
-                    return ExitCode::from(2);
-                }
-            },
-            "--base" => match iter.next() {
-                Some(branch) if !branch.trim().is_empty() => base = Some(branch.clone()),
-                Some(_) => {
-                    eprintln!("kian: --base needs a branch name\n{USAGE}");
-                    return ExitCode::from(2);
-                }
-                None => {
-                    eprintln!("kian: --base requires a branch name\n{USAGE}");
-                    return ExitCode::from(2);
-                }
-            },
-            "--merged" => merged = true,
-            "--json" => json = true,
-            other if other.starts_with('-') => {
-                eprintln!("kian: unknown self verify option `{other}`\n{USAGE}");
-                return ExitCode::from(2);
-            }
-            other => {
-                if run.is_some() {
-                    eprintln!("kian: `kian self verify` takes one run id, not `{other}`\n{USAGE}");
-                    return ExitCode::from(2);
-                }
-                run = Some(other.to_string());
-            }
-        }
-    }
-    let Some(run) = run else {
-        eprintln!("kian: `kian self verify` needs a run id (`job@slot`)\n{USAGE}");
-        return ExitCode::from(2);
-    };
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(error) => {
-            eprintln!("kian: cannot start async runtime: {error}");
-            return ExitCode::from(1);
-        }
-    };
-    let options = kian_bundle::self_verify::Options {
-        config,
-        run,
-        base,
-        merged,
-    };
-    match runtime.block_on(kian_bundle::self_verify::run(options, json)) {
-        Ok(report) => {
-            print!("{}", report.stdout);
-            eprint!("{}", report.stderr);
-            if report.ok {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::from(2)
-            }
-        }
-        Err(error) => {
-            eprintln!("{error}");
-            ExitCode::from(2)
-        }
-    }
 }
 
 /// `kian tickets [--db <sqlite>] [--config <path>] [--json]` — the

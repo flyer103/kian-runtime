@@ -172,31 +172,12 @@ const PRODUCER_FILES: &[ProducerFile] = &[
         admits: 3,
     },
     ProducerFile {
-        // The cron resident sink (`EngineTurn`): a scheduled firing is an
-        // internal producer (operator config, same class as a watchdog timer),
-        // so it bypasses `admit/pre` by the §3.4.3 matrix (CRON-MODEL §6.1).
-        // ADR-060 (P4) adds the deferred delivery path through one shared
-        // helper: the textual .admit( sites are the helper's engine call plus
-        // its two callers (immediate deliver and deliver_at), one producer.
-        file: "kian-bundle/src/cron/engine.rs",
-        admits: 3,
-    },
-    ProducerFile {
         // The engine inbox writer plus the job-run inbox writer: a job run
         // is an internal producer (JOB-MODEL §5.2, listed in PLUGIN-SPEC
         // §3.4.3), so its conductor's control rows are admitted through the
         // same internal path, not the channel admission port.
         file: "kian-cli/src/superagent.rs",
         admits: 3,
-    },
-    ProducerFile {
-        // `kian job run` / `kian job cancel` admit the operator's control rows
-        // directly: a manual slot and a cancel are internal producers (operator
-        // intent, the same class as a watchdog timer), not inbound channel
-        // traffic, so they bypass `admit/pre` by the §3.4.3 matrix
-        // (JOB-MODEL §15.3).
-        file: "kian-bundle/src/job_cli.rs",
-        admits: 2,
     },
     ProducerFile {
         // The EventStore adapter of the shared job-plan admission primitive
@@ -206,16 +187,6 @@ const PRODUCER_FILES: &[ProducerFile] = &[
         // it bypasses `admit/pre` by the same matrix.
         file: "kian-cli/src/job_config.rs",
         admits: 1,
-    },
-    ProducerFile {
-        // Two internal producers: the alert sink admits one alert run's first
-        // row through `AlertPort` (JOB-MODEL §13.3), and the child-cancel port
-        // admits the parent's terminal control row into the child inbox
-        // (JOB-MODEL §8.7, ADR-091) without the child consulting `admit/pre`.
-        // Both are internal producers, so they bypass `admit/pre` by the
-        // §3.4.3 matrix.
-        file: "kian-bundle/src/job_runtime.rs",
-        admits: 2,
     },
     ProducerFile {
         // Scripted replay re-admits a recorded episode's input rows into a
@@ -321,7 +292,7 @@ fn rs_files(dir: &Path, root: &Path, out: &mut Vec<String>) {
 /// §3.4.3/§17 (M4-a): every internal producer that bypasses the
 /// admission port is on this test's allowlist. Fails naming the file
 /// when a listed file's count drifts (a producer appeared or moved)
-/// or when any other bundle source grows a production `.admit(`.
+/// or when any other kernel source grows a production `.admit(`.
 #[test]
 fn internal_producers_bypass_the_admission_port() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -332,7 +303,6 @@ fn internal_producers_bypass_the_admission_port() {
     let mut files = Vec::new();
     rs_files(&root.join("kian-cli/src"), root, &mut files);
     rs_files(&root.join("kian-superagent/src"), root, &mut files);
-    rs_files(&root.join("kian-bundle/src"), root, &mut files);
     let mut seen = std::collections::BTreeSet::new();
     for rel in &files {
         let text = production_source(rel);

@@ -53,6 +53,9 @@
 //!   (`POST /webhooks/github`: HMAC-verified GitHub deliveries handed
 //!   to the subscription pipeline), trait-isolated like the control
 //!   and ops planes (ADR-011)
+/// The kernel assembly version, the one the binary and `/healthz` report.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 pub mod api;
 pub mod archive;
 pub mod artifacts;

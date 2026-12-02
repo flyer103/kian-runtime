@@ -2600,7 +2600,7 @@ async fn health_handler() -> (axum::http::StatusCode, axum::Json<serde_json::Val
         axum::http::StatusCode::OK,
         axum::Json(serde_json::json!({
             "ok": true,
-            "version": env!("CARGO_PKG_VERSION"),
+            "version": crate::VERSION,
         })),
     )
 }
