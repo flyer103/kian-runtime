@@ -1428,6 +1428,28 @@ The capability itself is unchanged: `web_search` / `web_fetch` are the audited c
 method, and what a capability crate may depend on — is
 [ADR-098](../design/decisions/ADR-098-extension-host-composition-root.md).
 
+### Contributing an assembly plugin
+
+A capability that is a *plugin* (the super-agent bundle is one) rather than a value needs the
+assembly's plugin set, not just a tool slot. `ExtensionHost::contribute` lends it the plugin set, the
+typed `Ctx` registry and the opened event store before activation
+([ADR-107](../design/decisions/ADR-107-extension-assembly-plugins.md)):
+
+```rust
+struct MyHost;
+
+impl ExtensionHost for MyHost {
+    fn contribute(&self, assembly: &mut AssemblyContext<'_>) -> Result<(), ServeError> {
+        assembly.plugins.register(MyBundlePlugin::new(assembly.store));
+        Ok(())
+    }
+}
+```
+
+The plugin registers typed services exactly like an in-tree one, so the bundle's own devices
+resolve from `Ctx` after activation. The kernel host registers nothing; a host whose contribution
+returns an error refuses startup instead of serving a runtime with a silently missing bundle.
+
 ### Contributing a channel transport
 
 The same host can contribute a channel transport. A channel whose `type:` the kernel does not know

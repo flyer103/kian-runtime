@@ -627,3 +627,112 @@ async fn a_host_driver_and_the_superagent_bundle_are_refused_together() {
     );
     assert_eq!(drove.load(Ordering::SeqCst), 0);
 }
+
+/// A host that registers an assembly plugin (ADR-107).
+struct ProbeAssemblyHost {
+    contributed: Arc<AtomicUsize>,
+    applied: Arc<AtomicUsize>,
+}
+
+impl ExtensionHost for ProbeAssemblyHost {
+    fn name(&self) -> &str {
+        "probe-assembly-host"
+    }
+
+    fn contribute(
+        &self,
+        assembly: &mut kian_cli::host::AssemblyContext<'_>,
+    ) -> Result<(), ServeError> {
+        self.contributed.fetch_add(1, Ordering::SeqCst);
+        assembly.plugins.register(ProbePlugin {
+            applied: Arc::clone(&self.applied),
+        });
+        Ok(())
+    }
+}
+
+struct ProbePlugin {
+    applied: Arc<AtomicUsize>,
+}
+
+impl kian_plugin::Plugin for ProbePlugin {
+    fn name(&self) -> String {
+        "probe-assembly".into()
+    }
+
+    fn apply(
+        self,
+        _ctx: &mut kian_plugin::Ctx,
+    ) -> Result<kian_plugin::Disposer, kian_plugin::PluginError> {
+        self.applied.fetch_add(1, Ordering::SeqCst);
+        Ok(kian_plugin::Disposer::new())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_registers_an_assembly_plugin_before_activation() {
+    force_no_proxy();
+    let dir = temp_dir("ext-host-assembly");
+    let sqlite = dir.join("kian.sqlite");
+    let (provider_base, _mock) = spawn_mock_provider(0).await;
+    let config = write_config(&dir, &sqlite, &provider_base, "127.0.0.1:7346");
+    let config = ServeConfig::load(&config).expect("config loads");
+    let contributed = Arc::new(AtomicUsize::new(0));
+    let applied = Arc::new(AtomicUsize::new(0));
+    let host = ProbeAssemblyHost {
+        contributed: Arc::clone(&contributed),
+        applied: Arc::clone(&applied),
+    };
+    let _server = Server::from_config_with(config, Arc::new(host))
+        .await
+        .expect("assemble with the contributing host");
+    assert_eq!(
+        contributed.load(Ordering::SeqCst),
+        1,
+        "contribute not called once"
+    );
+    assert_eq!(
+        applied.load(Ordering::SeqCst),
+        1,
+        "the contributed plugin never applied"
+    );
+}
+
+/// A host whose contribution cannot be built refuses assembly (ADR-107).
+struct FailingAssemblyHost;
+
+impl ExtensionHost for FailingAssemblyHost {
+    fn name(&self) -> &str {
+        "failing-assembly-host"
+    }
+
+    fn contribute(
+        &self,
+        _assembly: &mut kian_cli::host::AssemblyContext<'_>,
+    ) -> Result<(), ServeError> {
+        Err(ServeError::Assembly(
+            "probe host cannot assemble its bundle".into(),
+        ))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failing_assembly_contribution_refuses_boot() {
+    force_no_proxy();
+    let dir = temp_dir("ext-host-assembly-fail");
+    let sqlite = dir.join("kian.sqlite");
+    let (provider_base, _mock) = spawn_mock_provider(0).await;
+    let config = write_config(&dir, &sqlite, &provider_base, "127.0.0.1:7347");
+    let config = ServeConfig::load(&config).expect("config loads");
+    let err = match Server::from_config_with(config, Arc::new(FailingAssemblyHost)).await {
+        Ok(_) => panic!("a host that cannot assemble must not serve"),
+        Err(err) => err,
+    };
+    let ServeError::Assembly(message) = err else {
+        panic!("expected an assembly refusal, got {err:?}");
+    };
+    assert!(
+        message.contains("probe host cannot assemble"),
+        "unexpected refusal: {message}"
+    );
+}

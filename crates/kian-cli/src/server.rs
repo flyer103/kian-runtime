@@ -1191,6 +1191,16 @@ impl Server {
             });
             None
         };
+        // ADR-107: the host may register an assembly plugin (a capability
+        // bundle's contribution) between the kernel's own registrations and
+        // activation. The kernel's host contributes none. The handle sees the
+        // same registry and store the in-tree assembly uses.
+        host.contribute(&mut crate::host::AssemblyContext {
+            config: &config,
+            ctx: &mut ctx,
+            plugins: &mut plugins,
+            store: &store,
+        })?;
         let plugin_disposer = plugins.activate(&mut ctx)?;
 
         // -- 3. driver resolution -----------------------------------------

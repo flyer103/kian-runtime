@@ -686,6 +686,22 @@ returns an out-of-tree `ExtensionLoopDriver`, and the engine runs it through the
 outcome. The kernel host contributes none, a contribution and the `superagent:` bundle are refused
 together, and no event, wire, store or metrics surface changes.
 
+A bundle that needs to register plugins sees the same seam
+([ADR-107](../design/decisions/ADR-107-extension-assembly-plugins.md)): `ExtensionHost::contribute`
+receives an `AssemblyContext` — the plugin set, the typed `Ctx` registry and the opened event store —
+before activation, so a host can register an assembly plugin whose `Ctx` services the kernel's own
+bundle assembly resolves. The kernel host registers none, a host whose contribution errors refuses
+startup (fail-closed), and no `kian-plugin` change is needed: the generic `PluginSet::register` is
+public, so lending the set is sufficient.
+
+The seam is not only about values the host *contributes*; a seam the kernel implements and the
+bundle calls is kernel-owned
+([ADR-106](../design/decisions/ADR-106-kernel-owned-seams.md)): `SessionBootstrap` (creation-time
+memory injection, [ADR-038](../design/decisions/ADR-038-memory-injection-for-internal-sessions.md))
+moved into `kian-core::seams` while `kian-superagent` keeps a re-export, so the kernel never depends
+on a bundle crate for a trait it implements. The rule generalizes: a seam is kernel-owned when the
+kernel implements it and a bundle or host calls it; the bundle owns only the policy.
+
 The first capability to leave is the client-side web tools of
 [ADR-057](../design/decisions/ADR-057-client-side-web-tools.md): the `kian` binary no longer mounts
 `web_search` / `web_fetch`, and the separate `kian-ext` workspace (`kian-ext-web` + `kian-ext-host`)
@@ -708,6 +724,8 @@ binary mounts none of them.
 | P1 | kian-cli | `ExtensionHost::media`, a contribution point over the assembled artifact store (built after the tool slot); `media:` becomes an opaque host-owned block whose presence still gates shaping and the channel edge | landed |
 | P1 | kian-ext (separate workspace) | `kian-ext-media` (the OCR/ASR/TTS tools as a `kian-abi`-only `ToolProvider`); the kernel drops the `kian-media` crate | landed |
 | P2 (prerequisite) | kian-core, kian-orchestrator, kian-cli | `DrainAccess` / `ExtensionLoopDriver` in the narrow waist, the `ExtensionLoop` adapter, `ExtensionHost::loop_driver` and `ServeLoopDriver::External`; the engine keeps claim, fencing, end write and recovery, and a contribution plus the `superagent:` bundle refuses assembly | landed |
+| P2 (prerequisite) | kian-core, kian-superagent | `SessionBootstrap` owned by `kian-core::seams` and re-exported by the bundle; the kernel implements a seam the bundle calls without depending on a bundle crate | landed |
+| P2 | kian-cli | `ExtensionHost::contribute` + `AssemblyContext` (plugin set, `Ctx`, opened event store) before activation; the kernel host registers nothing and a failed contribution refuses assembly | landed |
 
 Non-goals recorded with the phase: no plugin replacement (a plugin contributes typed `Ctx`
 services, not tool slots or routes), no wire method per capability, no per-extension config schema in

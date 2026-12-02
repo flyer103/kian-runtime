@@ -124,6 +124,19 @@ pub trait ExtensionHost: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// Contribute an assembly plugin before activation (ADR-107).
+    ///
+    /// The handle carries the plugin set, the typed service registry and the
+    /// opened event store. A host that owns a capability bundle registers its
+    /// plugin here; the kernel's own binary registers none, so its assembly is
+    /// byte-identical to the in-tree one. Returning an error refuses assembly
+    /// (fail-closed): a host that cannot build its contribution must not serve
+    /// a runtime whose bundle silently vanished.
+    fn contribute(&self, assembly: &mut AssemblyContext<'_>) -> Result<(), ServeError> {
+        let _ = assembly;
+        Ok(())
+    }
+
     /// Environment variable names the host's adapters read as secrets.
     ///
     /// They join the assembly's redactor known-value list; the config is passed so a contributed
@@ -133,6 +146,31 @@ pub trait ExtensionHost: Send + Sync + 'static {
         let _ = config;
         Vec::new()
     }
+}
+
+/// The assembly a host may contribute to (ADR-107).
+///
+/// A host that owns a capability bundle contributes an *assembly plugin*
+/// through this handle instead of a pre-built value: a plugin can provide
+/// typed `Ctx` services that the kernel's own bundle assembly resolves at
+/// activation, which is exactly how the in-tree super-agent plugin is wired.
+/// The kernel lends the handle after the store opens and before
+/// `plugins.activate`, so a contribution sees the same registers the in-tree
+/// assembly does and needs no change to `kian-plugin` itself.
+///
+/// This is the second half of ADR-098's composition root: values that must
+/// exist *before* the tool slot is built arrive through `tools`/`channels`,
+/// while plugins that must see the event store arrive here.
+pub struct AssemblyContext<'a> {
+    /// The validated configuration being assembled.
+    pub config: &'a ServeConfig,
+    /// The typed service registry the contribution may extend.
+    pub ctx: &'a mut kian_plugin::Ctx,
+    /// The plugin set the contribution may register into before activation.
+    pub plugins: &'a mut kian_plugin::PluginSet,
+    /// The opened event store (the bundle's completion bridge and port
+    /// implementations read it).
+    pub store: &'a kian_store::EventStore,
 }
 
 /// The kernel's host: no extension tools.

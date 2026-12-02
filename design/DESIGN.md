@@ -2308,6 +2308,17 @@ channels default to untrusted;
 voice is opt-in behind the assembled media edge. No wire method, event kind or session byte
 changes.
 
+**Extension-contributed assembly plugins.** Values are not the only thing a host contributes: a
+bundle also needs plugins that see the event store. `ExtensionHost::contribute` receives an
+`AssemblyContext` — the plugin set, the typed `Ctx` registry and the opened `EventStore` — between
+the kernel's own registrations and `plugins.activate`
+([ADR-107](decisions/ADR-107-extension-assembly-plugins.md)). The kernel's host registers nothing, so
+the kernel binary's plugin set is byte-identical, and a host whose contribution cannot be built
+refuses assembly instead of serving a runtime whose bundle silently vanished. This is what lets the
+super-agent bundle's assembly move out of `kian-cli` without changing `kian-plugin` (a plugin's
+`apply` is not object-safe, but the generic `PluginSet::register` is public, so lending the set is
+enough).
+
 **Process isolation without a kian dependency.** A component can also leave the workspace while
 keeping its contract here: the macOS iMessage bridge is a standalone daemon whose only surface is a
 loopback HTTP ABI, so it links no kian crate at all. It now lives in the `kian-ext` workspace as
