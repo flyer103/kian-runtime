@@ -733,7 +733,7 @@ already exists (§18).
 Parsing follows the hand-rolled shape in crates/kian-cli/src/job_cli.rs:158 (the same `next_value`
 discipline); `kian self verify` lives beside `kian self inspect` and `kian self evidence` in
 crates/kian-bin/src/main.rs, opens the store read-only and touches the repository only through
-`cron_worktree::git_command()`. The verb appears in `USAGE` beside the other `kian self` lines,
+`git_command::git_command()`. The verb appears in `USAGE` beside the other `kian self` lines,
 and `kian job run`'s `--json` `run_id` field is unchanged.
 
 ## 16. Phases and acceptance

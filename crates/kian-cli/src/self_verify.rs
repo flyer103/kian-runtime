@@ -949,7 +949,7 @@ fn publish_receipt(events: &[Event], call_id: &str) -> Option<Value> {
 }
 
 fn git_bytes(repo: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let mut command = crate::cron_worktree::git_command();
+    let mut command = crate::git_command::git_command();
     command
         .arg("-C")
         .arg(repo)
@@ -976,7 +976,7 @@ fn git_text(repo: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 fn git_code(repo: &Path, args: &[&str]) -> Result<i32, String> {
-    let mut command = crate::cron_worktree::git_command();
+    let mut command = crate::git_command::git_command();
     command
         .arg("-C")
         .arg(repo)
@@ -1045,7 +1045,7 @@ mod tests {
     }
 
     fn git(repo: &Path, args: &[&str]) -> String {
-        let output = crate::cron_worktree::git_command()
+        let output = crate::git_command::git_command()
             .arg("-C")
             .arg(repo)
             .args(args)
@@ -1062,7 +1062,7 @@ mod tests {
 
     fn git_with_stdin(repo: &Path, args: &[&str], stdin: &[u8]) {
         use std::io::Write;
-        let mut child = crate::cron_worktree::git_command()
+        let mut child = crate::git_command::git_command()
             .arg("-C")
             .arg(repo)
             .args(args)

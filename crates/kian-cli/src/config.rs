@@ -5183,7 +5183,7 @@ pub struct CronDiskSection {
 
 impl CronDiskSection {
     /// The section with §6.4's defaults applied — what
-    /// [`crate::cron_worktree::WorktreePolicy`] is built from.
+    /// [`WorktreePolicy`] is built from.
     pub fn resolved(&self) -> CronDiskLimits {
         CronDiskLimits {
             min_free_gib: self.min_free_gib.unwrap_or(CRON_DEFAULT_MIN_FREE_GIB),
@@ -5292,7 +5292,7 @@ pub struct CronHarnessSection {
 
 impl CronHarnessSection {
     /// The section with the documented defaults applied — what
-    /// [`crate::cron_worktree::DshTurnRunner`] is built from.
+    /// the bundle's worktree dispatcher is built from.
     pub fn resolved(&self) -> CronHarnessSettings {
         let profile = if self.raw {
             None
@@ -5496,7 +5496,7 @@ pub struct CronWorktreePlan {
     /// `worktree.repo`; `None` = the process's working directory.
     pub repo: Option<std::path::PathBuf>,
     /// The resolved §6.2/§6.4 policy.
-    pub policy: crate::cron_worktree::WorktreePolicy,
+    pub policy: WorktreePolicy,
 }
 
 /// Wire form of a schedule's `target` (CRON-MODEL §3.2): the untagged pair
@@ -5912,7 +5912,7 @@ impl CronSection {
                 None => None,
                 Some(CronWorktreeDef::Flag(false)) => None,
                 Some(declared) => {
-                    let mut policy = crate::cron_worktree::WorktreePolicy::from_section(self);
+                    let mut policy = WorktreePolicy::from_section(self);
                     let mut repo: Option<std::path::PathBuf> = None;
                     if let CronWorktreeDef::Policy(declared) = declared {
                         if let Some(raw) = declared.repo.as_deref() {
@@ -6054,14 +6054,125 @@ pub fn reject_cron_targeting_the_rotating_router(
     Ok(())
 }
 
+/// Default retention for *preserved* worktrees (§6.4), hours.
+pub const DEFAULT_RETAIN_HOURS: u64 = 72;
+/// Default cap on the captured `git diff` (§6.2), KiB.
+pub const DEFAULT_MAX_DIFF_KB: u64 = 512;
+/// Default total cap across *all* cron worktrees (CRON-MODEL §6.4), MiB.
+pub const DEFAULT_DISK_CAP_MB: u64 = 20480;
+/// Default free-space preflight floor (§6.4), MiB (80 GiB, sized for Rust build
+/// trees) — the effective floor is the larger of this and
+/// [`DEFAULT_MIN_FREE_PERCENT`] (25%) of the filesystem.
+pub const DEFAULT_MIN_FREE_MIB: u64 = 81920;
+/// Default free-space preflight floor, percent of the filesystem (§6.4).
+pub const DEFAULT_MIN_FREE_PERCENT: u64 = 25;
+/// Default cap on a *single* worktree (§6.4), MiB.
+pub const DEFAULT_MAX_WORKTREE_MIB: u64 = 2048;
+/// Default bound on each stored stdout/stderr/diff of a firing (§6.2), KiB.
+pub const DEFAULT_MAX_OUTPUT_KIB: u64 = 256;
+
+/// The `worktree:` policy of a schedule (§3.1/§6), resolved with §6's
+/// defaults. `CronRuntimeSchedule` carries no policy of its own yet, so the
+/// dispatcher owns the resolved copy and the future config plumbing feeds it
+/// here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreePolicy {
+    /// `worktree.root`; `None` means `<repo>/.git/kian-worktrees` (§6.3).
+    pub root: Option<std::path::PathBuf>,
+    /// `worktree.base`; `None` means `HEAD` of `worktree.repo` (§6.2).
+    pub base: Option<String>,
+    /// Leave a failed firing's worktree behind for inspection (§6.2).
+    pub keep_on_failure: bool,
+    /// Bound on the total size of `root`, MiB (§6.4).
+    pub disk_cap_mb: u64,
+    /// Age at which a preserved worktree is GC'd, hours (§6.4).
+    pub retain_hours: u64,
+    /// Cap on the captured diff, KiB (§6.2).
+    pub max_diff_kb: u64,
+    /// Free-space preflight floor (§6.4), MiB.
+    pub min_free_mib: u64,
+    /// Free-space preflight floor as a percent of the filesystem (§6.4).
+    pub min_free_percent: u64,
+    /// Cap on a single worktree (§6.4), MiB.
+    pub max_worktree_mib: u64,
+    /// Bound on each stored stdout/stderr/diff of a firing (§6.2), KiB.
+    pub max_output_kib: u64,
+}
+
+impl Default for WorktreePolicy {
+    fn default() -> Self {
+        Self {
+            root: None,
+            base: None,
+            keep_on_failure: true,
+            disk_cap_mb: DEFAULT_DISK_CAP_MB,
+            retain_hours: DEFAULT_RETAIN_HOURS,
+            max_diff_kb: DEFAULT_MAX_DIFF_KB,
+            min_free_mib: DEFAULT_MIN_FREE_MIB,
+            min_free_percent: DEFAULT_MIN_FREE_PERCENT,
+            max_worktree_mib: DEFAULT_MAX_WORKTREE_MIB,
+            max_output_kib: DEFAULT_MAX_OUTPUT_KIB,
+        }
+    }
+}
+
+impl WorktreePolicy {
+    /// The disk cap in bytes.
+    pub fn disk_cap_bytes(&self) -> u64 {
+        self.disk_cap_mb.saturating_mul(1024 * 1024)
+    }
+
+    /// The diff cap in bytes.
+    pub fn max_diff_bytes(&self) -> usize {
+        self.max_diff_kb.saturating_mul(1024) as usize
+    }
+}
+
+impl WorktreePolicy {
+    /// The §6.4 per-worktree cap in bytes.
+    pub fn max_worktree_bytes(&self) -> u64 {
+        self.max_worktree_mib.saturating_mul(1024 * 1024)
+    }
+
+    /// The §6.2 bound on each stored stdout/stderr/diff, in bytes.
+    pub fn max_output_bytes(&self) -> usize {
+        self.max_output_kib.saturating_mul(1024) as usize
+    }
+
+    /// The §6.4 free-space floor: `min_free_mib`, or `min_free_percent` of
+    /// `total_bytes`, whichever is larger.
+    pub fn min_free_floor_bytes(&self, total_bytes: u64) -> u64 {
+        let by_size = self.min_free_mib.saturating_mul(1024 * 1024);
+        // One division, in u128: `total / 100 * percent` would drop the
+        // remainder twice over and land the floor below the documented value.
+        let by_percent = u64::try_from(
+            u128::from(total_bytes) * u128::from(self.min_free_percent.min(100)) / 100,
+        )
+        .unwrap_or(u64::MAX);
+        by_size.max(by_percent)
+    }
+
+    /// The policy the `superagent.cron.disk` knobs resolve to (§3.1/§6.4).
+    pub fn from_section(section: &CronSection) -> Self {
+        let disk = section.disk.resolved();
+        Self {
+            disk_cap_mb: disk.total_cap_mib,
+            min_free_mib: disk.min_free_gib.saturating_mul(1024),
+            min_free_percent: disk.min_free_percent,
+            max_worktree_mib: disk.max_worktree_mib,
+            max_output_kib: disk.max_output_kib,
+            ..Self::default()
+        }
+    }
+}
+
 /// The worktree arm(s) the resident ticker arms: one dispatcher per
 /// schedule that asked for isolation, keyed by schedule id. Each schedule
 /// keeps its own `worktree.repo` — a global "first schedule wins" rule
 /// silently ran one repo's audit in another repo's tree.
 pub fn cron_worktree_plans(
     schedules: &[CronRuntimeSchedule],
-) -> std::collections::BTreeMap<String, (std::path::PathBuf, crate::cron_worktree::WorktreePolicy)>
-{
+) -> std::collections::BTreeMap<String, (std::path::PathBuf, WorktreePolicy)> {
     schedules
         .iter()
         .filter_map(|schedule| {

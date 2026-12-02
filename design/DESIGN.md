@@ -1835,7 +1835,7 @@ several queries, with the slice's observed `ts` bounds reported so clock skew st
 --seq <n> --out <dir> [--context <k>]` names one anchor row and writes a five-file directory —
 `events.ndjson` (the raw envelope slice through `kian-cli::archive::export_bytes`),
 `session.json` (state via `kian_core::state::project`, the end writes and the last end reason),
-`repo.json` (git commit/branch/dirty through the scrubbed `cron_worktree::git_command` plus the
+`repo.json` (git commit/branch/dirty through the scrubbed `git_command::git_command` plus the
 workspace crate map parsed from the root `Cargo.toml`), `inspect.json` (the `self_inspect`
 report over the session's whole stream, so the pack and the aggregate surface cannot drift) and
 `manifest.json` (kian version, anchor, slice span, store/config/repo identity, per-file bytes and
@@ -1921,7 +1921,7 @@ step then settles `needs_operator` with the effect ledger rather than retrying �
 `retries: 0` (V33). The repository work is the frozen sequence behind the same `GitPublishPort`
 (`crates/kian-cli/src/selfdev_publish.rs`), with the gate and the credential from
 `selfdev.publish`; the credential is exported only into the tool's git children, every spawn goes
-through `cron_worktree::git_command()`, and a push that landed while its pull request failed is
+through `git_command::git_command()`, and a push that landed while its pull request failed is
 `Partial`/`needs_operator`. The conductor judges `publish_ok` as exactly one call with empty
 arguments, a matching result, `ok: true`, a 40-hex commit, the derived `selfdev/<run_session>`
 branch, and an exit-zero gate when configured; `kian self verify` reads the same child receipt for a
@@ -1956,7 +1956,7 @@ push that landed while its pull request failed is `Partial`: the attempt settles
 the branch stays on the remote, and no receipt is written. The repository work sits behind a
 `PublishPort` the bundle never implements (`kian-cli` does, in
 `crates/kian-cli/src/selfdev_publish.rs`), so every spawn goes through
-`cron_worktree::git_command()` and the inherited `GIT_*` environment cannot redirect a write into
+`git_command::git_command()` and the inherited `GIT_*` environment cannot redirect a write into
 the caller's checkout; a gate that outlives its bound settles `needs_operator` with the commit in
 the detail rather than failing as if nothing was written.
 
@@ -1965,7 +1965,7 @@ reviewed pull request with a merge commit, and `kian self verify <run> [--merged
 audit chain from the run streams and the local repository: the frozen plan digest, the artifact
 bytes through its producer ref, the publish receipt, the commit's parent and diff, its `Kian-*`
 trailers and the branch, plus the merge's place in the base branch. It opens the store read-only,
-spawns git only through `cron_worktree::git_command()`, never fetches and writes no event, row or
+spawns git only through `git_command::git_command()`, never fetches and writes no event, row or
 ref; a broken link exits 2 as `audit chain broken at <link>`. A squash or rebase merge is reported
 unmerged because the artifact commit is unreachable (ADR-075). The verifier lives in
 `crates/kian-cli/src/self_verify.rs`: success prints one line per link, `--json` emits
@@ -2181,7 +2181,7 @@ graph TB
 | kian-plugin | Ctx registry, Plugin trait, five-mode dispatch, Disposer | `Ctx`, `Plugin`, `Disposer` |
 | kian-superagent | super-agent bundle: Router/Worker templates, the declarative job conductor and trigger coordinator, subscription rules, channel output policies, and the real in-tree channel adapter (github) plus the mock channel; the lark, wechat and imessage transports live in the extension host ([ADR-101](decisions/ADR-101-lark-transport-out-of-tree.md), [ADR-102](decisions/ADR-102-wechat-transport-out-of-tree.md), [ADR-103](decisions/ADR-103-imessage-transport-out-of-tree.md)). The conductor owns async `ArtifactBlobPort`, `ChildCancelPort`, `EventSourcePort` and `RunLookupPort`. Ports are bundle-local traits; no `kian-store` type or storage path crosses this boundary. | profile assembly; `ArtifactBlobPort`, `ChildCancelPort`, `EventSourcePort`, `RunLookupPort` |
 | kian-bin | The `kian` binary: the kernel composition root. It declares `[[bin]] name = "kian"` and links `kian-cli` plus the in-tree bundle; keeping the bin target in its own package is what lets the bundle depend on the assembly library without a package cycle, and it is the target whose `CARGO_BIN_EXE_kian` the process-spawning suites use ([ADR-111](decisions/ADR-111-binary-is-its-own-package.md)) | `main` (argv → `kian-cli` commands) |
-| kian-bundle | The in-tree reference super-agent bundle assembly: `BundleHost` implementing `ExtensionHost::assemble` over the assembly library, owning plugin registration, the loop and harness construction, the channel adapters for the in-tree types, the cron schedule/job catalog lowering, capture and the bundle background services. The kernel keeps every durable semantic; this crate owns policy assembly only ([ADR-112](decisions/ADR-112-host-owned-bundle-assembly.md), [ADR-113](decisions/ADR-113-bundle-assembly-crate.md)) | `BundleHost`, `SuperAgentAssembly` |
+| kian-bundle | The in-tree reference super-agent bundle assembly: `BundleHost` implementing `ExtensionHost::assemble` over the assembly library, owning plugin registration, the loop and harness construction, the channel adapters for the in-tree types, the cron schedule/job catalog lowering, the cron policy loop and its worktree executor, capture and the bundle background services. The kernel keeps every durable semantic - the cron/firing tables stay in `kian-store`; this crate owns policy assembly only ([ADR-112](decisions/ADR-112-host-owned-bundle-assembly.md), [ADR-113](decisions/ADR-113-bundle-assembly-crate.md)) | `BundleHost`, `SuperAgentAssembly`, `cron::{engine, tick, worktree, cli}` |
 | kian-cli | The assembly library: serve/run/inspect/replay/export; job-status HTTP/RPC/SSE and cost rendering; re-exports the SDK client so `commands` speak the same wire. It builds the server (`Server::from_config` / `from_config_with`), so both composition roots — the in-tree binary and an out-of-tree extension host — link this crate. It adapts `kian-store::ArtifactStore` to `ArtifactBlobPort` through `spawn_blocking`, and implements the bundle's committed-stream/event and child-inbox ports at the assembly edge. | `commands`, `client` (re-export of `KianClient`) |
 | kian-sdk | Wire-only embedded SDK: the frozen client surface over HTTP — JSON-RPC transport, typed methods (`create_session`, `submit`, `steer`, `queue`, `interrupt`, `projection`), the `events` SSE helper, ops wrappers (`wake_now`, `recovery_budget_reset`, `mock_channel_send`) and matchable typed errors. Depends on no kian crate (reqwest/serde/serde_json/futures/thiserror only) — embeddable anywhere | `KianClient`, `ClientError`, `SseFrame` |
 | kian-abi | The out-of-tree extension contract: a facade that re-exports the narrow waist (`kian-core`, including the `hook` port contract) and the frozen wire types (`kian-sdk`), so an extension crate depends on this one crate and nothing else. The runtime never depends on an extension; the facade adds no semantics of its own (ADR-097) | `kian_abi::{hook, seams, events, control, model, state, …}`, `kian_abi::wire` |
@@ -2189,13 +2189,15 @@ graph TB
 | kian-harness (planned, phase 1) | The shared bridge skeleton ([HARNESS-BRIDGE](HARNESS-BRIDGE.md), [ADR-043](decisions/ADR-043-multi-harness-bridge.md)): the session trait, the driver state machine (episode spawn/park, safe boundaries, takeover dedup, step budget, honesty outcomes), the declarative approval policy, the `tool/post` port shape and the capability declarations. Narrow waist: depends on `kian-core` only; the drain surface is a crate-local ctx port implemented by assembly | `HarnessSession`, `BridgeDriver`, `Capabilities`, `ApprovalPolicy` |
 | kian-claude (planned, phase 1) | Claude Code adapter: spawns `claude --print --input-format stream-json --output-format stream-json --verbose`, decodes the stream-json message set, maps text/tool blocks onto existing kian kinds, translates `can_use_tool` into a kian approval decision and `control_request{interrupt}` into an interrupt. `request_bytes: unavailable` (projection-only) | `ClaudeAdapter`, `ClaudeSession` |
 | kian-codex (planned, phase 1) | Codex adapter: spawns `codex app-server` and speaks its JSON-RPC (initialize, thread start/resume, turn start/steer/interrupt, item notifications, server-initiated approval requests). `request_bytes: unavailable` (projection-only) | `CodexAdapter`, `CodexSession` |
-| kian-cron | Wall-clock scheduling core (CRON-MODEL, ADR-034): five-field grammar and aliases, IANA zone resolution, DST gap/overlap-aware next-fire math, and misfire/coalescing plans. Pure — no I/O, no clock read, no store; the server and CLI own the loop | `CronExpr`, `next_fire_after`, `misfire::plan` |
+| kian-cron | Wall-clock scheduling core (CRON-MODEL, ADR-034): five-field grammar and aliases, IANA zone resolution, DST gap/overlap-aware next-fire math, and misfire/coalescing plans. Pure — no I/O, no clock read, no store; the reference bundle owns the loop (ADR-115) | `CronExpr`, `next_fire_after`, `misfire::plan` |
 | kian-testkit | Test-only e2e fixtures (`publish = false`): the scripted mock openai-compat provider, the `kian.yaml` writer with its drain/lease tuning knobs, the `NO_PROXY`/key bootstrap and the media probe host. Depends on the assembly crate, so it is a dev-dependency only and never enters the product graph | `MockProvider`, `spawn_scripted_provider`, `write_config_with`, `MediaProbeHost` |
 | kiand | Endpoint stateless daemon (kian-endpoint + thin main) + watchdog | command execution + health events |
 
-**Cron scheduling (CRON-MODEL — P0/P1 landed).** `kian-cli` owns the wall-clock loop: `kian
-serve` resolves `superagent.cron` at config load and, when the section is non-empty, arms one 1s
-ticker on a dedicated OS thread. Each tick walks the schedules; a due slot is claimed in
+**Cron scheduling (CRON-MODEL — P0/P1 landed).** The wall-clock loop is policy, so the reference
+bundle owns it: `kian-cli` only parses `superagent.cron` at config load, and the bundle's
+`BundleAssembly::start` arms one 1s ticker on a dedicated OS thread when the section is non-empty
+(ADR-115). The durable half stays in the kernel: `cron_schedules`/`cron_firings` and the cursor
+live in `kian-store`. Each tick walks the schedules; a due slot is claimed in
 `cron_firings` (the primary key is the idempotency lock) *before* anything is dispatched, and the
 cursor advances only after the claim, so a crash between the two re-claims nothing. Dispatch has
 two arms: the resident arm admits one durable inbox row for the target session (`{content, cron}`
@@ -2204,8 +2206,8 @@ schedule that declares `defer: off_peak` instead admits with a future `eligible_
 non-context `defer` decision beside the proof, ADR-060), and
 the worktree arm cuts a detached git tree under the resolved `worktree.root`, runs the configured
 harness under `timeout_ms`, then captures and cleans up (or keeps, `keep_on_failure`) the tree;
-the disk guards and the per-schedule slot ceiling live in `cron_worktree`. The ticker is not a
-plugin and not a second binary; it exits with the server. Semantics belong to
+the disk guards and the per-schedule slot ceiling live in the bundle's `cron::worktree` module.
+The ticker is not a plugin and not a second binary; it runs inside `kian serve` and exits with it. Semantics belong to
 [CRON-MODEL](CRON-MODEL.md).
 
 **Agent memory (MEMORY-MODEL Phases 1–2 — landed).** The `memory/note` kind and the pure fail-closed
@@ -2293,7 +2295,7 @@ byte changes.
 
 **The kernel holds a bundle handle, not a bundle type.** The assembled bundle (the `superagent:` section runtime) is stored as `Arc<dyn BundleRuntime>`: a metrics fragment, the mock-channel names and injection, the GitHub webhook hand-off, plus an `as_any` hatch for a caller that owns the concrete type ([ADR-109](decisions/ADR-109-bundle-runtime-handle.md)). Assembly erases the runtime once; the kernel never names it, so an out-of-tree host can hand back a runtime the kernel did not construct.
 
-**The host owns the bundle assembly.** `ExtensionHost::assemble` is the second half of ADR-098's composition root: the host receives a borrowed `BundleSeamInput` (config, opened store, artifact store, media edge, hook bus, startup-order recorder, claimed host channels, redactor, open plugin set, typed service registry, and a kernel-lent `RotationStreamFn` for the resident re-arm walk) and returns `Option<Box<dyn BundleAssembly>>` ([ADR-112](decisions/ADR-112-host-owned-bundle-assembly.md)). The seam has two phases because the assembly straddles activation: the handle registers the bundle's plugins before `plugins.activate`, and only after the engine exists does the kernel ask it for the drain driver, install its inbox, copy its `Server` fields (webhook secret/limits, cron schedules and concurrency, job catalog, child-inactivity plan), keep its resident rotation and call `start` for the bundle's background services. The kernel keeps every durable semantic - engine, fencing, single end write, recovery, the tickers that consume those fields, channel admission/dedupe/receipts/routing and the read planes - and refuses a `superagent:` config whose host supplies no bundle. No wire, event, store or config shape changes. The reference implementation of that seam lives in its own in-tree crate, `kian-bundle`: `kian-bin` links it and serves the bundle through `BundleHost`, and the kernel holds no assembly of its own - a `superagent:` config whose host supplies none is refused at startup ([ADR-113](decisions/ADR-113-bundle-assembly-crate.md), [ADR-114](decisions/ADR-114-kernel-holds-no-bundle-assembly.md)).
+**The host owns the bundle assembly.** `ExtensionHost::assemble` is the second half of ADR-098's composition root: the host receives a borrowed `BundleSeamInput` (config, opened store, artifact store, media edge, hook bus, startup-order recorder, claimed host channels, redactor, open plugin set, typed service registry, and a kernel-lent `RotationStreamFn` for the resident re-arm walk) and returns `Option<Box<dyn BundleAssembly>>` ([ADR-112](decisions/ADR-112-host-owned-bundle-assembly.md)). The seam has two phases because the assembly straddles activation: the handle registers the bundle's plugins before `plugins.activate`, and only after the engine exists does the kernel ask it for the drain driver, install its inbox, copy its `Server` fields (webhook secret/limits, job catalog, child-inactivity plan), keep its resident rotation and call `start` for the bundle's background services and its own tickers (the cron loop, ADR-115). The kernel keeps every durable semantic - engine, fencing, single end write, recovery, the tickers that consume those fields, channel admission/dedupe/receipts/routing and the read planes - and refuses a `superagent:` config whose host supplies no bundle. No wire, event, store or config shape changes. The reference implementation of that seam lives in its own in-tree crate, `kian-bundle`: `kian-bin` links it and serves the bundle through `BundleHost`, and the kernel holds no assembly of its own - a `superagent:` config whose host supplies none is refused at startup ([ADR-113](decisions/ADR-113-bundle-assembly-crate.md), [ADR-114](decisions/ADR-114-kernel-holds-no-bundle-assembly.md)).
 
 **Extension-contributed channels.** A host can also contribute channel *transports*:
 `ExtensionHost::channels` returns a `ChannelContribution` — named `ChannelAdapter`s, the subset it

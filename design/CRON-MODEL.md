@@ -64,7 +64,7 @@ wait-bound rules it must respect are [ADR-027](decisions/ADR-027-resident-empty-
 - **Coalesce window**: the bounded lateness (`coalesce_ms`) inside which a missed fire time is
   still honored, as a single *fire-latest-only* firing.
 - **Worktree**: the per-firing git worktree a dsh turn executes in (§6).
-- **Scheduler**: the tick loop owned by the resident server (§7.3) — not a separate process.
+- **Scheduler**: the tick loop the resident server runs through its assembled bundle (§7.3) — not a separate process.
 
 ## 2. Schedule model
 
@@ -531,7 +531,7 @@ sessions and turns, not `HealthEvent`s, and adds no seam.
 
 ### 7.3 Where the tick loop lives
 
-- **Startup**: constructed by `kian serve` after the store is open and before the first channel
+- **Startup**: constructed by the bundle assembly inside `kian serve` after the store is open and before the first channel
   adapter starts. No separate resume pass: the durable cursor plus the first tick decide the due
   slot.
 - **Resolution**: one fixed 1s tick on its own OS thread; each tick reads `now` once and walks
@@ -539,7 +539,8 @@ sessions and turns, not `HealthEvent`s, and adds no seam.
   correctness comes from the cursor and the §5.3 catch-up policy, so a late tick is a decision,
   not a missed slot.
 - **Ownership**: the loop lives in the resident server beside the drain loop and the channel
-  adapters — not a plugin, not a second binary. It exits with the server and never writes a turn
+  adapters — owned by the assembled bundle (ADR-115), not a plugin, not a second binary. It exits
+  with the server and never writes a turn
   outside the drain path.
 
 ### 7.4 Avoiding double-fire across restarts

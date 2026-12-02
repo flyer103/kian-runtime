@@ -172,7 +172,7 @@ const PRODUCER_FILES: &[ProducerFile] = &[
     ProducerFile {
         // The API-borne producers (`submit`/`steer`/`queue`) plus the
         // memory-index admit. The cron resident dispatcher moved to
-        // `cron_engine.rs` (row below); both are internal producers by the
+        // the bundle's cron/engine.rs (row below); both are internal producers by the
         // §3.4.3 matrix and bypass `admit/pre` there and here.
         file: "kian-cli/src/server.rs",
         admits: 3,
@@ -184,7 +184,7 @@ const PRODUCER_FILES: &[ProducerFile] = &[
         // ADR-060 (P4) adds the deferred delivery path through one shared
         // helper: the textual .admit( sites are the helper's engine call plus
         // its two callers (immediate deliver and deliver_at), one producer.
-        file: "kian-cli/src/cron_engine.rs",
+        file: "kian-bundle/src/cron/engine.rs",
         admits: 3,
     },
     ProducerFile {
@@ -338,6 +338,7 @@ fn internal_producers_bypass_the_admission_port() {
     let mut files = Vec::new();
     rs_files(&root.join("kian-cli/src"), root, &mut files);
     rs_files(&root.join("kian-superagent/src"), root, &mut files);
+    rs_files(&root.join("kian-bundle/src"), root, &mut files);
     let mut seen = std::collections::BTreeSet::new();
     for rel in &files {
         let text = production_source(rel);

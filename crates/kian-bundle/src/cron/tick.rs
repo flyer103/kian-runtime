@@ -32,7 +32,7 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, TimeDelta, Utc};
 use kian_core::model::SessionId;
 
-use crate::config::CronRuntimeSchedule;
+use kian_cli::config::CronRuntimeSchedule;
 
 /// The durable cursor of one schedule, as the tick loop reads it.
 ///
@@ -331,7 +331,7 @@ pub fn tick_once(
 ///
 /// This is the **unclassified** variant (tests only): a resolution refusal
 /// settles `Failed` here. Production uses
-/// [`crate::cron_engine::tick_and_dispatch_classified`], which maps guard
+/// [`crate::cron::engine::tick_and_dispatch_classified`], which maps guard
 /// refusals (`skipped_overlap`, `skipped_disk_pressure`) to `Skipped`.
 pub fn tick_and_dispatch(
     now: DateTime<Utc>,
@@ -587,13 +587,13 @@ pub fn dispatch_payload(
     // The resolved target, in the shape it was declared (§3.2): a fixed
     // session, or a declared channel plus its routing topic.
     let target = match &schedule.target {
-        crate::config::CronTarget::Session { session } => {
+        kian_cli::config::CronTarget::Session { session } => {
             serde_json::json!({ "session": session })
         }
-        crate::config::CronTarget::Channel { channel, topic } => {
+        kian_cli::config::CronTarget::Channel { channel, topic } => {
             serde_json::json!({ "channel": channel, "topic": topic })
         }
-        crate::config::CronTarget::Job { job } => serde_json::json!({ "job": job }),
+        kian_cli::config::CronTarget::Job { job } => serde_json::json!({ "job": job }),
     };
     serde_json::json!({
         "schedule_id": schedule.id,
@@ -800,7 +800,7 @@ mod tests {
         Utc.with_ymd_and_hms(2024, 6, 3, 12, 0, 0).unwrap()
     }
 
-    fn channels() -> BTreeMap<String, crate::config::ChannelConfig> {
+    fn channels() -> BTreeMap<String, kian_cli::config::ChannelConfig> {
         serde_yaml::from_str("cron-jobs:\n  type: timer\n  timer:\n    interval_ms: 60000\n")
             .expect("the cron test channel parses")
     }
@@ -813,7 +813,7 @@ mod tests {
              coalesce_ms: {coalesce_ms}\n    enabled: {enabled}\n    \
              target: {{ channel: cron-jobs, topic: audit }}\n    prompt: audit\n"
         );
-        let section: crate::config::CronSection =
+        let section: kian_cli::config::CronSection =
             serde_yaml::from_str(&yaml).expect("the cron fixture parses");
         section
             .to_runtime(&channels(), now())

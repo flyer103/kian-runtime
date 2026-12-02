@@ -221,7 +221,7 @@ fn job(args: &[String]) -> ExitCode {
 }
 
 fn cron(args: &[String]) -> ExitCode {
-    match kian_cli::cron_cli::run(args) {
+    match kian_bundle::cron::cli::run(args) {
         Ok(out) => {
             print!("{out}");
             ExitCode::SUCCESS

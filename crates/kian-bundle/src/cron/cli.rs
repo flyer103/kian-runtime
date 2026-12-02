@@ -15,9 +15,9 @@ use std::path::{Path, PathBuf};
 
 use chrono::{SecondsFormat, TimeZone, Utc};
 
-use crate::config::{CronRuntimeSchedule, ServeConfig};
-use crate::cron_tick::{CronDispatcher, dispatch_payload};
-use crate::cron_worktree::WorktreeDispatcher;
+use crate::cron::tick::{CronDispatcher, dispatch_payload};
+use crate::cron::worktree::WorktreeDispatcher;
+use kian_cli::config::{CronRuntimeSchedule, ServeConfig};
 use kian_store::{CronFiringRow, EventStore, FiringState};
 
 /// `--limit` default for `kian cron logs`.
@@ -306,7 +306,7 @@ async fn open_store(config: &ServeConfig, read_only: bool) -> Result<EventStore,
 /// schedule's own `worktree.repo` (never the process cwd — a `run-now`
 /// from another directory used to cut the tree from the wrong repo),
 /// with the `superagent.cron.disk` knobs applied.
-fn schedule_dispatcher(schedule: &crate::config::CronRuntimeSchedule) -> WorktreeDispatcher {
+fn schedule_dispatcher(schedule: &kian_cli::config::CronRuntimeSchedule) -> WorktreeDispatcher {
     let plan = schedule
         .worktree
         .as_ref()
@@ -680,8 +680,8 @@ mod tests {
     use super::{
         CronCommand, DEFAULT_LOG_LIMIT, USAGE, execute, execute_with, parse_args, render_firing,
     };
-    use crate::config::CronRuntimeSchedule;
-    use crate::cron_tick::CronDispatcher;
+    use crate::cron::tick::CronDispatcher;
+    use kian_cli::config::CronRuntimeSchedule;
     use kian_store::{CronFiringRow, EventStore, FiringState};
 
     /// The session every hermetic schedule targets (no channel needed).

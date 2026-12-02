@@ -13,22 +13,24 @@
 
 use std::sync::Arc;
 
+use crate::cron::worktree::WorktreeDispatcher;
 use futures::future::BoxFuture;
 use kian_cli::bundle::{
     BundleAssembly, BundleRuntime, BundleSeamInput, BundleServerFields, BundleStartInput,
 };
-use kian_cli::config::{CronRuntimeSchedule, ServeConfig};
+use kian_cli::config::{CronRuntimeSchedule, ServeConfig, cron_worktree_plans};
 use kian_cli::host::HostChannels;
 use kian_cli::job_config::JobCatalog;
 use kian_cli::plugins::SuperAgentPlugin;
 use kian_cli::rotation::{BootRotation, RuntimeRotation};
 use kian_cli::server::ServeError;
-use kian_cli::superagent::{JobOnlyServices, SuperAgentServices};
+use kian_cli::superagent::{JobOnlyServices, SharedLoopDriver, SuperAgentServices};
 use kian_cli::webhook::WebhookLimits;
 use kian_core::model::SessionId;
 use kian_core::secrets::SecretRedactor;
 use kian_orchestrator::{DrainCtx, Engine};
 use kian_plugin::Ctx;
+use kian_store::EventStore;
 
 use crate::harness::assemble_harness_mounts;
 use crate::harness::env_credential;
@@ -609,8 +611,6 @@ impl BundleAssembly for SuperAgentAssembly {
         BundleServerFields {
             webhook_secret: self.webhook_secret.clone(),
             webhook_limits: self.webhook_limits.clone(),
-            cron_schedules: self.cron_schedules.clone(),
-            cron_max_concurrent: self.cron_max_concurrent,
             job_catalog: self.job_catalog.clone(),
             child_timeout: self.child_timeout.clone(),
         }
@@ -652,33 +652,166 @@ impl BundleAssembly for SuperAgentAssembly {
         input: BundleStartInput<'a>,
     ) -> BoxFuture<'a, Result<Option<Arc<dyn BundleRuntime>>, ServeError>> {
         Box::pin(async move {
-            let this = *self;
-            if let Some(services) = ctx.resolve::<SuperAgentServices>() {
-                let runtime = kian_cli::superagent::start_services(
-                    services,
-                    Arc::clone(input.engine),
-                    input.store.clone(),
-                    Arc::clone(input.startup_order),
-                    input.session_bootstrap.cloned(),
-                    this.boot_rotation,
-                )
-                .await
-                .map_err(ServeError::Assembly)?;
-                return Ok(Some(Arc::new(runtime) as Arc<dyn BundleRuntime>));
-            }
-            if let Some(services) = ctx.resolve::<JobOnlyServices>() {
-                kian_cli::superagent::start_job_services(
-                    services,
-                    input.store.clone(),
-                    input.session_bootstrap.cloned(),
-                )
-                .await
-                .map_err(ServeError::Assembly)?;
-                return Ok(None);
-            }
-            Err(ServeError::Assembly(
-                "superagent plugin did not register".into(),
-            ))
+            let mut this = *self;
+            let boot_rotation = this.boot_rotation.take();
+            let runtime: Option<Arc<dyn BundleRuntime>> =
+                if let Some(services) = ctx.resolve::<SuperAgentServices>() {
+                    let runtime = kian_cli::superagent::start_services(
+                        services,
+                        Arc::clone(input.engine),
+                        input.store.clone(),
+                        Arc::clone(input.startup_order),
+                        input.session_bootstrap.cloned(),
+                        boot_rotation,
+                    )
+                    .await
+                    .map_err(ServeError::Assembly)?;
+                    Some(Arc::new(runtime) as Arc<dyn BundleRuntime>)
+                } else if let Some(services) = ctx.resolve::<JobOnlyServices>() {
+                    kian_cli::superagent::start_job_services(
+                        services,
+                        input.store.clone(),
+                        input.session_bootstrap.cloned(),
+                    )
+                    .await
+                    .map_err(ServeError::Assembly)?;
+                    None
+                } else {
+                    return Err(ServeError::Assembly(
+                        "superagent plugin did not register".into(),
+                    ));
+                };
+            // CRON-MODEL 5.2 (ADR-115): the ticker starts once the bundle's
+            // services are up, where the kernel used to arm it.
+            spawn_cron_ticker(
+                &this.config,
+                &this.cron_schedules,
+                this.cron_max_concurrent,
+                this.job_catalog.clone(),
+                input.store.clone(),
+                Arc::clone(input.engine),
+                input.session_bootstrap.cloned(),
+            )?;
+            Ok(runtime)
         })
     }
+}
+
+/// The cron ticker (CRON-MODEL 5.2): one OS thread that decides due-ness for
+/// every declared superagent.cron schedule, under a per-schedule panic guard.
+/// The durable cursor, the firing ledger and the catch-up policy stay kernel
+/// semantics; this loop owns only the cadence and the event emission.
+fn spawn_cron_ticker(
+    config: &ServeConfig,
+    schedules: &[CronRuntimeSchedule],
+    max_concurrent: u32,
+    job_catalog: Option<Arc<JobCatalog>>,
+    store: EventStore,
+    engine: Arc<Engine<SharedLoopDriver>>,
+    session_bootstrap: Option<Arc<dyn kian_core::seams::SessionBootstrap>>,
+) -> Result<(), ServeError> {
+    if schedules.is_empty() {
+        return Ok(());
+    }
+    let schedules = schedules.to_vec();
+    // ADR-060: the planner is armed only with the defer: section; without it an
+    // immediate firing keeps its exact old bytes.
+    let defer_calendar = match config.defer.as_ref() {
+        Some(defer) => {
+            let book = Arc::new(
+                config
+                    .price_book()
+                    .map_err(|e| ServeError::Assembly(format!("defer: price book: {e}")))?,
+            );
+            Some(defer.calendar(book))
+        }
+        None => None,
+    };
+    let durable = crate::cron::engine::DurableCronTickStore::new(
+        store.clone(),
+        tokio::runtime::Handle::current(),
+        schedules.clone(),
+    );
+    let mut turn = crate::cron::engine::EngineTurn::new(
+        engine,
+        tokio::runtime::Handle::current(),
+        session_bootstrap,
+    )
+    .with_store(store.clone());
+    if let Some(calendar) = defer_calendar {
+        turn = turn.with_deferral(calendar);
+    }
+    let turn: Arc<dyn crate::cron::engine::ResidentTurn> = Arc::new(turn);
+    let mut resident_dispatch = crate::cron::engine::ResidentDispatcher::new(turn);
+    if let Some(catalog) = job_catalog {
+        resident_dispatch = resident_dispatch.with_jobs(catalog);
+    }
+    let resident: Arc<dyn crate::cron::tick::CronDispatcher + Send + Sync> =
+        Arc::new(resident_dispatch);
+    // Selection rule: a schedule that declares a worktree target is dispatched
+    // to the worktree-backed arm; every other schedule goes to the resident
+    // engine.
+    let mut selection = crate::cron::engine::ScheduleDispatcher::resident(resident)
+        .with_async_worktree(max_concurrent);
+    for (schedule_id, (repo, policy)) in cron_worktree_plans(&schedules) {
+        selection = selection.with_schedule_worktree(
+            schedule_id,
+            Arc::new(WorktreeDispatcher::new(repo).with_policy(policy)),
+        );
+    }
+    let dispatcher = Arc::new(selection);
+    let started = std::thread::Builder::new()
+        .name("kian-cron".to_string())
+        .spawn(move || {
+            loop {
+                let now = chrono::Utc::now();
+                // One schedule at a time, each under its own panic guard: a
+                // malformed declaration cannot kill the ticker for the others.
+                for schedule in &schedules {
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        crate::cron::engine::tick_and_dispatch_classified(
+                            now,
+                            std::slice::from_ref(schedule),
+                            &durable,
+                            &*dispatcher,
+                        )
+                    }));
+                    match outcome {
+                        Ok((report, extra)) => {
+                            for event in extra
+                                .into_iter()
+                                .chain(crate::cron::tick::report_events(&report, now))
+                            {
+                                eprintln!("{event}");
+                            }
+                            // Resident firings accepted above settle
+                            // asynchronously: record the terminal end the target
+                            // session reached (CRON-MODEL 9.1). Throttled inside
+                            // the adapter; a no-op for the worktree arm.
+                            let _ = crate::cron::tick::CronTickStore::settle_from_target(
+                                &durable, schedule,
+                            );
+                        }
+                        Err(_) => {
+                            eprintln!(
+                                "{}",
+                                serde_json::json!({
+                                    "event": "cron/failed",
+                                    "at": now.to_rfc3339(),
+                                    "schedule_id": schedule.id,
+                                    "error": "tick panicked",
+                                })
+                            );
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(
+                    crate::cron::tick::TICK_INTERVAL_MS,
+                ));
+            }
+        });
+    if let Err(error) = started {
+        tracing::warn!(%error, "cron ticker could not start");
+    }
+    Ok(())
 }

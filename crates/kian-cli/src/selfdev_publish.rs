@@ -2,7 +2,7 @@
 //! conductor's one repository write, behind a port so the bundle never spawns
 //! git itself; a new plan cannot declare the retired publish action (ADR-084).
 //!
-//! Every git spawn goes through cron_worktree::git_command(), which scrubs the
+//! Every git spawn goes through git_command::git_command(), which scrubs the
 //! inherited GIT_* environment: a nested git otherwise writes to the caller's
 //! repository instead of the derived worktree.
 //!
@@ -225,7 +225,7 @@ async fn push_branch(
 ) -> Result<PushReceipt, PublishError> {
     let reference = format!("refs/heads/{branch}");
     let target = format!("HEAD:{reference}");
-    let mut command = tokio::process::Command::from(crate::cron_worktree::git_command());
+    let mut command = tokio::process::Command::from(crate::git_command::git_command());
     command
         .arg("-C")
         .arg(worktree)
@@ -399,7 +399,7 @@ fn strip_credential(command: &mut tokio::process::Command, strip: Option<&str>) 
 }
 
 async fn apply_patch(worktree: &Path, patch: &str, strip: Option<&str>) -> Result<(), String> {
-    let mut command = tokio::process::Command::from(crate::cron_worktree::git_command());
+    let mut command = tokio::process::Command::from(crate::git_command::git_command());
     command
         .arg("-C")
         .arg(worktree)
@@ -444,7 +444,7 @@ async fn commit_patch(
         .map(|(key, value)| format!("{key}: {value}"))
         .collect::<Vec<_>>()
         .join("\n");
-    let mut command = tokio::process::Command::from(crate::cron_worktree::git_command());
+    let mut command = tokio::process::Command::from(crate::git_command::git_command());
     if let Some((name, email)) = author {
         command.arg("-c").arg(format!("user.name={name}"));
         command.arg("-c").arg(format!("user.email={email}"));
@@ -543,7 +543,7 @@ async fn git_output(
     args: &[&str],
     strip: Option<&str>,
 ) -> Result<std::process::Output, String> {
-    let mut command = tokio::process::Command::from(crate::cron_worktree::git_command());
+    let mut command = tokio::process::Command::from(crate::git_command::git_command());
     command
         .arg("-C")
         .arg(dir)
@@ -571,7 +571,7 @@ mod tests {
     use serde_json::json;
 
     fn git(dir: &Path, args: &[&str]) -> String {
-        let output = crate::cron_worktree::git_command()
+        let output = crate::git_command::git_command()
             .arg("-C")
             .arg(dir)
             .args(args)

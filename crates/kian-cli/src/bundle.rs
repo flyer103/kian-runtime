@@ -22,7 +22,7 @@ use kian_plugin::{Ctx, PluginSet};
 use kian_store::{ArtifactStore, EventStore, InboxError};
 use kian_superagent::rearm::ResidentStream;
 
-use crate::config::{CronRuntimeSchedule, ServeConfig};
+use crate::config::ServeConfig;
 use crate::host::HostChannels;
 use crate::job_config::JobCatalog;
 use crate::media_edge::MediaEdge;
@@ -123,10 +123,6 @@ pub struct BundleServerFields {
     pub webhook_secret: Option<String>,
     /// The GitHub webhook body/rate limits.
     pub webhook_limits: WebhookLimits,
-    /// The lowered cron schedules (kernel triggers, bundle targets).
-    pub cron_schedules: Vec<CronRuntimeSchedule>,
-    /// The global cron concurrency cap.
-    pub cron_max_concurrent: u32,
     /// The job catalog the job ticker resolves runs through.
     pub job_catalog: Option<Arc<JobCatalog>>,
     /// The child-inactivity plan: the live binding plus its limits.
@@ -261,9 +257,6 @@ mod tests {
         let ctx = Ctx::new();
         let fields = bundle.server_fields(&ctx);
         assert!(fields.webhook_secret.is_none());
-        assert!(fields.cron_schedules.is_empty());
-        assert_eq!(fields.cron_max_concurrent, 0);
-        assert!(fields.job_catalog.is_none());
         assert!(fields.child_timeout.is_none());
         assert_eq!(
             fields.webhook_limits.max_body_bytes,

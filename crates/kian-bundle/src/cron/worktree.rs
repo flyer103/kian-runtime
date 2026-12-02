@@ -1,7 +1,7 @@
 //! Worktree-backed cron execution (CRON-MODEL §6) — the second
 //! [`CronDispatcher`] implementation.
 //!
-//! [`cron_tick`](crate::cron_tick) owns the *decision* half of the scheduler
+//! [`crate::cron::tick`] owns the *decision* half of the scheduler
 //! (decide, claim, advance); this module owns the *execution* half for the
 //! isolated case: one fresh detached git worktree per firing, the scheduled
 //! payload run as a turn inside it, the turn's output and the worktree's diff
@@ -46,85 +46,16 @@ use std::time::{Duration, Instant, SystemTime};
 use chrono::{DateTime, TimeDelta, Utc};
 use sha2::{Digest, Sha256};
 
-use crate::config::{CronHarnessSection, CronHarnessSettings, CronRuntimeSchedule};
-use crate::cron_tick::{CronDispatcher, DispatchOutcome, FiringState};
+use kian_cli::config::{
+    CronHarnessSection, CronHarnessSettings, CronRuntimeSchedule, WorktreePolicy,
+};
+use kian_cli::git_command::git_command;
 
-/// Default retention for *preserved* worktrees (§6.4), hours.
-pub const DEFAULT_RETAIN_HOURS: u64 = 72;
-/// Default cap on the captured `git diff` (§6.2), KiB.
-pub const DEFAULT_MAX_DIFF_KB: u64 = 512;
-/// Default total cap across *all* cron worktrees (CRON-MODEL §6.4), MiB.
-pub const DEFAULT_DISK_CAP_MB: u64 = 20480;
-/// Default free-space preflight floor (§6.4), MiB (80 GiB, sized for Rust build
-/// trees) — the effective floor is the larger of this and
-/// [`DEFAULT_MIN_FREE_PERCENT`] (25%) of the filesystem.
-pub const DEFAULT_MIN_FREE_MIB: u64 = 81920;
-/// Default free-space preflight floor, percent of the filesystem (§6.4).
-pub const DEFAULT_MIN_FREE_PERCENT: u64 = 25;
-/// Default cap on a *single* worktree (§6.4), MiB.
-pub const DEFAULT_MAX_WORKTREE_MIB: u64 = 2048;
-/// Default bound on each stored stdout/stderr/diff of a firing (§6.2), KiB.
-pub const DEFAULT_MAX_OUTPUT_KIB: u64 = 256;
+use crate::cron::tick::{CronDispatcher, DispatchOutcome, FiringState};
+
 /// The tick floor §6.4 ties housekeeping to, seconds — GC runs *with* the
 /// tick, never as a cron schedule of its own.
 pub const GC_INTERVAL_SECS: u64 = 15;
-
-/// The `worktree:` policy of a schedule (§3.1/§6), resolved with §6's
-/// defaults. `CronRuntimeSchedule` carries no policy of its own yet, so the
-/// dispatcher owns the resolved copy and the future config plumbing feeds it
-/// here.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorktreePolicy {
-    /// `worktree.root`; `None` means `<repo>/.git/kian-worktrees` (§6.3).
-    pub root: Option<PathBuf>,
-    /// `worktree.base`; `None` means `HEAD` of `worktree.repo` (§6.2).
-    pub base: Option<String>,
-    /// Leave a failed firing's worktree behind for inspection (§6.2).
-    pub keep_on_failure: bool,
-    /// Bound on the total size of `root`, MiB (§6.4).
-    pub disk_cap_mb: u64,
-    /// Age at which a preserved worktree is GC'd, hours (§6.4).
-    pub retain_hours: u64,
-    /// Cap on the captured diff, KiB (§6.2).
-    pub max_diff_kb: u64,
-    /// Free-space preflight floor (§6.4), MiB.
-    pub min_free_mib: u64,
-    /// Free-space preflight floor as a percent of the filesystem (§6.4).
-    pub min_free_percent: u64,
-    /// Cap on a single worktree (§6.4), MiB.
-    pub max_worktree_mib: u64,
-    /// Bound on each stored stdout/stderr/diff of a firing (§6.2), KiB.
-    pub max_output_kib: u64,
-}
-
-impl Default for WorktreePolicy {
-    fn default() -> Self {
-        Self {
-            root: None,
-            base: None,
-            keep_on_failure: true,
-            disk_cap_mb: DEFAULT_DISK_CAP_MB,
-            retain_hours: DEFAULT_RETAIN_HOURS,
-            max_diff_kb: DEFAULT_MAX_DIFF_KB,
-            min_free_mib: DEFAULT_MIN_FREE_MIB,
-            min_free_percent: DEFAULT_MIN_FREE_PERCENT,
-            max_worktree_mib: DEFAULT_MAX_WORKTREE_MIB,
-            max_output_kib: DEFAULT_MAX_OUTPUT_KIB,
-        }
-    }
-}
-
-impl WorktreePolicy {
-    /// The disk cap in bytes.
-    pub fn disk_cap_bytes(&self) -> u64 {
-        self.disk_cap_mb.saturating_mul(1024 * 1024)
-    }
-
-    /// The diff cap in bytes.
-    pub fn max_diff_bytes(&self) -> usize {
-        self.max_diff_kb.saturating_mul(1024) as usize
-    }
-}
 
 /// The terminal outcome of one worktree-backed firing — the §7 `outcome`
 /// column, and its stable machine token.
@@ -1167,34 +1098,6 @@ fn truncate(mut text: String, max: usize) -> String {
     text
 }
 
-/// The environment variables git reads the target repository from. Git takes
-/// them over `-C`, so a `kian` started under a hook — which exports `GIT_DIR`
-/// and friends — would otherwise inspect, create and clean up worktrees in
-/// that checkout instead of the repository it was asked about.
-const GIT_REPOSITORY_ENV: &[&str] = &[
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_COMMON_DIR",
-    "GIT_NAMESPACE",
-    "GIT_PREFIX",
-    "GIT_QUARANTINE_PATH",
-    "GIT_SHALLOW_FILE",
-    "GIT_REPLACE_REF_BASE",
-];
-
-/// One `git` command with the inherited repository environment scrubbed. Every
-/// spawn in this crate goes through here.
-pub(crate) fn git_command() -> Command {
-    let mut command = Command::new("git");
-    for key in GIT_REPOSITORY_ENV {
-        command.env_remove(key);
-    }
-    command
-}
-
 /// A `git` invocation against `repo`, `-C`-rooted so it works for the primary
 /// checkout and for a worktree alike. stderr is returned verbatim on failure —
 /// §6.5 wants it captured on the firing.
@@ -1285,21 +1188,6 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    #[test]
-    fn git_spawns_scrub_the_inherited_repository_environment() {
-        let scrubbed: Vec<String> = git_command()
-            .get_envs()
-            .filter(|(_, value)| value.is_none())
-            .map(|(key, _)| key.to_string_lossy().into_owned())
-            .collect();
-        for key in GIT_REPOSITORY_ENV {
-            assert!(
-                scrubbed.iter().any(|scrubbed| scrubbed == key),
-                "{key} is not scrubbed: {scrubbed:?}"
-            );
-        }
-    }
-
     struct TempDir(PathBuf);
 
     impl TempDir {
@@ -1358,7 +1246,7 @@ mod tests {
         .expect("git commit");
     }
 
-    fn channels() -> BTreeMap<String, crate::config::ChannelConfig> {
+    fn channels() -> BTreeMap<String, kian_cli::config::ChannelConfig> {
         serde_yaml::from_str("cron-jobs:\n  type: timer\n  timer:\n    interval_ms: 60000\n")
             .expect("the cron test channel parses")
     }
@@ -1370,7 +1258,7 @@ mod tests {
              worktree: true\n    \
              target: {{ channel: cron-jobs, topic: audit }}\n    prompt: audit .state/\n"
         );
-        let section: crate::config::CronSection =
+        let section: kian_cli::config::CronSection =
             serde_yaml::from_str(&yaml).expect("the cron fixture parses");
         section
             .to_runtime(&channels(), Utc::now())
@@ -1699,7 +1587,7 @@ mod tests {
             .with_free_space_probe(test_free_space())
             .with_policy(WorktreePolicy {
                 disk_cap_mb: 1,
-                retain_hours: DEFAULT_RETAIN_HOURS,
+                retain_hours: kian_cli::config::DEFAULT_RETAIN_HOURS,
                 ..WorktreePolicy::default()
             })
             .with_runner(Box::new(ScriptedRunner {
@@ -1833,44 +1721,6 @@ fn test_free_space() -> FreeSpaceProbe {
             total_bytes: 1 << 50,
         })
     })
-}
-
-impl WorktreePolicy {
-    /// The §6.4 per-worktree cap in bytes.
-    pub fn max_worktree_bytes(&self) -> u64 {
-        self.max_worktree_mib.saturating_mul(1024 * 1024)
-    }
-
-    /// The §6.2 bound on each stored stdout/stderr/diff, in bytes.
-    pub fn max_output_bytes(&self) -> usize {
-        self.max_output_kib.saturating_mul(1024) as usize
-    }
-
-    /// The §6.4 free-space floor: `min_free_mib`, or `min_free_percent` of
-    /// `total_bytes`, whichever is larger.
-    pub fn min_free_floor_bytes(&self, total_bytes: u64) -> u64 {
-        let by_size = self.min_free_mib.saturating_mul(1024 * 1024);
-        // One division, in u128: `total / 100 * percent` would drop the
-        // remainder twice over and land the floor below the documented value.
-        let by_percent = u64::try_from(
-            u128::from(total_bytes) * u128::from(self.min_free_percent.min(100)) / 100,
-        )
-        .unwrap_or(u64::MAX);
-        by_size.max(by_percent)
-    }
-
-    /// The policy the `superagent.cron.disk` knobs resolve to (§3.1/§6.4).
-    pub fn from_section(section: &crate::config::CronSection) -> Self {
-        let disk = section.disk.resolved();
-        Self {
-            disk_cap_mb: disk.total_cap_mib,
-            min_free_mib: disk.min_free_gib.saturating_mul(1024),
-            min_free_percent: disk.min_free_percent,
-            max_worktree_mib: disk.max_worktree_mib,
-            max_output_kib: disk.max_output_kib,
-            ..Self::default()
-        }
-    }
 }
 
 impl WorktreeDispatcher {
@@ -2060,7 +1910,7 @@ mod tests_b4b {
         .expect("git commit");
     }
 
-    fn channels() -> BTreeMap<String, crate::config::ChannelConfig> {
+    fn channels() -> BTreeMap<String, kian_cli::config::ChannelConfig> {
         serde_yaml::from_str("cron-jobs:\n  type: timer\n  timer:\n    interval_ms: 60000\n")
             .expect("the cron test channel parses")
     }
@@ -2071,7 +1921,7 @@ mod tests_b4b {
              max_concurrent: 1\n    timeout_ms: 60000\n    worktree: true\n    \
              target: {{ channel: cron-jobs, topic: audit }}\n    prompt: audit .state/\n"
         );
-        let section: crate::config::CronSection =
+        let section: kian_cli::config::CronSection =
             serde_yaml::from_str(&yaml).expect("the cron fixture parses");
         section
             .to_runtime(&channels(), Utc::now())
@@ -2474,7 +2324,7 @@ mod tests_b4b {
 
     #[test]
     fn knobs_default_values_match_spec() {
-        let section: crate::config::CronSection =
+        let section: kian_cli::config::CronSection =
             serde_yaml::from_str("schedules: []\n").expect("an empty cron section parses");
         let disk = section.disk.resolved();
         assert_eq!(disk.min_free_gib, 80);
@@ -2490,7 +2340,7 @@ mod tests_b4b {
         assert_eq!(policy.min_free_floor_bytes(100 << 30), 80 << 30);
         assert_eq!(policy.min_free_floor_bytes(1 << 50), (1 << 50) / 4);
 
-        let wired: crate::config::CronSection = serde_yaml::from_str(
+        let wired: kian_cli::config::CronSection = serde_yaml::from_str(
             "disk:\n  min_free_gib: 30\n  total_cap_mib: 64\n  max_output_kib: 8\n",
         )
         .expect("the disk knobs parse");
@@ -2499,7 +2349,7 @@ mod tests_b4b {
         assert_eq!(policy.disk_cap_mb, 64);
         assert_eq!(policy.max_output_bytes(), 8 * 1024);
 
-        let bad: crate::config::CronSection =
+        let bad: kian_cli::config::CronSection =
             serde_yaml::from_str("disk:\n  total_cap_mib: 0\n").expect("it parses, then refuses");
         let error = bad
             .to_runtime(&channels(), chrono::Utc::now())
@@ -2507,14 +2357,14 @@ mod tests_b4b {
         assert!(format!("{error}").contains("total_cap_mib"), "{error}");
 
         // The long knob name is the same knob (§6.4 `total_cap_mib`).
-        let aliased: crate::config::CronSection =
+        let aliased: kian_cli::config::CronSection =
             serde_yaml::from_str("disk:\n  max_total_worktree_mib: 4096\n")
                 .expect("the long name parses");
         assert_eq!(aliased.disk.resolved().total_cap_mib, 4096);
 
         // The total cap bounds all worktrees: per-worktree above the total is
         // contradictory and refuses boot.
-        let contradictory: crate::config::CronSection =
+        let contradictory: kian_cli::config::CronSection =
             serde_yaml::from_str("disk:\n  max_worktree_mib: 4096\n  total_cap_mib: 1024\n")
                 .expect("it parses, then refuses");
         let error = contradictory
@@ -2600,7 +2450,7 @@ mod tests_dsh_contract {
         .expect("git commit");
     }
 
-    fn channels() -> BTreeMap<String, crate::config::ChannelConfig> {
+    fn channels() -> BTreeMap<String, kian_cli::config::ChannelConfig> {
         serde_yaml::from_str("cron-jobs:\n  type: timer\n  timer:\n    interval_ms: 60000\n")
             .expect("the cron test channel parses")
     }
@@ -2611,7 +2461,7 @@ mod tests_dsh_contract {
                     max_concurrent: 1\n    timeout_ms: 60000\n    worktree: true\n    \
                     target: {{ channel: cron-jobs, topic: audit }}\n    prompt: say hello\n"
         );
-        let section: crate::config::CronSection =
+        let section: kian_cli::config::CronSection =
             serde_yaml::from_str(&yaml).expect("the cron fixture parses");
         section
             .to_runtime(&channels(), Utc::now())
@@ -2788,17 +2638,17 @@ mod tests_dsh_contract {
 
     #[test]
     fn harness_section_resolves_profile_and_binary_defaults() {
-        let empty: crate::config::CronHarnessSection =
+        let empty: kian_cli::config::CronHarnessSection =
             serde_yaml::from_str("{}\n").expect("an empty harness section parses");
         let settings = empty.resolved();
         assert_eq!(
             settings.profile.as_deref(),
-            Some(crate::config::CRON_DEFAULT_DSH_PROFILE)
+            Some(kian_cli::config::CRON_DEFAULT_DSH_PROFILE)
         );
         assert_eq!(settings.profile.as_deref(), Some("headless"));
         assert!(settings.env.is_empty());
 
-        let wired: crate::config::CronHarnessSection = serde_yaml::from_str(
+        let wired: kian_cli::config::CronHarnessSection = serde_yaml::from_str(
             "profile: sdk\ncommand: /usr/local/bin/dsh\nenv:\n  KIAN_DSH_PEER: '1'\n",
         )
         .expect("the harness knobs parse");
@@ -2817,7 +2667,7 @@ mod tests_dsh_contract {
         );
 
         let mut errors = Vec::new();
-        let blank: crate::config::CronHarnessSection =
+        let blank: kian_cli::config::CronHarnessSection =
             serde_yaml::from_str("profile: '  '\n").expect("it parses, then refuses");
         blank.collect_errors(&mut errors);
         assert!(

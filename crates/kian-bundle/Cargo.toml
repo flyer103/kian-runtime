@@ -9,6 +9,7 @@ homepage.workspace = true
 
 [dependencies]
 kian-cli.workspace = true
+kian-cron.workspace = true
 kian-core.workspace = true
 kian-store.workspace = true
 kian-orchestrator.workspace = true
@@ -24,4 +25,8 @@ serde_json.workspace = true
 futures.workspace = true
 chrono.workspace = true
 uuid.workspace = true
+sha2.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+serde_yaml.workspace = true

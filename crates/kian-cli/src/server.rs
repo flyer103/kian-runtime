@@ -35,7 +35,6 @@ use crate::api::{
 };
 use crate::bundle::BundleRuntime;
 use crate::config::ServeConfig;
-use crate::cron_engine::EngineTurn;
 use crate::host::HostChannels;
 use crate::memory::{MemoryAssembly, MemoryLoopDriver, render_transcript};
 use crate::ops::{
@@ -130,19 +129,11 @@ pub struct Server {
     /// cron schedule declaring defer: off_peak at load time, and changes
     /// no admission bytes.
     defer: Option<DeferRuntime>,
-    /// The resolved `superagent.cron` schedules (CRON-MODEL §3): empty iff
-    /// no cron section is configured (or none resolved). [`Server::serve`]
-    /// spawns the cron ticker only when this is non-empty — feature-off
-    /// arms no timer at all (M8).
-    cron_schedules: Vec<crate::config::CronRuntimeSchedule>,
-    /// The §5.4 process-wide worktree concurrency ceiling (global config).
-    cron_max_concurrent: u32,
     /// The resolved job catalog (JOB-MODEL §7.1): present iff
     /// `superagent.jobs` resolved at arm time. The cron ticker mounts it on
     /// the resident dispatcher, which is the only reader — a job firing
     /// admits one input row carrying the frozen plan, and the conductor
     /// never consults this config again (§4 J2).
-    job_catalog: Option<Arc<crate::job_config::JobCatalog>>,
     /// The one parent/channel/session trigger coordinator.
     job_triggers: Option<Arc<crate::job_runtime::JobTriggerAssembly>>,
     /// The child inactivity maintenance plan (MULTIAGENT-MODEL §5.3:587,
@@ -867,14 +858,13 @@ impl Server {
             b.install_inbox(&ctx, Arc::clone(&engine))?;
         }
 
-        // ADR-113: the host-assembled bundle resolves the cron schedules and
-        // the job catalog it owns (CRON-MODEL §3 / JOB-MODEL §7.1a). The kernel
-        // only arms the timer and feeds the ticker.
+        // ADR-113: the host-assembled bundle resolves the job catalog it owns
+        // (JOB-MODEL §7.1a). The cron scheduler, ticker included, is the
+        // bundle's too (ADR-115): the kernel owns no scheduling policy.
         let bundle_fields = bundle
             .as_ref()
             .map(|b| b.server_fields(&ctx))
             .unwrap_or_default();
-        let cron_schedules = bundle_fields.cron_schedules.clone();
         let job_catalog = bundle_fields.job_catalog.clone();
         let job_triggers = ctx
             .resolve::<crate::job_runtime::JobTriggerAssembly>()
@@ -884,7 +874,6 @@ impl Server {
                     .is_some_and(|catalog| triggers.install(Arc::clone(catalog)))
                     .then_some(triggers)
             });
-        let cron_max_concurrent = bundle_fields.cron_max_concurrent;
 
         let session_bootstrap: Option<Arc<dyn kian_core::seams::SessionBootstrap>> =
             memory.as_ref().map(|memory| {
@@ -933,9 +922,6 @@ impl Server {
             // above; the §8/§9 sidecar runtime mounts on it after the
             // inbox rebuild).
             hooks,
-            cron_schedules,
-            cron_max_concurrent,
-            job_catalog,
             job_triggers,
             // The child inactivity plan is armed only when the
             // superagent bundle configures `superagent.multiagent`
@@ -1321,111 +1307,6 @@ impl Server {
                     );
                 }
             });
-        }
-        // Cron ticker (CRON-MODEL §5.2): the declared `superagent.cron`
-        // schedules are decided here. Due-ness, the catch-up policy and the
-        // coalesce window are `cron_tick::tick_once`'s business, not this
-        // loop's; the loop owns only the cadence, the panic guard and the
-        // event emission. Armed only when at least one schedule resolved.
-        if !self.cron_schedules.is_empty() {
-            let schedules = self.cron_schedules.clone();
-            // The ticker gets its own thread: `cron_tick::tick_once` is
-            // synchronous and the store is async, so the durable adapter
-            // blocks on the serve runtime's handle from an OS thread instead
-            // of stalling a runtime worker.
-            let store = crate::cron_engine::DurableCronTickStore::new(
-                self.store.clone(),
-                tokio::runtime::Handle::current(),
-                schedules.clone(),
-            );
-            let mut turn = EngineTurn::new(
-                Arc::clone(&self.engine),
-                tokio::runtime::Handle::current(),
-                self.session_bootstrap.clone(),
-            )
-            .with_store(self.store.clone());
-            // ADR-060: the planner is armed only with the defer: section;
-            // without it an immediate firing keeps its exact old bytes.
-            if let Some(defer) = self.defer.as_ref() {
-                turn = turn.with_deferral(defer.calendar.clone());
-            }
-            let turn: Arc<dyn crate::cron_engine::ResidentTurn> = Arc::new(turn);
-            let mut resident_dispatch = crate::cron_engine::ResidentDispatcher::new(turn);
-            if let Some(catalog) = self.job_catalog.clone() {
-                resident_dispatch = resident_dispatch.with_jobs(catalog);
-            }
-            let resident: Arc<dyn crate::cron_tick::CronDispatcher + Send + Sync> =
-                Arc::new(resident_dispatch);
-            // Selection rule: a schedule that declares `worktree:` is
-            // dispatched to the worktree-backed arm; every other schedule goes
-            // to the resident engine.
-            let mut selection = crate::cron_engine::ScheduleDispatcher::resident(resident)
-                .with_async_worktree(self.cron_max_concurrent);
-            for (schedule_id, (repo, policy)) in crate::config::cron_worktree_plans(&schedules) {
-                selection = selection.with_schedule_worktree(
-                    schedule_id,
-                    Arc::new(
-                        crate::cron_worktree::WorktreeDispatcher::new(repo).with_policy(policy),
-                    ),
-                );
-            }
-            let dispatcher = Arc::new(selection);
-            let started = std::thread::Builder::new()
-                .name("kian-cron".to_string())
-                .spawn(move || {
-                    loop {
-                        let now = chrono::Utc::now();
-                        // One schedule at a time, each under its own panic
-                        // guard: a malformed declaration cannot kill the
-                        // ticker for the others.
-                        for schedule in &schedules {
-                            let outcome =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    crate::cron_engine::tick_and_dispatch_classified(
-                                        now,
-                                        std::slice::from_ref(schedule),
-                                        &store,
-                                        &*dispatcher,
-                                    )
-                                }));
-                            match outcome {
-                                Ok((report, extra)) => {
-                                    for event in extra
-                                        .into_iter()
-                                        .chain(crate::cron_tick::report_events(&report, now))
-                                    {
-                                        eprintln!("{event}");
-                                    }
-                                    // Resident firings accepted above settle
-                                    // asynchronously: record the terminal end
-                                    // the target session reached (CRON-MODEL
-                                    // §9.1). Throttled inside the adapter; a
-                                    // no-op for the worktree arm.
-                                    let _ = crate::cron_tick::CronTickStore::settle_from_target(
-                                        &store, schedule,
-                                    );
-                                }
-                                Err(_) => {
-                                    eprintln!(
-                                        "{}",
-                                        serde_json::json!({
-                                            "event": "cron/failed",
-                                            "at": now.to_rfc3339(),
-                                            "schedule_id": schedule.id,
-                                            "error": "tick panicked",
-                                        })
-                                    );
-                                }
-                            }
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(
-                            crate::cron_tick::TICK_INTERVAL_MS,
-                        ));
-                    }
-                });
-            if let Err(error) = started {
-                tracing::warn!(%error, "cron ticker could not start");
-            }
         }
         // Child inactivity bound (MULTIAGENT-MODEL §5.3:587, plan pin
         // P5): a ticker whose each beat walks the root→child stream

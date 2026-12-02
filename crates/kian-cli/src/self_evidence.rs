@@ -415,10 +415,10 @@ fn repo_doc() -> RepoDoc {
 }
 
 /// One git invocation with the inherited repository environment scrubbed
-/// (`cron_worktree::git_command`): a nested git that inherits `GIT_DIR`
+/// (`git_command::git_command`): a nested git that inherits `GIT_DIR`
 /// writes to the caller's checkout instead of the one named here.
 fn run_git(repo: Option<&Path>, args: &[&str]) -> Result<String, String> {
-    let mut command = crate::cron_worktree::git_command();
+    let mut command = crate::git_command::git_command();
     if let Some(repo) = repo {
         command.arg("-C").arg(repo);
     }

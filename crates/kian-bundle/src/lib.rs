@@ -7,6 +7,7 @@
 //! the composition root links and hands to `Server::from_config_with`.
 
 pub mod assembly;
+pub mod cron;
 mod harness;
 
 use futures::future::BoxFuture;

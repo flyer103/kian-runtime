@@ -5,7 +5,7 @@
 //! (CRON-MODEL §3.2/§9.1).
 //!
 //! Before this module the resident loop decided its slots against
-//! `cron_tick::MemoryStore`: every intent was recorded in a process-local map
+//! `crate::cron::tick::MemoryStore`: every intent was recorded in a process-local map
 //! and nothing was ever dispatched, so a `superagent.cron` schedule that fired
 //! while `kian serve` was up ran no turn. Two seams close that gap:
 //!
@@ -46,12 +46,12 @@ use kian_orchestrator::{DrainCtx, Engine};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::config::CronRuntimeSchedule;
-use crate::cron_tick::{
-    self, Admitted, CronDispatcher, CronTickStore, Cursor, DispatchOutcome, Failed, FiringClaim,
+use crate::cron::tick::{
+    Admitted, CronDispatcher, CronTickStore, Cursor, DispatchOutcome, Failed, FiringClaim,
     FiringState, TickReport,
 };
-use crate::cron_worktree::WorktreeDispatcher;
+use crate::cron::worktree::WorktreeDispatcher;
+use kian_cli::config::CronRuntimeSchedule;
 use kian_store::EventStore;
 
 /// The §9.1 token a disk-guard refusal is recorded under.
@@ -237,11 +237,11 @@ impl DurableCronTickStore {
 /// that must not restart the cursor (§12.3).
 pub fn declaration_digest(schedule: &CronRuntimeSchedule) -> String {
     let target = match &schedule.target {
-        crate::config::CronTarget::Session { session } => format!("session:{session}"),
-        crate::config::CronTarget::Channel { channel, topic } => {
+        kian_cli::config::CronTarget::Session { session } => format!("session:{session}"),
+        kian_cli::config::CronTarget::Channel { channel, topic } => {
             format!("channel:{channel}/{topic}")
         }
-        crate::config::CronTarget::Job { job } => format!("job:{job}"),
+        kian_cli::config::CronTarget::Job { job } => format!("job:{job}"),
     };
     let mut hasher = Sha256::new();
     for part in [schedule.expr.to_string(), schedule.tz_name.clone(), target] {
@@ -396,7 +396,7 @@ impl CronTickStore for DurableCronTickStore {
         // such a row is left to the stranded grace path below.
         let fallback: Option<SessionId> = match target_session(schedule, None) {
             Ok(session) => Some(session),
-            Err(_) if matches!(schedule.target, crate::config::CronTarget::Job { .. }) => None,
+            Err(_) if matches!(schedule.target, kian_cli::config::CronTarget::Job { .. }) => None,
             // A target that cannot resolve was rejected at load; a
             // later regression settles nothing rather than mis-settling.
             Err(_) => return Ok(()),
@@ -568,7 +568,7 @@ impl CronTickStore for DurableCronTickStore {
             // outcome — that verdict, at or before the settling end, is
             // authoritative for a job schedule. A non-job firing keeps the
             // bare-end mapping unchanged.
-            let job_verdict = matches!(schedule.target, crate::config::CronTarget::Job { .. })
+            let job_verdict = matches!(schedule.target, kian_cli::config::CronTarget::Job { .. })
                 .then(|| kian_superagent::job::status::run_verdict(&streams[&session][..=end_at]))
                 .flatten();
             let (state, error) = if let Some(verdict) = job_verdict {
@@ -593,7 +593,7 @@ impl CronTickStore for DurableCronTickStore {
                         Some(job_failure_text(&verdict.payload["job"])),
                     ),
                 }
-            } else if matches!(schedule.target, crate::config::CronTarget::Job { .. }) {
+            } else if matches!(schedule.target, kian_cli::config::CronTarget::Job { .. }) {
                 (
                     kian_store::FiringState::Failed,
                     Some(
@@ -662,9 +662,9 @@ pub trait ResidentTurn: Send + Sync {
     /// fake sink or a worktree-only dispatcher never defers.
     fn plan_deferral(
         &self,
-        policy: crate::defer::DeferPolicy,
-    ) -> Result<crate::defer::DeferPlan, String> {
-        Ok(crate::defer::DeferPlan::immediate(
+        policy: kian_cli::defer::DeferPolicy,
+    ) -> Result<kian_cli::defer::DeferPlan, String> {
+        Ok(kian_cli::defer::DeferPlan::immediate(
             policy,
             0,
             "deferral not supported by this sink",
@@ -734,7 +734,7 @@ where
     bootstrap: Option<Arc<dyn SessionBootstrap>>,
     /// ADR-060: the off-peak planner, armed only when the serve config
     /// declares a defer: section. None keeps every firing immediate.
-    deferral: Option<crate::defer::DeferCalendar>,
+    deferral: Option<kian_cli::defer::DeferCalendar>,
     /// The job identity preflight reads the derived session's committed
     /// stream. Absent in unit fakes; production arms it at assembly.
     store: Option<EventStore>,
@@ -771,7 +771,7 @@ where
     /// immediate, and config validation refused any schedule that declared
     /// defer: off_peak without a defer: section.
     #[must_use]
-    pub fn with_deferral(mut self, calendar: crate::defer::DeferCalendar) -> Self {
+    pub fn with_deferral(mut self, calendar: kian_cli::defer::DeferCalendar) -> Self {
         self.deferral = Some(calendar);
         self
     }
@@ -855,12 +855,12 @@ where
 
     fn plan_deferral(
         &self,
-        policy: crate::defer::DeferPolicy,
-    ) -> Result<crate::defer::DeferPlan, String> {
+        policy: kian_cli::defer::DeferPolicy,
+    ) -> Result<kian_cli::defer::DeferPlan, String> {
         let now_ms = self.engine.now_ms();
         match &self.deferral {
             Some(calendar) => Ok(calendar.plan(policy, now_ms)),
-            None => Ok(crate::defer::DeferPlan::immediate(
+            None => Ok(kian_cli::defer::DeferPlan::immediate(
                 policy,
                 now_ms,
                 "deferral is not configured",
@@ -1023,13 +1023,13 @@ pub fn target_session(
     firing_id: Option<&str>,
 ) -> Result<SessionId, String> {
     match &schedule.target {
-        crate::config::CronTarget::Session { session } => uuid::Uuid::parse_str(session)
+        kian_cli::config::CronTarget::Session { session } => uuid::Uuid::parse_str(session)
             .map(SessionId)
             .map_err(|e| format!("target.session `{session}` is not a uuid: {e}")),
-        crate::config::CronTarget::Channel { channel, topic } => {
+        kian_cli::config::CronTarget::Channel { channel, topic } => {
             Ok(channel_session(channel, topic))
         }
-        crate::config::CronTarget::Job { job } => {
+        kian_cli::config::CronTarget::Job { job } => {
             let firing_id = firing_id.ok_or_else(|| {
                 format!("job target `{job}` needs a firing id to derive its slot")
             })?;
@@ -1047,7 +1047,7 @@ pub struct ResidentDispatcher {
     turn: Arc<dyn ResidentTurn>,
     /// The declared jobs a `CronTarget::Job` firing admits from
     /// (`design/JOB-MODEL.md` §7.1a). Absent = no job target can fire.
-    jobs: Option<Arc<crate::job_config::JobCatalog>>,
+    jobs: Option<Arc<kian_cli::job_config::JobCatalog>>,
 }
 
 impl ResidentDispatcher {
@@ -1058,7 +1058,7 @@ impl ResidentDispatcher {
 
     /// Mounts the job catalog (`design/JOB-MODEL.md` §7.1a).
     #[must_use]
-    pub fn with_jobs(mut self, catalog: Arc<crate::job_config::JobCatalog>) -> Self {
+    pub fn with_jobs(mut self, catalog: Arc<kian_cli::job_config::JobCatalog>) -> Self {
         self.jobs = Some(catalog);
         self
     }
@@ -1076,7 +1076,7 @@ impl CronDispatcher for ResidentDispatcher {
         // run is already slot-addressed (`design/JOB-MODEL.md` §6): a terminal
         // run is a settled slot, so there is nothing to fall back to.
         let session = match &schedule.target {
-            crate::config::CronTarget::Job { .. } => target,
+            kian_cli::config::CronTarget::Job { .. } => target,
             _ => self.turn.resolve(target, firing_id)?,
         };
         // CRON-MODEL §5.1's default `skip`: an overlapping firing is a
@@ -1107,7 +1107,7 @@ impl CronDispatcher for ResidentDispatcher {
         // content is the turn's user message; cron carries the routing proof
         // (schedule_id / firing_id / fire_time / target) as an additive
         // non-context key, so the model request is the prompt alone.
-        if let crate::config::CronTarget::Job { job } = &schedule.target {
+        if let kian_cli::config::CronTarget::Job { job } = &schedule.target {
             // A job firing admits a **run**: the same input row, plus the
             // frozen plan under the additive `job` key and the run-scoped
             // idempotency key (`design/JOB-MODEL.md` §5.2). The conductor
@@ -1118,7 +1118,7 @@ impl CronDispatcher for ResidentDispatcher {
                 .as_ref()
                 .ok_or_else(|| format!("job target `{job}` fired without a mounted job catalog"))?;
             let admission = catalog
-                .admission(job, slot, crate::job_config::TRIGGER_CRON)
+                .admission(job, slot, kian_cli::job_config::TRIGGER_CRON)
                 .ok_or_else(|| format!("job `{job}` is not declared in the mounted catalog"))?;
             let content = serde_json::json!({
                 "content": admission.content,
@@ -1135,7 +1135,7 @@ impl CronDispatcher for ResidentDispatcher {
         // as an additive non-context key (derive_model_context keeps only
         // content), so an operator can answer why it did not run now. An
         // immediate firing keeps the exact bytes it had before this change.
-        if schedule.defer == crate::defer::DeferPolicy::OffPeak {
+        if schedule.defer == kian_cli::defer::DeferPolicy::OffPeak {
             let plan = self.turn.plan_deferral(schedule.defer)?;
             if let Some(object) = content.as_object_mut() {
                 object.insert("defer".to_string(), serde_json::json!(plan));
@@ -1449,7 +1449,7 @@ fn settle_dispatch_failure(
     }
 }
 
-/// [`cron_tick::tick_and_dispatch`], with guard refusals classified as skips.
+/// [`crate::cron::tick::tick_and_dispatch`], with guard refusals classified as skips.
 ///
 /// A dispatch error settles the slot `failed` with the error text (and is
 /// reported); a guard refusal — the §6.4 disk preflight, the §5.4 concurrency
@@ -1459,14 +1459,14 @@ fn settle_dispatch_failure(
 /// cannot wedge the schedule into a re-fire loop.
 ///
 /// Returns the report plus the extra `cron/skipped` events the refusal paths
-/// produce (`cron_tick::report_events` renders the report's own buckets).
+/// produce (`crate::cron::tick::report_events` renders the report's own buckets).
 pub fn tick_and_dispatch_classified(
     now: DateTime<Utc>,
     schedules: &[CronRuntimeSchedule],
     store: &dyn CronTickStore,
     dispatcher: &dyn CronDispatcher,
 ) -> (TickReport, Vec<Value>) {
-    let mut report = cron_tick::tick_once(now, schedules, store);
+    let mut report = crate::cron::tick::tick_once(now, schedules, store);
     let mut events: Vec<Value> = Vec::new();
     // Settle the outcomes the asynchronous worktree turns produced since
     // the last tick (CRON-MODEL §5.4/§9.1). The firing row is the record;
@@ -1596,7 +1596,8 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use crate::cron_worktree::{TurnOutput, TurnRequest, TurnRunner, WorktreePolicy};
+    use crate::cron::worktree::{TurnOutput, TurnRequest, TurnRunner};
+    use kian_cli::config::WorktreePolicy;
     use kian_core::events::{Event, SCHEMA_VERSION};
     use kian_core::model::{Epoch, InputRow};
     use kian_core::seams::SessionBootstrap;
@@ -1605,16 +1606,16 @@ mod tests {
     use kian_orchestrator::{DrainCtx, Engine, EngineConfig};
     use kian_store::AppendGuard;
 
-    fn channels() -> BTreeMap<String, crate::config::ChannelConfig> {
+    fn channels() -> BTreeMap<String, kian_cli::config::ChannelConfig> {
         serde_yaml::from_str("cron-jobs:\n  type: timer\n  timer:\n    interval_ms: 60000\n")
             .expect("the cron test channel parses")
     }
 
-    fn schedule_yaml(id: &str, extra: &str) -> crate::config::CronRuntimeSchedule {
+    fn schedule_yaml(id: &str, extra: &str) -> kian_cli::config::CronRuntimeSchedule {
         let yaml = format!(
             "schedules:\n  - id: {id}\n    expr: \"* * * * *\"\n    max_concurrent: 1\n{extra}    target: {{ channel: cron-jobs, topic: audit }}\n    prompt: audit .state/\n"
         );
-        let section: crate::config::CronSection =
+        let section: kian_cli::config::CronSection =
             serde_yaml::from_str(&yaml).expect("the cron fixture parses");
         section
             .to_runtime(&channels(), Utc::now())
@@ -1624,18 +1625,18 @@ mod tests {
             .expect("exactly one schedule")
     }
 
-    fn schedule(id: &str) -> crate::config::CronRuntimeSchedule {
+    fn schedule(id: &str) -> kian_cli::config::CronRuntimeSchedule {
         schedule_yaml(id, "")
     }
 
     /// A schedule that fires into one fixed session (`target: {session}`),
     /// the shape the frozen-target tests need.
-    fn session_schedule(id: &str, session: SessionId) -> crate::config::CronRuntimeSchedule {
+    fn session_schedule(id: &str, session: SessionId) -> kian_cli::config::CronRuntimeSchedule {
         let yaml = format!(
             "schedules:\n  - id: {id}\n    expr: \"* * * * *\"\n    target: {{ session: \"{}\" }}\n    prompt: audit\n",
             session.0
         );
-        let section: crate::config::CronSection =
+        let section: kian_cli::config::CronSection =
             serde_yaml::from_str(&yaml).expect("the session-target fixture parses");
         section
             .to_runtime(&channels(), Utc::now())
@@ -1954,10 +1955,10 @@ mod tests {
 
         fn plan_deferral(
             &self,
-            policy: crate::defer::DeferPolicy,
-        ) -> Result<crate::defer::DeferPlan, String> {
+            policy: kian_cli::defer::DeferPolicy,
+        ) -> Result<kian_cli::defer::DeferPlan, String> {
             self.plans.fetch_add(1, Ordering::SeqCst);
-            Ok(crate::defer::DeferPlan {
+            Ok(kian_cli::defer::DeferPlan {
                 policy,
                 eligible_at_ms: 1_800_000_600_000,
                 deferred: true,
@@ -1980,7 +1981,7 @@ mod tests {
     }
 
     fn dispatch_at(
-        schedule: &crate::config::CronRuntimeSchedule,
+        schedule: &kian_cli::config::CronRuntimeSchedule,
         dispatcher: &ScheduleDispatcher,
         session: SessionId,
     ) {
@@ -1988,7 +1989,7 @@ mod tests {
             .expect("fixture instant")
             .with_timezone(&Utc);
         let firing_id = kian_cron::firing_id(&schedule.id, fire_time);
-        let payload = cron_tick::dispatch_payload(schedule, &firing_id, fire_time);
+        let payload = crate::cron::tick::dispatch_payload(schedule, &firing_id, fire_time);
         dispatcher
             .dispatch(schedule, &firing_id, &payload, Some(session))
             .expect("the resident arm accepts the firing");
@@ -2169,7 +2170,7 @@ mod tests {
             "schedules:\n  - id: settle\n    expr: \"*/5 * * * *\"\n    target: {{ session: \"{}\" }}\n    prompt: audit\n",
             sid.0
         );
-        let section: crate::config::CronSection = serde_yaml::from_str(&yaml).unwrap();
+        let section: kian_cli::config::CronSection = serde_yaml::from_str(&yaml).unwrap();
         let schedule = section
             .to_runtime(&channels(), Utc::now())
             .expect("the sweep fixture resolves")
@@ -2622,13 +2623,13 @@ mod tests {
         id: &str,
         job: &str,
     ) -> (
-        crate::config::CronRuntimeSchedule,
+        kian_cli::config::CronRuntimeSchedule,
         kian_superagent::job::plan::JobPlan,
     ) {
         let yaml = format!(
             "jobs:\n  - id: {job}\n    plan:\n      - id: fetch\n        prompt: fetch the news\n        produces: {{ name: raw, max_bytes: 1024 }}\n        verify: [{{ check: final_message_present }}]\ntriggers:\n  - id: {id}\n    job: {job}\n    expr: \"* * * * *\"\n"
         );
-        let section: crate::job_config::JobsSection =
+        let section: kian_cli::job_config::JobsSection =
             serde_yaml::from_str(&yaml).expect("the job fixture parses");
         let mut resolved = section
             .resolve(&channels(), &std::collections::BTreeSet::new(), Utc::now())
@@ -2646,13 +2647,13 @@ mod tests {
         id: &str,
         job: &str,
     ) -> (
-        crate::config::CronRuntimeSchedule,
-        Arc<crate::job_config::JobCatalog>,
+        kian_cli::config::CronRuntimeSchedule,
+        Arc<kian_cli::job_config::JobCatalog>,
     ) {
         let yaml = format!(
             "jobs:\n  - id: {job}\n    plan:\n      - id: fetch\n        prompt: fetch the news\n        produces: {{ name: raw, max_bytes: 1024 }}\n        verify: [{{ check: final_message_present }}]\ntriggers:\n  - id: {id}\n    job: {job}\n    expr: \"* * * * *\"\n"
         );
-        let section: crate::job_config::JobsSection =
+        let section: kian_cli::job_config::JobsSection =
             serde_yaml::from_str(&yaml).expect("the job fixture parses");
         let mut resolved = section
             .resolve(&channels(), &std::collections::BTreeSet::new(), Utc::now())
@@ -3488,7 +3489,7 @@ mod tests {
 
     fn init_repo(dir: &Path) {
         let git = |args: &[&str]| {
-            let out = crate::cron_worktree::git_command()
+            let out = kian_cli::git_command::git_command()
                 .arg("-C")
                 .arg(dir)
                 .args(args)
@@ -3558,7 +3559,7 @@ mod tests {
             .expect("fixture instant")
             .with_timezone(&Utc);
         let firing_id = kian_cron::firing_id("isolated", fire_time);
-        let payload = cron_tick::dispatch_payload(&schedule, &firing_id, fire_time);
+        let payload = crate::cron::tick::dispatch_payload(&schedule, &firing_id, fire_time);
         dispatcher
             .dispatch(&schedule, &firing_id, &payload, None)
             .expect("the worktree arm accepts the firing");
@@ -3705,7 +3706,7 @@ mod tests {
             .expect("fixture instant")
             .with_timezone(&Utc);
         let firing_id = kian_cron::firing_id("isolated", fire_time);
-        let payload = cron_tick::dispatch_payload(&schedule, &firing_id, fire_time);
+        let payload = crate::cron::tick::dispatch_payload(&schedule, &firing_id, fire_time);
 
         let started = std::time::Instant::now();
         dispatcher
@@ -3779,7 +3780,7 @@ mod tests {
             .dispatch(
                 &first,
                 &first_id,
-                &cron_tick::dispatch_payload(&first, &first_id, fire_time),
+                &crate::cron::tick::dispatch_payload(&first, &first_id, fire_time),
                 None,
             )
             .expect("the first turn takes the only global slot");
@@ -3787,7 +3788,7 @@ mod tests {
             .dispatch(
                 &second,
                 &second_id,
-                &cron_tick::dispatch_payload(&second, &second_id, fire_time),
+                &crate::cron::tick::dispatch_payload(&second, &second_id, fire_time),
                 None,
             )
             .expect_err("the ceiling refuses the second turn");
@@ -3843,7 +3844,7 @@ mod tests {
         );
 
         let mut target = base.clone();
-        target.target = crate::config::CronTarget::Channel {
+        target.target = kian_cli::config::CronTarget::Channel {
             channel: "cron-jobs".to_string(),
             topic: "other".to_string(),
         };
