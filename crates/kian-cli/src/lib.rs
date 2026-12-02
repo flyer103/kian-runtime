@@ -71,7 +71,6 @@ pub mod cron_worktree;
 pub mod defer;
 mod harness_hooks;
 pub mod host;
-pub mod imessage_check;
 pub mod job_cli;
 pub mod job_config;
 pub mod job_runtime;

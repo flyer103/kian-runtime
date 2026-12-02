@@ -24,9 +24,9 @@
   default, postgres for replicas (`KIAN_PG_URL`).
 - **Super-agent bundle** — Router/Worker over Thread delegation, event subscriptions,
   evidence-gated completion, and channel output policies — all outside the core.
-- **Real channels and intake economics** — GitHub (webhook + poll) and iMessage through a
-  Mac-side bridge in tree, plus the out-of-tree WeChat iLink (best-effort long-poll, QR login) and
-  Lark transports installed by the extension host — two-level admission
+- **Real channels and intake economics** — GitHub (webhook + poll) in tree, plus the out-of-tree
+  WeChat iLink (best-effort long-poll, QR login), Lark and iMessage transports installed by the
+  extension host — two-level admission
   filtering, Inline/Spill shaping, Chain of Recall, and untrusted-input marking.
 - **Bundle policy layer** — speak-rules, delegation Mandate, bounded outbox retry, policy
   versioning/drift marking, and the `kian tickets` stage board.
@@ -165,7 +165,8 @@ superagent:
         voice: false                                  # true = outbound voice replies (needs media: + artifacts:)
 ```
 
-`type: lark` is one of the two channels the kernel no longer ships: the Feishu/Lark transport lives
+`type: lark` is one of the three channels the kernel no longer ships (`lark`, `wechat`,
+`imessage`): the Feishu/Lark transport lives
 in the `kian-ext` workspace and is claimed by its extension host, so the entry is assembled only
 when the server starts through `kian-ext-host serve`
 ([ADR-101](../design/decisions/ADR-101-lark-transport-out-of-tree.md));
@@ -173,7 +174,7 @@ with the kernel binary alone the entry is inert and assembly refuses it. Credent
 (`KIAN_LARK_APP_ID` / `KIAN_LARK_APP_SECRET`, fail-closed), the channel is untrusted by default, and
 the kernel keeps admission, dedupe, receipts and the outbox.
 
-`type: wechat` is the other: the adapter and the QR login flow live in `kian-ext-wechat`, so the
+`type: wechat` is another: the adapter and the QR login flow live in `kian-ext-wechat`, so the
 `wechat:` block above is opaque to the kernel and the entry is assembled only through
 `kian-ext-host serve`. The kernel keeps admission, dedupe, the `channel/delivered` receipt, the
 outbox and routing ([ADR-102](../design/decisions/ADR-102-wechat-transport-out-of-tree.md)); the
@@ -206,8 +207,12 @@ text like a photo's does ([ADR-078](../design/decisions/ADR-078-imessage-inbound
 With `voice: true` the channel also *speaks*: the Router gains a `reply_voice` tool and a spoken
 reply arrives as a native voice message where the Mac allows it, an audio attachment otherwise
 ([voice replies](#voice-replies-outbound), [ADR-067](../design/decisions/ADR-067-imessage-voice-io.md)).
-`kian imessage check` is the read-only preflight
-([design/CHANNEL-IMESSAGE.md](../design/CHANNEL-IMESSAGE.md),
+`type: imessage` is the third out-of-tree transport: the adapter lives in `kian-ext-imessage`, so
+the `imessage:` block above is opaque to the kernel and the entry is assembled only through
+`kian-ext-host serve`. The kernel keeps admission, dedupe, the `channel/delivered` receipt, the
+outbox and the untrusted policy, and `voice: true` still mounts `reply_voice` on the Router
+([ADR-103](../design/decisions/ADR-103-imessage-transport-out-of-tree.md)). The read-only preflight
+is `kian-ext-host imessage check` ([design/CHANNEL-IMESSAGE.md](../design/CHANNEL-IMESSAGE.md),
 [docs/runbook-imessage.md](../docs/runbook-imessage.md)).
 
 Credentials are **env-only** (`KIAN_GITHUB_TOKEN`, `KIAN_GITHUB_WEBHOOK_SECRET`,
@@ -572,9 +577,9 @@ superagent:
     channels: [phone]        # absent or empty = off; one channel per line
 ```
 
-with a channel that is declared in `superagent.channels` and whose `type` is `imessage` or
-`mock-im` (the boot refuses anything else, and refuses a channel that is admitted as
-`class: ignore`). The owner then answers a pending call with a message the intercept consumes:
+with a channel that is declared in `superagent.channels` and whose `type` is `mock-im`, or a
+channel of an extension type whose host declares it answer-capable (in tree the boot refuses
+anything else, and it refuses a channel that is admitted as `class: ignore`). The owner then answers a pending call with a message the intercept consumes:
 
 ```
 approve q7k2mf
@@ -1569,8 +1574,8 @@ into base64 bytes for the adapter — so nothing spoken and no audio ever enters
 
 The bridge picks the transport and reports it. With the IMCore helper running (`imsg launch`, which
 needs SIP disabled) and a known chat guid, the message lands as a native voice memo; otherwise
-`imsg` stages the file and it arrives as an ordinary audio attachment. `kian imessage check` prints
-which one this Mac will produce.
+`imsg` stages the file and it arrives as an ordinary audio attachment. `kian-ext-host imessage
+check` prints which one this Mac will produce.
 
 Limits, recorded rather than promised: one voice message per call (never split — split audio is
 unintelligible), at most 1 MiB of audio, no caption-plus-voice delivery, and no automatic voice

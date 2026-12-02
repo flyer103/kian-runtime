@@ -43,6 +43,15 @@ pub struct ChannelContribution {
     /// contributed adapter behind the voice edge when a media edge is
     /// assembled; a name without one keeps the adapter's exact bytes.
     pub voice: BTreeSet<String>,
+    /// Extension channel *types* whose inbound messages may carry a whole-message
+    /// confirmation answer (`approve <code>` / `reject <code>`, ADR-103).
+    ///
+    /// The answer surface binds a configured channel to a confirmation write by
+    /// channel type, and the kernel only knows its own types: an extension type
+    /// must be named here or `superagent.confirm_answers` refuses assembly.
+    /// An empty set keeps every extension type non-answerable, which is the
+    /// conservative default.
+    pub answer_types: BTreeSet<String>,
 }
 
 /// The out-of-tree contribution seam (ADR-098).

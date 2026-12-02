@@ -727,11 +727,6 @@ pub struct SuperAgentPlugin {
     /// receiver hands verified deliveries to the single channel
     /// through the `WebhookPlane` implementation in `server.rs`.
     pub github_channels: BTreeMap<String, Arc<kian_superagent::GitHubChannel>>,
-    /// iMessage channels by configured name: the macOS-bridge adapters
-    /// built by the server over the env-only bridge token (fail-closed
-    /// at assembly). Their receive driver self-starts with the
-    /// subscription consumers; nothing here knows iMessage exists.
-    pub imessage_channels: BTreeMap<String, Arc<kian_superagent::ImessageChannel>>,
     /// Channels contributed by an out-of-tree extension host (ADR-100),
     /// already typed as the seam trait: the plugin registers them into the
     /// same registry, consumer spawn and outbox as its own adapters, so the
@@ -822,12 +817,6 @@ impl SuperAgentPlugin {
         }
         for (name, github) in &self.github_channels {
             channels.register(name.clone(), Arc::clone(github) as Arc<dyn ChannelAdapter>);
-        }
-        for (name, imessage) in &self.imessage_channels {
-            channels.register(
-                name.clone(),
-                Arc::clone(imessage) as Arc<dyn ChannelAdapter>,
-            );
         }
         for (name, adapter) in &self.external_channels {
             channels.register(name.clone(), Arc::clone(adapter));
@@ -1330,7 +1319,6 @@ impl Plugin for SuperAgentPlugin {
         let mut adapters = Vec::with_capacity(
             self.mock_channels.len()
                 + self.github_channels.len()
-                + self.imessage_channels.len()
                 + self.external_channels.len()
                 + self.timer_channels.len(),
         );
@@ -1346,39 +1334,7 @@ impl Plugin for SuperAgentPlugin {
             channels.register(name.clone(), Arc::clone(github) as Arc<dyn ChannelAdapter>);
             adapters.push(Arc::clone(github) as Arc<dyn ChannelAdapter>);
         }
-        // the imessage adapter rides the same registry + consumer
-        // spawn; its receive half is its own bridge long-poll (started
-        // by `subscribe` inside the consumer spawn). A channel with
-        // `voice: true` is registered behind the voice edge, so a voice
-        // intent becomes audio before the adapter sees it — including on
-        // an outbox re-drive, which resolves the adapter from this same
-        // registry.
         let mut voice_channels = std::collections::BTreeSet::new();
-        for (name, imessage) in &self.imessage_channels {
-            let mut adapter = Arc::clone(imessage) as Arc<dyn ChannelAdapter>;
-            if self.voice_channels.contains(name) {
-                // The server refuses `voice: true` without a `media:`
-                // section; a missing edge here still must not mount the
-                // tool, so the channel keeps its exact bytes and stays
-                // out of the voice set.
-                if let Some(edge) = self.media_edge.as_ref() {
-                    adapter = crate::voice_edge::VoiceEdge::wrap(
-                        adapter,
-                        Arc::clone(edge.tools()),
-                        Arc::clone(edge.store()),
-                    );
-                    voice_channels.insert(name.clone());
-                } else {
-                    tracing::warn!(
-                        target: "kian::channels",
-                        channel = %name,
-                        "voice: true without an assembled media edge — reply_voice is not mounted"
-                    );
-                }
-            }
-            channels.register(name.clone(), Arc::clone(&adapter));
-            adapters.push(adapter);
-        }
         // extension channels ride the same registry + consumer spawn
         // (ADR-100): the kernel keeps admission, dedupe, receipts, outbox and
         // routing — only the transport lives out of tree. A channel that opted
@@ -2422,7 +2378,6 @@ impl Plugin for SuperAgentPlugin {
             subscriptions,
             mock_channels: self.mock_channels,
             github_channels: self.github_channels,
-            imessage_channels: self.imessage_channels,
             adapters,
             media: self.media_edge,
             worker_gate: self.worker_gate,

@@ -48,9 +48,11 @@ use crate::recall::{RecallPort, RecallPortError};
 
 /// The channel types the answer surface may be mounted on (§14d X7):
 /// the text-first adapters whose inbound payload carries one plain-text
-/// message. Phase 3a's closed set — a channel type not listed here
-/// refuses the configuration rather than silently answering nothing.
-pub const ANSWER_CHANNEL_TYPES: [&str; 2] = ["imessage", "mock-im"];
+/// message. Phase 3a's closed set for in-tree types — a channel type not
+/// listed here refuses the configuration rather than silently answering
+/// nothing, unless the extension host declares the type answer-capable
+/// through `ChannelContribution::answer_types` (ADR-103).
+pub const ANSWER_CHANNEL_TYPES: [&str; 1] = ["mock-im"];
 
 /// The command code length: 30 bits of the derivation below. Short
 /// enough to retype on a phone keyboard, long enough that a *random*

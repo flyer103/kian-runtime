@@ -93,7 +93,7 @@ graph TB
         U([Developer / SRE])
         CLI([kian CLI])
         SDK([kian-sdk client])
-        IM([IM / Lark])
+        IM([IM: Lark · WeChat · iMessage])
         GH([GitHub webhook])
     end
     subgraph Server["kian serve (control plane + execution)"]
@@ -168,9 +168,11 @@ Out-of-tree capabilities live in a separate workspace: a capability crate depend
 contributes to it before the tool slot is built — installs it
 ([ADR-098](../design/decisions/ADR-098-extension-host-composition-root.md)). The first such
 workspace is `kian-ext`, which hosts the client-side web tools through `extensions: web:` and the
-Feishu/Lark and WeChat channel transports plus the WeChat QR login through `ExtensionHost::channels`
+Feishu/Lark, WeChat and iMessage channel transports plus the WeChat QR login and the iMessage
+preflight through `ExtensionHost::channels`
 ([ADR-101](../design/decisions/ADR-101-lark-transport-out-of-tree.md),
-[ADR-102](../design/decisions/ADR-102-wechat-transport-out-of-tree.md)); the
+[ADR-102](../design/decisions/ADR-102-wechat-transport-out-of-tree.md),
+[ADR-103](../design/decisions/ADR-103-imessage-transport-out-of-tree.md)); the
 `kian` binary mounts none of them.
 
 An extension host can also contribute channel *transports*: a channel whose `type:` the kernel does

@@ -1,13 +1,15 @@
 # Runbook — iMessage channel (design + phase-1 contract)
 
-- **Status**: **phase 1a landed (2026-11-19); first live L3 run 2026-11-20.** The adapter, the
-  out-of-tree `kian-ext-imessage-bridge` crate (kian-ext workspace), the config key and
-  `kian imessage check` exist and are covered by L1/L2 tests
+- **Status**: **phase 1a landed (2026-11-19); first live L3 run 2026-11-20.** The adapter and the
+  bridge are both out of tree in the kian-ext workspace (`kian-ext-imessage`,
+  `kian-ext-imessage-bridge`), the config key is `superagent.channels.<name>.imessage`, and
+  `kian-ext-host imessage check` exists and is covered by L1/L2 tests
   ([design/CHANNEL-IMESSAGE.md](../design/CHANNEL-IMESSAGE.md),
   [ADR-042](../design/decisions/ADR-042-imessage-channel.md),
-  [ADR-099](../design/decisions/ADR-099-imessage-bridge-out-of-tree.md)); the Mac/iPhone legs were
-  executed on 2026-11-20 (§7 records what was verified and what remains).
-- **Scope**: how an iPhone iMessage reaches `kian serve`, the Mac-side bridge that makes it
+  [ADR-099](../design/decisions/ADR-099-imessage-bridge-out-of-tree.md),
+  [ADR-103](../design/decisions/ADR-103-imessage-transport-out-of-tree.md)); the Mac/iPhone legs
+  were executed on 2026-11-20 (§7 records what was verified and what remains).
+- **Scope**: how an iPhone iMessage reaches `kian-ext-host serve`, the Mac-side bridge that makes it
   possible, the three macOS grants, the transport, and the failure modes operators actually hit.
 - **Owner docs**: semantics and the bridge ABI live in
   [design/CHANNEL-IMESSAGE.md](../design/CHANNEL-IMESSAGE.md); the why in
@@ -19,9 +21,12 @@
 An iMessage from the iPhone is delivered by Apple to **a Mac signed into the bot's Apple ID**, where
 Messages.app stores it in `~/Library/Messages/chat.db`. A small daemon on that Mac
 (`kian-imessage-bridge`) reads the database (Full Disk Access), sends through Messages.app
-(Automation), and exposes three loopback-only HTTP routes. `kian serve` — on the Linux server —
+(Automation), and exposes three loopback-only HTTP routes. `kian-ext-host serve` — on the Linux server —
 holds a `type: imessage` channel that long-polls the bridge over an SSH remote-forward and posts
 replies back. The iPhone sees an ordinary iMessage conversation; kian sees an ordinary channel.
+The transport is out of tree ([ADR-103](../design/decisions/ADR-103-imessage-transport-out-of-tree.md)):
+`type: imessage` is extension-claimed, so the kernel binary alone refuses it and the server leg
+must run `kian-ext-host serve` from the kian-ext workspace.
 
 ```
 iPhone Messages ──iMessage──▶ Apple ──▶ Mac Messages.app ──▶ chat.db
@@ -30,7 +35,7 @@ iPhone Messages ──iMessage──▶ Apple ──▶ Mac Messages.app ──�
                                                              ▲            │
                                         ssh -R 7420 …        │            │ imsg send → AppleScript
                                                              │            ▼
-                                     kian serve (VPS) ── imessage adapter ──▶ Messages.app ──▶ iPhone
+                                     kian-ext-host serve (VPS) ── imessage adapter ──▶ Messages.app ──▶ iPhone
 ```
 
 **The Mac is the endpoint, not a convenience.** There is no iMessage API; no Mac means no channel
@@ -122,7 +127,7 @@ openssl rand -hex 32 > ~/.config/kian/imessage-bridge.token
 ```
 
 `watch.participants` is the **privacy filter**: only conversations with these handles are read from
-`chat.db`. It must equal (or be a superset of) the kian `topics` keys; `kian imessage check` diffs
+`chat.db`. It must equal (or be a superset of) the kian `topics` keys; `kian-ext-host imessage check` diffs
 them. Leaving it empty means *every conversation on the Mac* transits the bridge — do not do that
 on a personal account.
 
@@ -232,7 +237,7 @@ artifact reference instead of the audio.
 
 ```bash
 imsg status --json | jq .bridge     # {"ready": true} once the helper is up
-kian imessage check --config kian.yaml | grep voice
+kian-ext-host imessage check --config kian.yaml | grep voice
 ```
 
 kian never guesses: when the native call is unavailable it falls back to the attachment path and
@@ -240,7 +245,7 @@ the bridge response reports `voice_mode: "attachment"`. Disabling SIP on a machi
 control is not worth a blue bubble — the attachment path is a complete feature, not a degraded
 one.
 
-## 4. Set up `kian serve`
+## 4. Set up `kian-ext-host serve`
 ```yaml
 superagent:
   channels:
@@ -261,12 +266,15 @@ superagent:
 ```
 
 ```bash
+# in the kian-ext checkout, once:
+cargo build --release -p kian-ext-host
+
 export KIAN_IMESSAGE_BRIDGE_TOKEN=...          # the same secret as the Mac token_file
-kian imessage check --config kian.yaml         # read-only preflight: health + gates + allowlist diff
-kian serve --config kian.yaml
+kian-ext-host imessage check --config kian.yaml   # read-only preflight: health + gates + allowlist diff
+kian-ext-host serve --config kian.yaml
 ```
 
-`kian imessage check` (contract §7/§8) should print, and fail closed on: the resolved channel, the
+`kian-ext-host imessage check` (contract §7/§8) should print, and fail closed on: the resolved channel, the
 token presence, the bridge `protocol` (must be 1), `imsg.version`, `database.ready`,
 `watch.participants` vs `topics` diff, and the automation state. It never prints the token.
 With `voice: true` it also prints `configured`/`native`: `native: false` is a capability note,
@@ -312,13 +320,13 @@ media provider is not set up yet.
 | Sends fail `-1712` | Apple event timeout: a hidden permission prompt, or Messages.app wedged. Check the screen, restart Messages, retry. |
 | Inbound silent, `chat.db` row exists | The bridge is not reading it: `database.ready`, `watch.participants` (a filter mismatch is a silent drop), or the bridge was started before the grant (restart it). |
 | Inbound silent, **no new `chat.db` row** | Not a kian problem: Apple delivery never reached the Mac. `imsg chats --limit 5 --json`, then the `apsd`/`CommCenter`/`identityservicesd`/`imagent` kickstart above, then retry from the phone. |
-| `kian imessage check`: `database.ready:false` | Full Disk Access is stale (it goes stale after Homebrew/OS updates): toggle the entry off and on, relaunch the LaunchAgent. |
+| `kian-ext-host imessage check`: `database.ready:false` | Full Disk Access is stale (it goes stale after Homebrew/OS updates): toggle the entry off and on, relaunch the LaunchAgent. |
 | Bridge refuses startup: `imsg rpc preflight failed: imsg rpc error -32601: Method not found` | `imsg` is older than `0.14.0` — `brew upgrade imsg` (on Homebrew 5, `brew trust steipete/tap` first). The bridge's whole RPC surface (`status`/`messages.after`/typed dispositions) landed in 0.14.0; see contract §2.5. |
 | Bridge refuses startup: `-32603 … authorization denied` | Full Disk Access is not granted to **this binary path**. TCC attributes to the responsible process; grant `~/bin/kian-imessage-bridge` (its `imsg` child inherits it), then `launchctl kickstart -k`. |
 | 401 from the bridge | `KIAN_IMESSAGE_BRIDGE_TOKEN` ≠ the Mac `token_file` (rotated one side only). |
 | Bridge unreachable from the server | The `ssh -R` is down; check the tunnel process, then `/v1/health` on the Mac. |
 | Voice reply arrives as a file, not a voice bubble | `imsg launch` is not running (or SIP is enabled): check `bridge.ready` in `imsg status --json`, then `voice_mode` in the bridge log. The attachment path is the designed fallback (§3.5). |
-| `reply_voice` is not in the tool list | `voice: true` is missing on the channel, or the assembly has no media edge (`voice: true` without an assembled `media:` logs `reply_voice is not mounted` and keeps text). `kian imessage check` prints `voice.configured`. |
+| `reply_voice` is not in the tool list | `voice: true` is missing on the channel, or the assembly has no media edge (`voice: true` without an assembled `media:` logs `reply_voice is not mounted` and keeps text). `kian-ext-host imessage check` prints `voice.configured`. |
 | Startup refuses: `imessage.voice` is `true` but the config has no `media:` section | Add `media:` (with `artifacts:`) or set `voice: false`: a spoken reply needs a synthesizer and a store before the adapter can send bytes. |
 | `speech_synthesize` fails during a voice reply | The media provider answered an error; the delivery fails honestly (no empty send) and the outbox retries per policy. Check `media.base_url`/`api_key_env`, then the provider status. |
 | Duplicate replies after a timeout | The outbox retried an uncertain send across a bridge restart (contract §13.6). The bridge's `client_id` cache prevents the common case; a duplicate means the cache was lost. |
@@ -328,7 +336,7 @@ media provider is not set up yet.
 ## 7. L3 record (2026-11-20) and what remains
 
 **Verified** (macOS 27.2, dedicated bot Apple ID as the iMessage account with the Mac's iCloud left
-personal, `imsg 0.21.1`, bridge + tunnel as LaunchAgents, `kian serve` on the VPS):
+personal, `imsg 0.21.1`, bridge + tunnel as LaunchAgents, `kian-ext-host serve` on the VPS):
 
 - iPhone → kian: one `input/admitted` per message (`event_id` = the Apple `guid`,
   `untrusted: true`); the previous test messages were tail-replayed once on first start and then
@@ -337,10 +345,10 @@ personal, `imsg 0.21.1`, bridge + tunnel as LaunchAgents, `kian serve` on the VP
   took **6.4 s** (single sample, model turn included).
 - Full Disk Access on the **bridge binary path** covered its `imsg` child (tccd attributes to the
   responsible process); Automation was granted on the first send.
-- `kian imessage check` reported the bridge and failed closed without the token.
+- `kian-ext-host imessage check` reported the bridge and failed closed without the token.
 - A malformed reply target produced an honest `DeliveryFailed`, and the Router retried with the
   correct `{"handle": …}` shape — the error loop works without extra model-side machinery.
-- **Restart recovery**: restarting `kian serve` mid-turn closed the drain honestly and the next input
+- **Restart recovery**: restarting `kian-ext-host serve` mid-turn closed the drain honestly and the next input
   re-claimed the same session (`drain/claimed` → reply in 3.2 s); no re-arm, no lost work.
 - **Send idempotency**: posting the same `client_id` twice sent once and returned
   `deduplicated: true` on the second response.

@@ -318,6 +318,23 @@ fn claim_host_channels(
             )));
         }
     }
+    // ADR-103: an extension channel type may only carry the answer surface
+    // when its host declares the type answer-capable. The kernel knows its own
+    // types; everything else is the host's statement to make.
+    for name in &sa.confirm_answers.channels {
+        let Some(channel) = sa.channels.get(name) else {
+            // Config validation already rejects an undeclared answer channel.
+            continue;
+        };
+        let extension_type =
+            !crate::config::KNOWN_CHANNEL_TYPES.contains(&channel.channel_type.as_str());
+        if extension_type && !contribution.answer_types.contains(&channel.channel_type) {
+            return Err(ServeError::Assembly(format!(
+                "superagent.confirm_answers references channel `{name}` of extension type `{}`, but the extension host does not declare it answer-capable",
+                channel.channel_type
+            )));
+        }
+    }
     Ok(HostChannels {
         adapters: contribution.adapters,
         trusted: contribution.trusted,
@@ -901,12 +918,6 @@ impl Server {
             // validation caps them at one — the single receiver route
             // feeds exactly one).
             let mut github_channels = std::collections::BTreeMap::new();
-            // the imessage channels (config validation caps them at
-            // one — phase 1 is single-account). The bridge token is
-            // env-only at assembly: a configured channel without
-            // KIAN_IMESSAGE_BRIDGE_TOKEN refuses startup (the token
-            // never lives in kian.yaml — CHANNEL-IMESSAGE §7).
-            let mut imessage_channels = std::collections::BTreeMap::new();
             // the channels that opted into outbound voice (ADR-067): each
             // is registered behind the voice edge and mounts `reply_voice`
             // — the set stays empty unless a channel says `voice: true`.
@@ -954,30 +965,6 @@ impl Server {
                             runtime,
                             Arc::new(kian_superagent::SystemTurnClock),
                         )));
-                    }
-                    "imessage" => {
-                        let section = channel.imessage.as_ref().ok_or_else(|| {
-                            ServeError::Config(crate::config::ConfigError::Invalid(format!(
-                                "superagent.channels `{name}` (type imessage) requires an `imessage:` section"
-                            )))
-                        })?;
-                        // Fail-closed on the env-only bridge token (the
-                        // error names the variable); the token is never
-                        // logged and never in kian.yaml.
-                        let runtime = section
-                            .to_runtime(
-                                name,
-                                env_credential(kian_superagent::IMESSAGE_BRIDGE_TOKEN_ENV),
-                            )
-                            .map_err(ServeError::Config)?;
-                        let adapter = kian_superagent::ImessageChannel::new(name.clone(), runtime)
-                            .map_err(|e| {
-                                ServeError::Assembly(format!("imessage channel `{name}`: {e}"))
-                            })?;
-                        if section.voice {
-                            voice_channels.insert(name.clone());
-                        }
-                        imessage_channels.insert(name.clone(), Arc::new(adapter));
                     }
                     // Extension types are claimed by the host at assembly
                     // (ADR-100); config validation already refused a known
@@ -1145,7 +1132,6 @@ impl Server {
                 },
                 mock_channels,
                 github_channels,
-                imessage_channels,
                 external_channels: host_channels.adapters,
                 timer_channels,
                 watchdog,

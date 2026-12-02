@@ -16,9 +16,12 @@
 #   DEEPSEEK_API_KEY            the model slot's key
 #   KIAN_IMESSAGE_BRIDGE_TOKEN  the same secret as the bridge's token_file
 #
+# The iMessage transport is out of tree (ADR-103): run this config with
+# `kian-ext-host serve` from the kian-ext workspace, not `kian serve`.
+#
 # Replace the placeholder handle in `superagent.channels.phone.imessage`
 # with the owner's, and keep the bridge's `watch.participants` a superset
-# of it (`kian imessage check` diffs the two).
+# of it (`kian-ext-host imessage check` diffs the two).
 #
 # See README.md next to this file.
 

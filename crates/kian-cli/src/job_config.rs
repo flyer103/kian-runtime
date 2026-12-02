@@ -529,21 +529,12 @@ fn is_deliver_target(target: &Value) -> bool {
     }
 }
 
-fn validate_channel_target(channel: &ChannelConfig, target: &Value) -> Result<(), String> {
-    match channel.channel_type.as_str() {
-        kian_superagent::IMESSAGE_CHANNEL_TYPE => nonempty_string_field(target, "handle")
-            .map(|_| ())
-            .ok_or_else(|| "imessage requires {\"handle\": \"<recipient>\"}".to_string()),
-        _ if is_deliver_target(target) => Ok(()),
-        _ => Err("target must be a non-empty object or string".to_string()),
+fn validate_channel_target(_channel: &ChannelConfig, target: &Value) -> Result<(), String> {
+    if is_deliver_target(target) {
+        Ok(())
+    } else {
+        Err("target must be a non-empty object or string".to_string())
     }
-}
-
-fn nonempty_string_field<'a>(target: &'a Value, key: &str) -> Option<&'a str> {
-    target
-        .get(key)
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
 }
 
 /// The config-context half of V16: every deliver target must resolve through
@@ -2126,14 +2117,27 @@ alerts:
 "#;
         assert!(error_text(resolve_typed(unknown_channel)).contains("(V31)"));
 
-        let typed_target = r#"
+        // the imessage transport is out of tree (ADR-103): its target
+        // shape is no longer a kernel-side typed check, so a generic
+        // non-empty object passes config-context validation. The
+        // transport's own handle validation still applies at send time.
+        let extension_target = r#"
 jobs:
   - id: digest
     plan: [{id: fetch, prompt: gather}]
 alerts:
   - {id: failed, on_failure_of: digest, channel: imessage, target: {user_id: user-1}}
 "#;
-        let text = error_text(resolve_typed(typed_target));
+        assert!(resolve_typed(extension_target).is_ok());
+
+        let empty_target = r#"
+jobs:
+  - id: digest
+    plan: [{id: fetch, prompt: gather}]
+alerts:
+  - {id: failed, on_failure_of: digest, channel: imessage, target: {}}
+"#;
+        let text = error_text(resolve_typed(empty_target));
         assert!(text.contains("target is invalid for channel"), "{text}");
         assert!(text.contains("(V31)"), "{text}");
     }
