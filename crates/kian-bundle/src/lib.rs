@@ -11,6 +11,7 @@ pub mod cron;
 mod harness;
 pub mod job_cli;
 pub mod job_policy;
+pub mod job_runtime;
 pub mod self_evidence;
 pub mod self_verify;
 

@@ -31,3 +31,5 @@ tracing.workspace = true
 
 [dev-dependencies]
 serde_yaml.workspace = true
+kian-testkit = { path = "../kian-testkit" }
+kian-loop.workspace = true

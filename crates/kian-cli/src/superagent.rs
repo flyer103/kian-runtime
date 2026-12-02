@@ -49,6 +49,7 @@ use kian_loop::evidence::EvidenceGateConfig;
 use kian_loop::react::ReActLoop;
 use kian_orchestrator::{DrainCtx, Engine, WakeOutcome};
 use kian_store::EventStore;
+use kian_superagent::directory::{MemberView, WorkerDirectoryError, WorkerDirectoryPort};
 use kian_superagent::{
     AdmitReceipt, InboxWriteError, InboxWriter, LineagePlan, MockChannel, PassthroughRegistry,
     PortFor, RouterDriver, RouterInbox, RouterMetrics, RouterProfile, StreamPort, StreamPortError,
@@ -1530,7 +1531,7 @@ impl LoopDriver for SuperAgentDriver {
                     .map(|marker| marker.plan_digest);
                 return match job {
                     Some(side) => side.drive(ctx).boxed(),
-                    None => crate::job_runtime::unmounted_run(ctx, digest),
+                    None => unmounted_run(ctx, digest),
                 };
             }
             if session == router {
@@ -4180,4 +4181,58 @@ mod assignee_selection_tests {
             InboxWriteError::SessionTerminal { session }
         );
     }
+}
+/// A deployment with no worker catalogue: every placement refuses with
+/// `no_capable_worker` — never a guessed worker, never a silent local
+/// fallback (JOB-MODEL §9.2).
+pub struct EmptyDirectory;
+
+impl WorkerDirectoryPort for EmptyDirectory {
+    fn known_ids(&self) -> BoxFuture<'static, Result<Vec<String>, WorkerDirectoryError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn members(&self) -> BoxFuture<'static, Result<Vec<MemberView>, WorkerDirectoryError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn member(
+        &self,
+        _id: &str,
+    ) -> BoxFuture<'static, Result<Option<MemberView>, WorkerDirectoryError>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+/// The stream a run gets when the conductor is not mounted in this process
+/// (a bundle without job deps, or a test server).
+///
+/// It records the honest failure and then settles the run: a run whose steps
+/// were never dispatched must not look like a run that succeeded, and it must
+/// not fall back onto a plain agent loop over the marker payload either.
+pub fn unmounted_run(
+    ctx: DrainCtx,
+    plan_digest: Option<String>,
+) -> BoxStream<'static, LoopOutcome> {
+    futures::stream::once(async move {
+        let payload = kian_superagent::job::status::run_verdict_payload(
+            None,
+            kian_superagent::job::outcome::RunOutcome::Failed,
+            plan_digest.as_deref().unwrap_or(""),
+            &[],
+            None,
+            Some("effect_unknown"),
+        );
+        if let Err(error) = ctx.append(EventKind::EvidenceVerdict, payload).await {
+            tracing::warn!(
+                session = %ctx.session().0,
+                %error,
+                "job run: cannot record the unmounted verdict"
+            );
+        }
+        LoopOutcome::SoftFailed {
+            reason: "job runs are not mounted in this process".to_string(),
+        }
+    })
+    .boxed()
 }

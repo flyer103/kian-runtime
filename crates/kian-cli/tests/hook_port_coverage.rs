@@ -220,7 +220,7 @@ const PRODUCER_FILES: &[ProducerFile] = &[
         // (JOB-MODEL §8.7, ADR-091) without the child consulting `admit/pre`.
         // Both are internal producers, so they bypass `admit/pre` by the
         // §3.4.3 matrix.
-        file: "kian-cli/src/job_runtime.rs",
+        file: "kian-bundle/src/job_runtime.rs",
         admits: 2,
     },
     ProducerFile {

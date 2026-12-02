@@ -2,9 +2,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
+use kian_bundle::job_runtime::JobTriggerAssembly;
 use kian_cli::config::ChannelConfig;
 use kian_cli::job_config::JobsSection;
-use kian_cli::job_runtime::JobTriggerAssembly;
 use kian_core::events::{Event, EventKind, SCHEMA_VERSION};
 use kian_core::model::{Epoch, InputRow, SessionId};
 use kian_core::seams::ChannelEvent;

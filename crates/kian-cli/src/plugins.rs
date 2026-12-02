@@ -952,7 +952,7 @@ impl SuperAgentPlugin {
                     .map(|workers| workers.offline_after_ms)
                     .unwrap_or(30_000),
             ),
-            None => Arc::new(crate::job_runtime::EmptyDirectory),
+            None => Arc::new(crate::superagent::EmptyDirectory),
         };
         let job_wiring = self.job_policy.as_ref().map(|policy| {
             policy.wire(crate::bundle::JobWiringInput {

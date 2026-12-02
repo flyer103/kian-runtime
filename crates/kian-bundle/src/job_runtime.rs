@@ -21,13 +21,12 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 use futures::future::BoxFuture;
-use futures::stream::{BoxStream, StreamExt};
 use kian_core::events::{Event, EventKind};
 use kian_core::model::SessionId;
-use kian_core::seams::LoopOutcome;
 use kian_orchestrator::DrainCtx;
 use kian_store::EventStore;
 use kian_store::artifact::StoredJobTriggerCursorWrite;
+use kian_superagent::InboxWriter;
 use kian_superagent::WorkerStreamsPort;
 use kian_superagent::job::alert::AlertSpec;
 use kian_superagent::job::conduct::{
@@ -51,7 +50,6 @@ use kian_superagent::router::{
     JobPlanAdmissionRequest, JobPlanAdmissionStore, JobPlanContextCheck, JobPlanSource,
     admit_job_plan_with_trigger_ref,
 };
-use kian_superagent::{InboxWriter, MemberView, WorkerDirectoryError, WorkerDirectoryPort};
 use serde_json::Value;
 
 /// The server clock, adapted to the conductor's own clock trait.
@@ -204,7 +202,7 @@ impl RunLookupPort for StoreRunLookupPort {
 /// advisory wake — constraint 6).
 pub struct JobAlertPort {
     inbox: Arc<dyn InboxWriter>,
-    catalog: std::sync::OnceLock<Arc<crate::job_config::JobCatalog>>,
+    catalog: std::sync::OnceLock<Arc<kian_cli::job_config::JobCatalog>>,
 }
 
 impl JobAlertPort {
@@ -221,7 +219,7 @@ impl JobAlertPort {
     /// Installs the boot-resolved catalogue. Returns `false` when one was
     /// already installed (the first boot resolution wins; a reload never
     /// silently re-points a mounted port).
-    pub fn install(&self, catalog: Arc<crate::job_config::JobCatalog>) -> bool {
+    pub fn install(&self, catalog: Arc<kian_cli::job_config::JobCatalog>) -> bool {
         self.catalog.set(catalog).is_ok()
     }
 
@@ -721,13 +719,13 @@ impl TriggerCursorPort for StoreTriggerCursorPort {
 }
 
 struct CatalogJobTriggerRunPort {
-    catalog: OnceLock<Arc<crate::job_config::JobCatalog>>,
+    catalog: OnceLock<Arc<kian_cli::job_config::JobCatalog>>,
     store: Arc<dyn JobPlanAdmissionStore>,
     context_check: Arc<JobPlanContextCheck>,
 }
 
 impl CatalogJobTriggerRunPort {
-    fn install(&self, catalog: Arc<crate::job_config::JobCatalog>) -> bool {
+    fn install(&self, catalog: Arc<kian_cli::job_config::JobCatalog>) -> bool {
         self.catalog.set(catalog).is_ok()
     }
 }
@@ -808,17 +806,17 @@ impl JobTriggerAssembly {
     pub fn new(
         store: EventStore,
         wake: Arc<dyn InboxWriter>,
-        channels: BTreeMap<String, crate::config::ChannelConfig>,
+        channels: BTreeMap<String, kian_cli::config::ChannelConfig>,
     ) -> Arc<Self> {
         let run_port = Arc::new(CatalogJobTriggerRunPort {
             catalog: OnceLock::new(),
-            store: crate::job_config::StoreJobAdmission::new(
+            store: kian_cli::job_config::StoreJobAdmission::new(
                 store.clone(),
                 Some(Arc::new(move |session| {
                     let _ = wake.wake(session);
                 })),
             ),
-            context_check: crate::job_config::job_plan_context_check(channels),
+            context_check: kian_cli::job_config::job_plan_context_check(channels),
         });
         let coordinator = JobTriggerCoordinator::new(
             Arc::new(StoreParentVerdictPort {
@@ -839,7 +837,7 @@ impl JobTriggerAssembly {
         })
     }
 
-    pub fn install(&self, catalog: Arc<crate::job_config::JobCatalog>) -> bool {
+    pub fn install(&self, catalog: Arc<kian_cli::job_config::JobCatalog>) -> bool {
         let installed = self.run_port.install(Arc::clone(&catalog));
         let triggers: Vec<JobTrigger> = catalog.triggers().to_vec();
         installed && self.coordinator.install(triggers)
@@ -884,61 +882,6 @@ fn channel_ancestry(payload: &Value) -> Vec<String> {
     .find_map(|path| payload.pointer(path).and_then(Value::as_str))
     .map(|run| vec![run.to_string()])
     .unwrap_or_default()
-}
-
-/// A deployment with no worker catalogue: every placement refuses with
-/// `no_capable_worker` — never a guessed worker, never a silent local
-/// fallback (JOB-MODEL §9.2).
-pub struct EmptyDirectory;
-
-impl WorkerDirectoryPort for EmptyDirectory {
-    fn known_ids(&self) -> BoxFuture<'static, Result<Vec<String>, WorkerDirectoryError>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-
-    fn members(&self) -> BoxFuture<'static, Result<Vec<MemberView>, WorkerDirectoryError>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-
-    fn member(
-        &self,
-        _id: &str,
-    ) -> BoxFuture<'static, Result<Option<MemberView>, WorkerDirectoryError>> {
-        Box::pin(async { Ok(None) })
-    }
-}
-
-/// The stream a run gets when the conductor is not mounted in this process
-/// (a bundle without job deps, or a test server).
-///
-/// It records the honest failure and then settles the run: a run whose steps
-/// were never dispatched must not look like a run that succeeded, and it must
-/// not fall back onto a plain agent loop over the marker payload either.
-pub fn unmounted_run(
-    ctx: DrainCtx,
-    plan_digest: Option<String>,
-) -> BoxStream<'static, LoopOutcome> {
-    futures::stream::once(async move {
-        let payload = kian_superagent::job::status::run_verdict_payload(
-            None,
-            kian_superagent::job::outcome::RunOutcome::Failed,
-            plan_digest.as_deref().unwrap_or(""),
-            &[],
-            None,
-            Some("effect_unknown"),
-        );
-        if let Err(error) = ctx.append(EventKind::EvidenceVerdict, payload).await {
-            tracing::warn!(
-                session = %ctx.session().0,
-                %error,
-                "job run: cannot record the unmounted verdict"
-            );
-        }
-        LoopOutcome::SoftFailed {
-            reason: "job runs are not mounted in this process".to_string(),
-        }
-    })
-    .boxed()
 }
 
 /// The delivery port over the one mounted channel registry (§13.1): the
