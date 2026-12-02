@@ -534,9 +534,6 @@ fn validate_channel_target(channel: &ChannelConfig, target: &Value) -> Result<()
         kian_superagent::IMESSAGE_CHANNEL_TYPE => nonempty_string_field(target, "handle")
             .map(|_| ())
             .ok_or_else(|| "imessage requires {\"handle\": \"<recipient>\"}".to_string()),
-        kian_superagent::WECHAT_CHANNEL_TYPE => nonempty_string_field(target, "user_id")
-            .map(|_| ())
-            .ok_or_else(|| "wechat requires {\"user_id\": \"<recipient>\"}".to_string()),
         _ if is_deliver_target(target) => Ok(()),
         _ => Err("target must be a non-empty object or string".to_string()),
     }
@@ -1283,12 +1280,6 @@ imessage:
     bridge_url: http://127.0.0.1:7420
     topics:
       "+1": imessage
-wechat:
-  type: wechat
-  wechat:
-    credentials_file: ./wechat.json
-    topics:
-      user-1: wechat
 mail:
   type: timer
   timer:
@@ -2135,23 +2126,16 @@ alerts:
 "#;
         assert!(error_text(resolve_typed(unknown_channel)).contains("(V31)"));
 
-        for (channel, target) in [
-            ("imessage", "{user_id: user-1}"),
-            ("wechat", "{handle: \"+1\"}"),
-        ] {
-            let yaml = format!(
-                r#"
+        let typed_target = r#"
 jobs:
   - id: digest
-    plan: [{{id: fetch, prompt: gather}}]
+    plan: [{id: fetch, prompt: gather}]
 alerts:
-  - {{id: failed, on_failure_of: digest, channel: {channel}, target: {target}}}
-"#
-            );
-            let text = error_text(resolve_typed(&yaml));
-            assert!(text.contains("target is invalid for channel"), "{text}");
-            assert!(text.contains("(V31)"), "{text}");
-        }
+  - {id: failed, on_failure_of: digest, channel: imessage, target: {user_id: user-1}}
+"#;
+        let text = error_text(resolve_typed(typed_target));
+        assert!(text.contains("target is invalid for channel"), "{text}");
+        assert!(text.contains("(V31)"), "{text}");
     }
 
     #[test]

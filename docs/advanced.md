@@ -24,9 +24,9 @@
   default, postgres for replicas (`KIAN_PG_URL`).
 - **Super-agent bundle** — Router/Worker over Thread delegation, event subscriptions,
   evidence-gated completion, and channel output policies — all outside the core.
-- **Real channels and intake economics** — GitHub (webhook + poll), WeChat iLink
-  (best-effort long-poll, QR login) and iMessage through a Mac-side bridge — plus the out-of-tree
-  Lark transport — two-level admission
+- **Real channels and intake economics** — GitHub (webhook + poll) and iMessage through a
+  Mac-side bridge in tree, plus the out-of-tree WeChat iLink (best-effort long-poll, QR login) and
+  Lark transports installed by the extension host — two-level admission
   filtering, Inline/Spill shaping, Chain of Recall, and untrusted-input marking.
 - **Bundle policy layer** — speak-rules, delegation Mandate, bounded outbox retry, policy
   versioning/drift marking, and the `kian tickets` stage board.
@@ -155,7 +155,7 @@ superagent:
       type: wechat
       wechat:
         topics: { "oXXXX@im.wechat": "wechat" }     # sender → topic; also the allowlist
-        credentials_file: ./.state/wechat-credentials.json   # written by `kian wechat login`
+        credentials_file: ./.state/wechat-credentials.json   # written by `kian-ext-host wechat login`
     imessage:
       type: imessage
       imessage:
@@ -165,12 +165,20 @@ superagent:
         voice: false                                  # true = outbound voice replies (needs media: + artifacts:)
 ```
 
-`type: lark` is the one channel the kernel no longer ships: the Feishu/Lark transport lives in the
-`kian-ext` workspace and is claimed by its extension host, so the entry is assembled only when the
-server starts through `kian-ext-host serve` ([ADR-101](../design/decisions/ADR-101-lark-transport-out-of-tree.md));
+`type: lark` is one of the two channels the kernel no longer ships: the Feishu/Lark transport lives
+in the `kian-ext` workspace and is claimed by its extension host, so the entry is assembled only
+when the server starts through `kian-ext-host serve`
+([ADR-101](../design/decisions/ADR-101-lark-transport-out-of-tree.md));
 with the kernel binary alone the entry is inert and assembly refuses it. Credentials stay env-only
 (`KIAN_LARK_APP_ID` / `KIAN_LARK_APP_SECRET`, fail-closed), the channel is untrusted by default, and
 the kernel keeps admission, dedupe, receipts and the outbox.
+
+`type: wechat` is the other: the adapter and the QR login flow live in `kian-ext-wechat`, so the
+`wechat:` block above is opaque to the kernel and the entry is assembled only through
+`kian-ext-host serve`. The kernel keeps admission, dedupe, the `channel/delivered` receipt, the
+outbox and routing ([ADR-102](../design/decisions/ADR-102-wechat-transport-out-of-tree.md)); the
+login is `kian-ext-host wechat login` (the kernel binary has no `wechat` subcommand), and the
+credential file it writes is the same `0600` JSON file described below.
 
 `type: wechat` is **best-effort by contract**: one long-poll loop per channel over Tencent's
 reverse-documented iLink Bot API (~35 s server hold), text-only receive, and reply-only sends that
@@ -1452,7 +1460,10 @@ the host may not shadow a built-in type, and a contributed adapter must be decla
 `superagent.channels`. A contributed channel is untrusted unless the host lists it in `trusted`;
 listing it in `voice` wraps it behind the kernel's voice edge when a media edge is assembled.
 Delivery semantics do not change — same subscription consumer, same `channel/delivered` +
-`tool/result` receipts, same outbox redrive and routing.
+`tool/result` receipts, same outbox redrive and routing. The shipped transports are the worked
+examples: `kian-ext-lark` (env-only credentials) and `kian-ext-wechat`, whose QR login is exposed as
+`kian-ext-host wechat login` ([ADR-101](../design/decisions/ADR-101-lark-transport-out-of-tree.md),
+[ADR-102](../design/decisions/ADR-102-wechat-transport-out-of-tree.md)).
 
 ## Media tools and file ingest
 

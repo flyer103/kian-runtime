@@ -901,13 +901,6 @@ impl Server {
             // validation caps them at one — the single receiver route
             // feeds exactly one).
             let mut github_channels = std::collections::BTreeMap::new();
-            // the wechat iLink channels (config validation caps them
-            // at one — phase 1 is single-account). The credential file
-            // is loaded fail-closed here: a missing/unreadable/
-            // malformed file refuses startup naming
-            // `kian wechat login` (the token never lives in
-            // kian.yaml and never in an env var — ADR-018).
-            let mut wechat_channels = std::collections::BTreeMap::new();
             // the imessage channels (config validation caps them at
             // one — phase 1 is single-account). The bridge token is
             // env-only at assembly: a configured channel without
@@ -961,23 +954,6 @@ impl Server {
                             runtime,
                             Arc::new(kian_superagent::SystemTurnClock),
                         )));
-                    }
-                    "wechat" => {
-                        let section = channel.wechat.as_ref().ok_or_else(|| {
-                            ServeError::Config(crate::config::ConfigError::Invalid(format!(
-                                "superagent.channels `{name}` (type wechat) requires a `wechat:` section"
-                            )))
-                        })?;
-                        // Fail-closed on the credential file (the
-                        // error names `kian wechat login`); the
-                        // adapter adopts a re-issued token later by
-                        // watching the file's mtime — no restart.
-                        let runtime = section.to_runtime(name).map_err(ServeError::Config)?;
-                        let adapter = kian_superagent::WechatChannel::new(name.clone(), runtime)
-                            .map_err(|e| {
-                                ServeError::Assembly(format!("wechat channel `{name}`: {e}"))
-                            })?;
-                        wechat_channels.insert(name.clone(), Arc::new(adapter));
                     }
                     "imessage" => {
                         let section = channel.imessage.as_ref().ok_or_else(|| {
@@ -1169,7 +1145,6 @@ impl Server {
                 },
                 mock_channels,
                 github_channels,
-                wechat_channels,
                 imessage_channels,
                 external_channels: host_channels.adapters,
                 timer_channels,

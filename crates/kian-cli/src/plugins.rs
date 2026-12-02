@@ -727,13 +727,6 @@ pub struct SuperAgentPlugin {
     /// receiver hands verified deliveries to the single channel
     /// through the `WebhookPlane` implementation in `server.rs`.
     pub github_channels: BTreeMap<String, Arc<kian_superagent::GitHubChannel>>,
-    /// WeChat channels by configured name: the iLink long-poll
-    /// adapters built by the server over the credential file
-    /// (fail-closed at assembly), registered alongside the others.
-    /// Their receive driver self-starts with the subscription
-    /// consumers (`subscribe` starts it); nothing here knows WeChat
-    /// exists beyond the registry entry.
-    pub wechat_channels: BTreeMap<String, Arc<kian_superagent::WechatChannel>>,
     /// iMessage channels by configured name: the macOS-bridge adapters
     /// built by the server over the env-only bridge token (fail-closed
     /// at assembly). Their receive driver self-starts with the
@@ -829,9 +822,6 @@ impl SuperAgentPlugin {
         }
         for (name, github) in &self.github_channels {
             channels.register(name.clone(), Arc::clone(github) as Arc<dyn ChannelAdapter>);
-        }
-        for (name, wechat) in &self.wechat_channels {
-            channels.register(name.clone(), Arc::clone(wechat) as Arc<dyn ChannelAdapter>);
         }
         for (name, imessage) in &self.imessage_channels {
             channels.register(
@@ -1340,7 +1330,6 @@ impl Plugin for SuperAgentPlugin {
         let mut adapters = Vec::with_capacity(
             self.mock_channels.len()
                 + self.github_channels.len()
-                + self.wechat_channels.len()
                 + self.imessage_channels.len()
                 + self.external_channels.len()
                 + self.timer_channels.len(),
@@ -1356,14 +1345,6 @@ impl Plugin for SuperAgentPlugin {
         for (name, github) in &self.github_channels {
             channels.register(name.clone(), Arc::clone(github) as Arc<dyn ChannelAdapter>);
             adapters.push(Arc::clone(github) as Arc<dyn ChannelAdapter>);
-        }
-        // the wechat iLink adapter rides the same registry + consumer
-        // spawn; its receive half is its own long-poll loop (started
-        // by `subscribe` inside the consumer spawn — consumers first,
-        // so no polled event lands before a subscriber exists).
-        for (name, wechat) in &self.wechat_channels {
-            channels.register(name.clone(), Arc::clone(wechat) as Arc<dyn ChannelAdapter>);
-            adapters.push(Arc::clone(wechat) as Arc<dyn ChannelAdapter>);
         }
         // the imessage adapter rides the same registry + consumer
         // spawn; its receive half is its own bridge long-poll (started
@@ -2441,7 +2422,6 @@ impl Plugin for SuperAgentPlugin {
             subscriptions,
             mock_channels: self.mock_channels,
             github_channels: self.github_channels,
-            wechat_channels: self.wechat_channels,
             imessage_channels: self.imessage_channels,
             adapters,
             media: self.media_edge,
