@@ -451,8 +451,11 @@ let state = client.projection(&session).await?;
 
 ## Harness bridge (dsh)
 
-A harness can keep its interaction model while kian owns durability: `kian-dsh` drives a
-`dsh --profile sdk` child over stdio and maps its events onto existing kian kinds. Config-gated and
+A harness can keep its interaction model while kian owns durability: the out-of-tree
+`kian-ext-dsh` bridge (in the `kian-ext` workspace) drives a `dsh --profile sdk` child over stdio and
+maps its events onto existing kian kinds. The kernel compiles in no adapter, so a
+`superagent.harness.*` declaration is served by an extension host (the `kian-ext-host` binary or a
+comparable host); the in-tree `kian` binary refuses it at assembly ([ADR-122](../design/decisions/ADR-122-harness-bridges-out-of-tree.md)). Config-gated and
 default off.
 
 ```yaml
@@ -475,7 +478,9 @@ contract-v0 fixture peer. The live leg ran green on 2026-11-02 via
 ## Harness bridges (Claude Code / Codex)
 
 The same mount point runs Claude Code (`stream-json`) or Codex (`app-server`) as the worker
-template's inner loop; the harness keeps its tools, sandbox and model, kian keeps the session,
+template's inner loop; the adapters are out of tree (`kian-ext-claude`, `kian-ext-codex`) and are
+contributed by an extension host, so the in-tree `kian` binary refuses these declarations at
+assembly ([ADR-122](../design/decisions/ADR-122-harness-bridges-out-of-tree.md)). the harness keeps its tools, sandbox and model, kian keeps the session,
 control and audit. Default off; a deployment may declare several harnesses and select one per
 worker agent (`superagent.worker.harness` / `superagent.roster[].harness`) — a bridged agent owns
 its tools (no `tools:`, no `exec_worker`), and a config with no selection keeps the legacy

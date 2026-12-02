@@ -278,9 +278,9 @@ Default CI needs none of these — every gated suite **skips with a log line, ne
 | Env var | Used by | Absent behavior |
 |---------|---------|-----------------|
 | `KIAN_PG_URL` | postgres store/exec suites and the multi-replica e2e | skip with a log line |
-| `KIAN_DSH_BIN` | the dsh live smoke; default command source for a configured dsh harness | smoke skips; a mounted harness without a command refuses to start |
-| `KIAN_CLAUDE_BIN` | the Claude Code live smoke; default command source for a configured `harness.claude` | smoke skips; a mounted harness without a command refuses to start |
-| `KIAN_CODEX_BIN` | the Codex live smoke; default command source for a configured `harness.codex` | smoke skips; a mounted harness without a command refuses to start |
+| `KIAN_DSH_BIN` | the out-of-tree dsh bridge's live smoke (`kian-ext`); default command source for a configured dsh harness | smoke skips; a mounted harness without a command refuses to start |
+| `KIAN_CLAUDE_BIN` | the out-of-tree Claude Code adapter's live smoke (`kian-ext`); default command source for a configured `harness.claude` | smoke skips; a mounted harness without a command refuses to start |
+| `KIAN_CODEX_BIN` | the out-of-tree Codex adapter's live smoke (`kian-ext`); default command source for a configured `harness.codex` | smoke skips; a mounted harness without a command refuses to start |
 | `KIAN_GITHUB_TOKEN` | github channel send and poll reads | `send: true` refuses to start; public polls run tokenless |
 | `KIAN_GITHUB_WEBHOOK_SECRET` | webhook HMAC verification | a github webhook channel refuses to start |
 | `KIAN_LARK_APP_ID` / `KIAN_LARK_APP_SECRET` / `KIAN_LARK_CHAT_ID` / `KIAN_LARK_POLL_CHAT` | the out-of-tree lark transport (`kian-ext` host) and its live smoke | skip |

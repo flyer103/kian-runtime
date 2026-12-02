@@ -2,7 +2,8 @@
 //! crate (ADR-113).
 //!
 //! The kernel used to inline this: the Router/Worker agent construction, the
-//! channel registry, the harness mounts, the capture hub, the webhook contract
+//! channel registry, the harness mounts contributed by the extension host, the
+//! webhook contract
 //! and the cron/job catalog lowering. It now runs inside the composition root
 //! that links this crate, while the kernel keeps every durable semantic (the
 //! engine, the inbox install, the tickers, the start ordering).
@@ -50,7 +51,7 @@ pub async fn assemble(
         store,
         artifact_store,
         media_edge,
-        hooks,
+        hooks: _,
         channels,
         redactor,
         plugins,
@@ -402,21 +403,7 @@ pub async fn assemble(
         );
     }
 
-    let mut capture_hub: Option<std::sync::Arc<crate::capture::CaptureHub>> = None;
-    if let Some(settings) = sa.harness.capture_settings() {
-        capture_hub = Some(
-            crate::capture::CaptureHub::start(settings)
-                .await
-                .map_err(ServeError::Assembly)?,
-        );
-    }
-    let harness_mounts = assemble_harness_mounts(
-        sa,
-        capture_hub.as_ref(),
-        hooks,
-        harness_markers.clone(),
-        harnesses,
-    )?;
+    let harness_mounts = assemble_harness_mounts(sa, harness_markers.clone(), harnesses)?;
     plugins.register(SuperAgentPlugin {
         router_enabled: !sa.router.is_disabled(),
         router_binding: Arc::clone(&router_binding),

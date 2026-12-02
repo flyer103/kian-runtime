@@ -940,6 +940,30 @@ async fn a_host_harness_mount_assembles_through_the_bundle() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_declared_harness_without_a_host_driver_is_refused() {
+    force_no_proxy();
+    let dir = temp_dir("ext-host-harness-missing");
+    let (provider_base, _mock) = spawn_mock_provider(0).await;
+    let path = write_harness_config(&dir, &provider_base, true);
+    let config = ServeConfig::load(&path).expect("config loads");
+    let err = match kian_testkit::assemble(config).await {
+        Ok(_) => panic!("a declared harness with no host driver must be refused"),
+        Err(err) => err,
+    };
+    let ServeError::Assembly(message) = err else {
+        panic!("expected an assembly refusal, got {err:?}");
+    };
+    assert!(
+        message.contains("superagent.harness.claude"),
+        "the refusal must name the declared harness: {message}"
+    );
+    assert!(
+        message.contains("contributes no harness driver"),
+        "the refusal must name the missing contribution: {message}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_host_harness_mount_must_be_declared() {
     force_no_proxy();
     let dir = temp_dir("ext-host-harness-undeclared");

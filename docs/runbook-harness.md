@@ -4,19 +4,21 @@ What phase 1 proves in default CI, what is **not yet verified**, and the exact c
 the live legs. The contract lives in [HARNESS-BRIDGE](../design/HARNESS-BRIDGE.md) and
 [ADR-043](../design/decisions/ADR-043-multi-harness-bridge.md); this file is operational only.
 
+The adapters and their suites live in the `kian-ext` workspace (ADR-122): `kian-ext-harness`, `kian-ext-claude`, `kian-ext-codex`, hosted by `kian-ext-host`. Commands and paths below run from a `kian-ext` checkout; the kernel compiles in no adapter and refuses a `superagent.harness.*` declaration with no host driver.
+
 ## Status
 
 | Leg | Status | Evidence |
 |---|---|---|
-| Claude Code mapping + driver | **fixture-proven, default CI** | `crates/kian-claude/tests/driver_bridge.rs` (scripted `stream-json` child: turn → kinds, deny/allow provenance, mid-turn death → soft failure) + `crates/kian-claude/src/mapping.rs` unit tests |
-| Codex mapping + driver | **fixture-proven, default CI** | `crates/kian-codex/tests/driver_bridge.rs` (scripted `app-server` child: initialize/thread/turn, approval request → decline, crash) + `crates/kian-codex/src/codec.rs` unit tests |
+| Claude Code mapping + driver | **fixture-proven, default CI** | `kian-ext-claude/tests/driver_bridge.rs` (scripted `stream-json` child: turn → kinds, deny/allow provenance, mid-turn death → soft failure) + `kian-ext-claude/src/mapping.rs` unit tests |
+| Codex mapping + driver | **fixture-proven, default CI** | `kian-ext-codex/tests/driver_bridge.rs` (scripted `app-server` child: initialize/thread/turn, approval request → decline, crash) + `kian-ext-codex/src/codec.rs` unit tests |
 | Config / mount | **default CI** | `crates/kian-cli/src/config.rs` tests: mount resolution, defaults, one-harness rule, worker-surface exclusion, `ask` and bypass-flag refusals |
 | Durable bridge marker | **default CI (L1)** | `crates/kian-orchestrator` `create_session_with` (payload written once, idempotent) + `crates/kian-superagent/tests/spawn_session_creation.rs` (create → admit → wake ordering, failed create admits nothing) + config `bridge_marker()` derivation |
-| Request capture | **default CI (unit/integration)** | `crates/kian-cli/src/capture.rs` (record-before-forward, response passthrough, oversize/unknown-session fail-closed, never forwarded) + `kian-claude/tests/driver_bridge.rs` (captured attempts append `step/request` before the assistant event, non-JSON is an honest soft failure) |
+| Request capture | **default CI (unit/integration)** | `kian-ext-host/src/capture.rs` (record-before-forward, response passthrough, oversize/unknown-session fail-closed, never forwarded) + `kian-ext-claude/tests/driver_bridge.rs` (captured attempts append `step/request` before the assistant event, non-JSON is an honest soft failure) |
 | Mounted `kian serve` e2e | **default CI** | `crates/kian-bin/tests/harness_bridge.rs`: real `kian serve`, worker template over the scripted Claude peer — mapped turn, no `step/request`, honest end. (Includes a kill -9 mid-turn takeover: the restarted server ends the session `failed`, never `completed`, with no re-run.) |
-| Claude Code live | **positive, 2026-11-21** — `claude 2.1.318` via the shell's Claude-compatible provider; reply `pong`, `TurnEnd(final_answer)` | `KIAN_CLAUDE_BIN=… cargo test -p kian-claude --test live -- --nocapture`: observed `InputAdmitted → TurnStart → AssistantMessage("pong") → TurnEnd(final_answer)` (the earlier not-logged-in run recorded an honest `TurnEnd(error)`) |
+| Claude Code live | **positive, 2026-11-21** — `claude 2.1.318` via the shell's Claude-compatible provider; reply `pong`, `TurnEnd(final_answer)` | `KIAN_CLAUDE_BIN=… cargo test -p kian-ext-claude --test live -- --nocapture`: observed `InputAdmitted → TurnStart → AssistantMessage("pong") → TurnEnd(final_answer)` (the earlier not-logged-in run recorded an honest `TurnEnd(error)`) |
 | Claude capture + resume live | **positive, 2026-11-21** — exact `step/request` body through the loopback proxy (122 KB) and the resumed drain answered `pong` from the same conversation (2 captured requests) | `KIAN_CLAUDE_BIN=… KIAN_CLAUDE_LIVE_CAPTURE=1 NO_PROXY=127.0.0.1,localhost cargo test -p kian-cli --test live_claude_capture_resume -- --nocapture`; the run used the shell's `ANTHROPIC_BASE_URL`/`ANTHROPIC_AUTH_TOKEN` |
-| Codex live | **positive, 2026-11-20** — `codex-cli 0.166.0`, one real turn, reply `pong`, `Settled` | `KIAN_CODEX_BIN=… cargo test -p kian-codex --test live -- --nocapture`: observed `InputAdmitted → TurnStart → AssistantMessage("pong") → TurnEnd(final_answer)` |
+| Codex live | **positive, 2026-11-20** — `codex-cli 0.166.0`, one real turn, reply `pong`, `Settled` | `KIAN_CODEX_BIN=… cargo test -p kian-ext-codex --test live -- --nocapture`: observed `InputAdmitted → TurnStart → AssistantMessage("pong") → TurnEnd(final_answer)` |
 | Claude live tool approvals | **positive, 2026-11-21** — the harness asked kian via `can_use_tool`; allow ran the tool with `permission.evaluated:"allow"`, deny produced an honest error result and no execution | `KIAN_CLAUDE_BIN=… KIAN_CLAUDE_LIVE_APPROVALS=1 … cargo test -p kian-cli --test live_claude_approvals -- --nocapture` |
 | Claude durable ask live experiment | **honest fallback observed** — confirm → nudge → the fresh resumed conversation re-issued a similar-but-not-identical call, so kian asked again and closed the pending call with `confirmed call was not re-issued` (ADR-050 live findings) | same suite, `live_claude_durable_ask_reissue_experiment` |
 | Codex capture + resume live | **positive, 2026-11-21** — exact `step/request` bodies through the loopback proxy (80 KB, `class exact`) and the resumed drain answered `pong` from the same conversation (3 captured requests) | `KIAN_CODEX_BIN=… KIAN_CODEX_LIVE_CAPTURE=1 NO_PROXY=127.0.0.1,localhost cargo test -p kian-cli --test live_capture_resume -- --nocapture`; the run used the configured `deepseek` provider (`deepseek-flash`, responses wire API) |
@@ -58,8 +60,8 @@ upstream `codex-rs/app-server/README.md`):
 Both live suites ship and skip cleanly when the env var is absent:
 
 ```bash
-KIAN_CLAUDE_BIN="$(command -v claude)" cargo test -p kian-claude --test live -- --nocapture
-KIAN_CODEX_BIN="$(command -v codex)"   cargo test -p kian-codex   --test live -- --nocapture
+KIAN_CLAUDE_BIN="$(command -v claude)" cargo test -p kian-ext-claude --test live -- --nocapture
+KIAN_CODEX_BIN="$(command -v codex)"   cargo test -p kian-ext-codex   --test live -- --nocapture
 KIAN_CLAUDE_BIN="$(command -v claude)" KIAN_CLAUDE_LIVE_CAPTURE=1 NO_PROXY=127.0.0.1,localhost \
   cargo test -p kian-cli --test live_claude_capture_resume -- --nocapture
 KIAN_CODEX_BIN="$(command -v codex)" KIAN_CODEX_LIVE_CAPTURE=1 NO_PROXY=127.0.0.1,localhost \

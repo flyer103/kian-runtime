@@ -103,7 +103,6 @@ pub mod binding;
 pub mod bootstrap;
 pub mod delivery;
 pub mod directory;
-pub mod dsh;
 pub mod github;
 pub mod inbox;
 pub mod intake;
@@ -138,10 +137,6 @@ pub use audit::{
 pub use binding::ResidentBinding;
 pub use bootstrap::SessionBootstrap;
 pub use directory::{MemberState, MemberView, WorkerDirectoryError, WorkerDirectoryPort};
-pub use dsh::{
-    BRIDGE_CONTRACT_VERSION, ContractError, ControlFrame, DshEvent, DshMapper, MapCtx, Mapped,
-    PeerFrame, PeerSession, SUPPORTED_LOGICAL_FORMAT, control_line, parse_peer_frame,
-};
 pub use github::{
     API_VERSION, DEFAULT_API_BASE as GITHUB_DEFAULT_API_BASE, GITHUB_CHANNEL_TYPE, GitHubChannel,
     GitHubConfig, GitHubError, POLL_SINCE_FIELD, PollConfig, PollKind,

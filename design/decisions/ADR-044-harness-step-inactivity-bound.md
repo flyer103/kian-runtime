@@ -8,16 +8,16 @@
   ([HARNESS-BRIDGE](../HARNESS-BRIDGE.md), [ADR-043](ADR-043-multi-harness-bridge.md)).
 
   - While a harness turn is open the shared skeleton awaits the child's next event with no
-    deadline ([driver.rs](../../crates/kian-harness/src/driver.rs) `live.session.next().await`,
+    deadline (`kian-ext-harness/src/driver.rs` `live.session.next().await`,
     line 421); the adapters' `next()` blocks on the child's stdout
-    ([kian-claude/session.rs](../../crates/kian-claude/src/session.rs) line 90,
-    [kian-codex/session.rs](../../crates/kian-codex/src/session.rs) line 161).
+    (`kian-ext-claude/src/session.rs` line 90,
+    `kian-ext-codex/src/session.rs` line 161).
   - The dsh driver has the same shape, and its comment records the assumption this ADR retires:
     "While a step is open the peer will speak (the provider call is in flight — **unbounded, like
-    the built-in loop's model call**)" ([kian-dsh/driver.rs](../../crates/kian-dsh/src/driver.rs)
+    the built-in loop's model call**)" (`kian-ext-dsh/src/driver.rs`
     lines 606-616).
   - Control writes to the child are unbounded too: `send`/`answer` await the child's stdin
-    ([driver.rs](../../crates/kian-harness/src/driver.rs) lines 357, 521, 568).
+    (`kian-ext-harness/src/driver.rs` lines 357, 521, 568).
   - [HARNESS-BRIDGE](../HARNESS-BRIDGE.md) §4.5 bounds the *startup* handshake (default 10 s), the
     *step count* (`max_steps`, default 32) and the *idle-boundary* re-check
     (`IDLE_INPUT_RECHECK`, 50 ms); it does not bound an open step, and §10's phase list does not

@@ -43,8 +43,8 @@ pub trait SettleCtl: Send + Sync {
 
 /// The seven port methods at their nine call sites (§4's table; the
 /// `tool_post` method's second, dsh site goes through a crate-local port
-/// in `kian-dsh` and never through this trait). Shapes are plain serde
-/// structs; injected as `Arc<dyn HookPorts>` into `kian-loop` and
+/// in the out-of-tree dsh bridge and never through this trait). Shapes are
+/// plain serde structs; injected as `Arc<dyn HookPorts>` into `kian-loop` and
 /// `Arc<HookBus>` into the bundle (K3).
 pub trait HookPorts: Send + Sync {
     fn admit(&self, draft: &AdmitDraft) -> BoxFuture<'static, AdmitVerdict>;

@@ -13,10 +13,6 @@ members = [
     "crates/kian-superagent",
     "crates/kian-sdk",
     "crates/kian-abi",
-    "crates/kian-dsh",
-    "crates/kian-harness",
-    "crates/kian-claude",
-    "crates/kian-codex",
     "crates/kian-cron",
     "crates/kian-cli",
     "crates/kian-bundle",
@@ -87,11 +83,6 @@ kian-plugin = { version = "0.5.0", path = "crates/kian-plugin" }
 kian-superagent = { version = "0.5.0", path = "crates/kian-superagent" }
 # Wire-only SDK: its own pinned version, never a kian dependency inside.
 kian-sdk = { version = "0.5.0", path = "crates/kian-sdk" }
-# the dsh bridge — depends on kian-core only (narrow waist).
-kian-dsh = { version = "0.5.0", path = "crates/kian-dsh" }
-kian-harness = { version = "0.5.0", path = "crates/kian-harness" }
-kian-claude = { version = "0.5.0", path = "crates/kian-claude" }
-kian-codex = { version = "0.5.0", path = "crates/kian-codex" }
 # the cron scheduling core (CRON-MODEL §2, §5) — pure: no I/O, no clock.
 kian-cron = { version = "0.5.0", path = "crates/kian-cron" }
 # the client-side media tools bundle (ADR-061): OCR / ASR / TTS as

@@ -10227,10 +10227,7 @@ schedules:
         let default = mount("    claude:\n      command: /usr/bin/true\n")
             .expect("mount resolves")
             .expect("claude mount");
-        assert_eq!(
-            default.step_timeout_ms,
-            kian_harness::driver::DEFAULT_STEP_TIMEOUT_MS
-        );
+        assert_eq!(default.step_timeout_ms, DEFAULT_STEP_TIMEOUT_MS);
         assert_eq!(default.step_timeout_ms, 1_800_000, "30 min default");
 
         let explicit =

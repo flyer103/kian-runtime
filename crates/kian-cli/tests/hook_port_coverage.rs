@@ -5,8 +5,8 @@
 //! no longer matches and this test fails naming the row. This is the
 //! coverage half of the P2 acceptance — the behavioral half lives in
 //! `kian-loop`'s integration tests (rows b–f), `kian-superagent`'s
-//! worker/subscription tests (rows a, e) and `kian-dsh`'s bridge test
-//! (row d″).
+//! worker/subscription tests (rows a, e). Row d″ (the dsh tool/post
+//! site) lives in the out-of-tree dsh bridge and is pinned there.
 
 use std::path::{Path, PathBuf};
 
@@ -71,12 +71,6 @@ const SITES: &[Site] = &[
         markers: &["hooks.tool_post(&view).await"],
     },
     Site {
-        row: "(d\")",
-        port: "tool/post, dsh — crate-local port, post-append branch",
-        file: "kian-dsh/src/driver.rs",
-        markers: &["port.tool_post(", "crate::toolpost::ToolPostView"],
-    },
-    Site {
         row: "(e)",
         port: "settle/pre, WorkerLoopDriver before LoopOutcome::Settled",
         file: "kian-superagent/src/worker.rs",
@@ -99,8 +93,8 @@ const SITES: &[Site] = &[
 fn every_spec_4_call_site_is_wired() {
     assert_eq!(
         SITES.len(),
-        9,
-        "PLUGIN-SPEC §4 is seven ports at nine call sites"
+        8,
+        "PLUGIN-SPEC §4 has eight in-tree call sites; the dsh tool/post site is out of tree"
     );
     let mut missing = Vec::new();
     for site in SITES {

@@ -3,7 +3,7 @@
 The ecosystem half of the kian dsh bridge. `dsh-v0-peer.mjs` is a
 Node ESM script (node: builtins only, no npm dependencies, executable) that
 adapts the stock `dsh --profile sdk` JSON-RPC 2.0 server onto kian's frozen
-bridge contract v0 (ADR-010). The kian side (`crates/kian-dsh`) is the frozen
+bridge contract v0 (ADR-010). The kian side (`kian-ext-dsh`) is the frozen
 contract; this peer adapts **to** it.
 
 ```
@@ -20,7 +20,7 @@ source <(grep '^DEEPSEEK_API_KEY=' ~/.hermes/.env | sed 's/^/export /')   # expo
 NO_PROXY=127.0.0.1,localhost \
 KIAN_DSH_BIN="$PWD/contrib/dsh-v0-peer/dsh-v0-peer.mjs" KIAN_DSH_PEER=1 \
 DSH_PEER_SESSION="kian-live-$(date +%s)" \
-cargo test -p kian-dsh --test live -- --nocapture
+cargo test -p kian-ext-dsh --test live -- --nocapture
 ```
 
 Requirements: `node` ≥ 18 (ESM + `node:` specifiers), `dsh` 0.2.1-rc.5 on
@@ -124,7 +124,7 @@ the peer's completion:
 ## Verified live (2026-11-02)
 
 `KIAN_DSH_BIN=$PWD/contrib/dsh-v0-peer/dsh-v0-peer.mjs KIAN_DSH_PEER=1
-cargo test -p kian-dsh --test live` — both live tests green against the
+cargo test -p kian-ext-dsh --test live` — both live tests green against the
 real DeepSeek model: outcome `TurnDone → Settled`, appended chain
 `[TurnStart, InputAdmitted, StepRequest, AssistantMessage, TurnEnd]`, model
 reply "pong". See docs/runbook-dsh.md for the current status.
