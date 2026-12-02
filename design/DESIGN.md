@@ -2283,6 +2283,8 @@ byte changes.
 
 **The engine runs one erased driver.** Assembly still resolves a concrete driver (the built-in loop, the bundle router, the memory router or a host-contributed one) — the memory merge reads that concrete enum before wrapping — but the engine is handed a single `kian_orchestrator::SharedDriver`, a wrapper over `Arc<dyn LoopDriver<Ctx = DrainCtx>>` ([ADR-108](decisions/ADR-108-object-safe-engine-driver.md)). The kernel engine handles therefore name no bundle driver type, so the bundle assembly can leave the kernel while the engine keeps the same signature; `LoopDriver` stays the core contract seam and only the engine-side handle is erased.
 
+**The kernel holds a bundle handle, not a bundle type.** The assembled bundle (the `superagent:` section runtime) is stored as `Arc<dyn BundleRuntime>`: a metrics fragment, the mock-channel names and injection, the GitHub webhook hand-off, plus an `as_any` hatch for a caller that owns the concrete type ([ADR-109](decisions/ADR-109-bundle-runtime-handle.md)). Assembly erases the runtime once; the kernel never names it, so an out-of-tree host can hand back a runtime the kernel did not construct.
+
 **Extension-contributed channels.** A host can also contribute channel *transports*:
 `ExtensionHost::channels` returns a `ChannelContribution` — named `ChannelAdapter`s, the subset it
 declares trusted, and the subset that opts into voice

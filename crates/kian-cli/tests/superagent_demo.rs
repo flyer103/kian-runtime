@@ -26,6 +26,7 @@ use std::time::Duration;
 use common::{ScriptedResponse, force_no_proxy, spawn_scripted_provider, temp_dir};
 use kian_cli::commands::{import_jsonl, run_export};
 use kian_cli::server::Server;
+use kian_cli::superagent::SuperAgentRuntime;
 use kian_core::events::{EndReason, Event, EventKind};
 use kian_core::model::SessionId;
 use kian_store::EventStore;
@@ -33,6 +34,17 @@ use kian_superagent::DEFAULT_MAX_WORDS;
 use kian_superagent::delegation_pairs;
 
 const ROUTER_SESSION: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+
+/// The in-tree bundle runtime behind the kernel erased handle: the tests
+/// own the concrete type, the kernel never names it (ADR-109).
+fn superagent_runtime(server: &Server) -> &SuperAgentRuntime {
+    server
+        .bundle_runtime()
+        .expect("superagent runtime assembled")
+        .as_any()
+        .downcast_ref::<SuperAgentRuntime>()
+        .expect("the in-tree superagent runtime")
+}
 
 const WORK_TASK: &str = "Summarize the changelog and verify the build";
 
@@ -624,10 +636,7 @@ async fn superagent_configured_reply_budget_is_enforced() {
     );
     assert_eq!(delivered.bytes["truncated"], serde_json::json!(true));
 
-    let runtime = run
-        .server
-        .superagent_runtime()
-        .expect("superagent runtime assembled");
+    let runtime = superagent_runtime(&run.server);
     let mock = runtime.mock_channel("mock-im").expect("mock-im channel");
     let deliveries = mock.deliveries();
     let im = deliveries
@@ -684,10 +693,7 @@ async fn superagent_reply_within_word_limit() {
 
     // The mock channel actually received the budget in words, cut at the
     // limit.
-    let runtime = run
-        .server
-        .superagent_runtime()
-        .expect("superagent runtime assembled");
+    let runtime = superagent_runtime(&run.server);
     let mock = runtime.mock_channel("mock-im").expect("mock-im channel");
     let deliveries = mock.deliveries();
     let im = deliveries
@@ -731,10 +737,7 @@ async fn superagent_details_request_reply_is_delivered_whole() {
     assert_eq!(delivered.bytes["truncated"], serde_json::json!(false));
     assert_eq!(delivered.bytes["detail"], serde_json::json!(true));
 
-    let runtime = run
-        .server
-        .superagent_runtime()
-        .expect("superagent runtime assembled");
+    let runtime = superagent_runtime(&run.server);
     let mock = runtime.mock_channel("mock-im").expect("mock-im channel");
     let deliveries = mock.deliveries();
     let im = deliveries
@@ -783,10 +786,7 @@ async fn superagent_structured_delivery() {
 
     // The structured payload reached the channel with every required
     // section and the requested target.
-    let runtime = run
-        .server
-        .superagent_runtime()
-        .expect("superagent runtime assembled");
+    let runtime = superagent_runtime(&run.server);
     let mock = runtime.mock_channel("mock-im").expect("mock-im channel");
     let deliveries = mock.deliveries();
     let structured = deliveries
@@ -1231,9 +1231,7 @@ async fn superagent_gate_failed_worker_never_reaches_delivered_done_reply() {
         0,
         "a gate-failed worker must never reach a delivered reply"
     );
-    let runtime = server
-        .superagent_runtime()
-        .expect("superagent runtime assembled");
+    let runtime = superagent_runtime(&server);
     let mock = runtime.mock_channel("mock-im").expect("mock-im channel");
     assert!(
         mock.deliveries().is_empty(),

@@ -3007,6 +3007,47 @@ pub fn clone_gate(gate: &EvidenceGateConfig) -> EvidenceGateConfig {
 // tests/superagent_serve.rs over the real engine)
 // ---------------------------------------------------------------------------
 
+impl crate::bundle::BundleRuntime for SuperAgentRuntime {
+    fn metrics_fragment<'a>(&'a self, store: &'a EventStore) -> BoxFuture<'a, serde_json::Value> {
+        Box::pin(self.metrics_report(store))
+    }
+
+    fn mock_channels(&self) -> Vec<String> {
+        self.channels.keys().cloned().collect()
+    }
+
+    fn inject_mock(
+        &self,
+        channel: &str,
+        topic: Option<&str>,
+        payload: serde_json::Value,
+    ) -> Option<crate::bundle::InjectedMock> {
+        let mock = self.mock_channel(channel)?;
+        let event = mock.inject(topic, payload);
+        Some(crate::bundle::InjectedMock {
+            event_id: event.event_id.clone(),
+            channel: channel.to_string(),
+            topic: topic.map(str::to_string),
+        })
+    }
+
+    fn ingest_github(
+        &self,
+        event_type: &str,
+        delivery_id: &str,
+        body: &serde_json::Value,
+    ) -> Result<usize, String> {
+        let Some(channel) = self.github_channels.values().next() else {
+            return Err("github webhook delivered but no github channel is configured".into());
+        };
+        Ok(channel.ingest_delivery(event_type, delivery_id, body))
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

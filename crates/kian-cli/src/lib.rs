@@ -57,6 +57,7 @@ pub mod api;
 pub mod archive;
 pub mod artifacts;
 pub mod async_bridge;
+pub mod bundle;
 pub mod cache_metrics;
 #[doc(hidden)]
 pub mod capture;

@@ -33,6 +33,7 @@ use crate::api::{
     BudgetWireOutcome, ConfirmWireOutcome, ControlError, ControlPlane, EventStreamMetrics,
     JobStatusError, PendingView,
 };
+use crate::bundle::BundleRuntime;
 use crate::config::{DshHarnessConfig, ServeConfig};
 use crate::cron_engine::EngineTurn;
 use crate::memory::{MemoryAssembly, MemoryLoopDriver, render_transcript};
@@ -42,7 +43,7 @@ use crate::ops::{
 use crate::plugins::{
     LocalToolsPlugin, OpenAiCompatPlugin, ReActPlugin, RemoteExecPlugin, SuperAgentPlugin,
 };
-use crate::superagent::{JobOnlyServices, ServeLoopDriver, SuperAgentRuntime, SuperAgentServices};
+use crate::superagent::{JobOnlyServices, ServeLoopDriver, SuperAgentServices};
 use crate::webhook::{WebhookError, WebhookLimits, WebhookPlane};
 use crate::worker_release::ReleaseWorkerReceipt;
 
@@ -90,9 +91,11 @@ pub struct Server {
     /// [`Server::serve`]. `None` under sqlite (no transport — the
     /// in-process wake registry is the whole story).
     pg_pool: Option<sqlx::postgres::PgPool>,
-    /// The super-agent runtime (present iff the `superagent:` section
-    /// is configured): mock channels, metrics surfaces, watchdog.
-    superagent: Option<Arc<SuperAgentRuntime>>,
+    /// The assembled bundle runtime (present iff the `superagent:`
+    /// section is configured): mock channels, metrics surfaces, the
+    /// webhook hand-off. The kernel names no bundle type -
+    /// [`BundleRuntime`] is the only surface it keeps (ADR-109).
+    bundle: Option<Arc<dyn BundleRuntime>>,
     /// The assembled agent-memory plan (present iff a `memory:`
     /// section is configured): the scope, the caps and the shared
     /// dream driver the `memory_dream` ops method and the `memory`
@@ -1496,7 +1499,7 @@ impl Server {
             sse_poll_ms: config.sse.poll_interval_ms,
             recovery_tick_ms: config.drain.heartbeat_interval_ms,
             pg_pool: pg_pool.clone(),
-            superagent: None,
+            bundle: None,
             memory,
             session_bootstrap,
             webhook_secret,
@@ -1597,7 +1600,7 @@ impl Server {
             None => None,
         };
         let mut server = server;
-        server.superagent = superagent.map(Arc::new);
+        server.bundle = superagent.map(|runtime| Arc::new(runtime) as Arc<dyn BundleRuntime>);
 
         Ok(server)
     }
@@ -1612,12 +1615,14 @@ impl Server {
             .clone()
     }
 
-    /// The super-agent runtime handle (present iff a `superagent:`
+    /// The assembled bundle handle (present iff a `superagent:`
     /// section assembled this server). Embedders and the e2e tests
     /// reach the mock channels (delivery capture) through this — the
-    /// same handle the ops plane's `mock_channel_send` uses.
-    pub fn superagent_runtime(&self) -> Option<&Arc<SuperAgentRuntime>> {
-        self.superagent.as_ref()
+    /// same handle the ops plane's `mock_channel_send` uses. The trait
+    /// names no bundle type; [`BundleRuntime::as_any`] recovers the
+    /// concrete one for a caller that owns it.
+    pub fn bundle_runtime(&self) -> Option<&Arc<dyn BundleRuntime>> {
+        self.bundle.as_ref()
     }
 
     /// The HTTP router for this server. The control-plane handlers see
@@ -3010,37 +3015,32 @@ impl OpsPlane for Server {
         payload: serde_json::Value,
     ) -> BoxFuture<'_, Result<MockSendReceipt, OpsError>> {
         Box::pin(async move {
-            // Demo/ injection: one event onto a configured mock
-            // channel; the subscription engine does the rest. Only the
-            // superagent assembly carries channels — anything else is
-            // an honest error, never a silent no-op.
-            let runtime = self.superagent.as_ref().ok_or_else(|| {
+            // Demo injection: one event onto a configured mock channel;
+            // the subscription engine does the rest. Only an assembled
+            // bundle carries channels - anything else is an honest
+            // error, never a silent no-op.
+            let runtime = self.bundle.as_ref().ok_or_else(|| {
                 OpsError::Internal(
                     "mock_channel_send requires the superagent assembly \
                      (no `superagent:` section in kian.yaml)"
                         .into(),
                 )
             })?;
-            let mock = runtime.mock_channel(&channel).ok_or_else(|| {
-                OpsError::Internal(format!(
-                    "channel `{channel}` is not a configured mock channel (configured: {})",
-                    runtime
-                        .channels
-                        .keys()
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ))
-            })?;
-            let event = mock.inject(topic.as_deref(), payload);
+            let injected = runtime
+                .inject_mock(&channel, topic.as_deref(), payload)
+                .ok_or_else(|| {
+                    OpsError::Internal(format!(
+                        "channel `{channel}` is not a configured mock channel (configured: {})",
+                        runtime.mock_channels().join(", ")
+                    ))
+                })?;
             Ok(MockSendReceipt {
-                event_id: event.event_id.clone(),
-                channel,
-                topic,
+                event_id: injected.event_id,
+                channel: injected.channel,
+                topic: injected.topic,
             })
         })
     }
-
     fn memory_dream(
         &self,
         session: SessionId,
@@ -3297,17 +3297,14 @@ impl WebhookPlane for Server {
             // (started after the inbox rebuild) do the admitting. This
             // implementation only routes between the two — it touches
             // no execution surface itself.
-            let Some(runtime) = self.superagent.as_ref() else {
+            let Some(runtime) = self.bundle.as_ref() else {
                 return Err(WebhookError(
                     "github webhook delivered but the superagent assembly is not running".into(),
                 ));
             };
-            let Some(channel) = runtime.github_channels.values().next() else {
-                return Err(WebhookError(
-                    "github webhook delivered but no github channel is configured".into(),
-                ));
-            };
-            Ok(channel.ingest_delivery(&event_type, &delivery_id, &body))
+            runtime
+                .ingest_github(&event_type, &delivery_id, &body)
+                .map_err(WebhookError)
         })
     }
 }
@@ -3414,8 +3411,8 @@ async fn metrics_handler(
             Err(e) => serde_json::json!({"error": e.to_string()}),
         }
     };
-    let superagent = match &server.superagent {
-        Some(runtime) => runtime.metrics_report(&server.store).await,
+    let superagent = match &server.bundle {
+        Some(runtime) => runtime.metrics_fragment(&server.store).await,
         None => serde_json::Value::Null,
     };
     let jobs = job_metrics::report(&server.store).await;

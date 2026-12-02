@@ -88,7 +88,7 @@ async fn a_job_only_server_assembles_without_a_router_resident() {
         !server.startup_order().contains(&"router_bootstrapped"),
         "a Router-free deployment never bootstraps a Router"
     );
-    assert!(server.superagent_runtime().is_none());
+    assert!(server.bundle_runtime().is_none());
     let _ = std::fs::remove_dir_all(root);
 }
 

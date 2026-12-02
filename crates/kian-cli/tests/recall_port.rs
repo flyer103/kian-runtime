@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use common::{ScriptedResponse, force_no_proxy, spawn_scripted_provider, temp_dir, wait_for};
 use kian_cli::server::Server;
-use kian_cli::superagent::StoreRecall;
+use kian_cli::superagent::{StoreRecall, SuperAgentRuntime};
 use kian_core::events::{Event, EventKind, SCHEMA_VERSION};
 use kian_core::model::{Epoch, SessionId};
 use kian_store::{AppendGuard, EventStore};
@@ -29,6 +29,16 @@ use serde_json::json;
 use uuid::Uuid;
 
 const T0: u64 = 1_761_900_000_000;
+
+fn superagent_runtime(server: &Server) -> &SuperAgentRuntime {
+    server
+        .bundle_runtime()
+        .expect("superagent runtime")
+        .as_any()
+        .downcast_ref::<SuperAgentRuntime>()
+        .expect("the in-tree superagent runtime")
+}
+
 const ROUTER_SESSION: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
 /// `until_seq` meaning "everything" (the store clamps to its domain).
 const ALL: u64 = i64::MAX as u64;
@@ -492,10 +502,7 @@ async fn read_of_a_range_never_blocks_a_concurrent_drain() {
         "spill index rebuilds after the inbox rebuild, before consumers: {order:?}"
     );
 
-    let runtime = server
-        .superagent_runtime()
-        .expect("superagent runtime")
-        .clone();
+    let runtime = superagent_runtime(&server);
     let recall = Arc::clone(&runtime.recall);
     let router: SessionId = SessionId(ROUTER_SESSION.parse().expect("router uuid"));
 
