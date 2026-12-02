@@ -20,6 +20,7 @@ kian-harness.workspace = true
 kian-claude.workspace = true
 kian-codex.workspace = true
 kian-dsh.workspace = true
+kian-loop.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -32,4 +33,3 @@ tracing.workspace = true
 [dev-dependencies]
 serde_yaml.workspace = true
 kian-testkit = { path = "../kian-testkit" }
-kian-loop.workspace = true

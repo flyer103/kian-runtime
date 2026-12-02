@@ -14,6 +14,8 @@ pub mod job_policy;
 pub mod job_runtime;
 pub mod self_evidence;
 pub mod self_verify;
+pub mod selfdev_publish;
+pub mod selfdev_tool;
 
 use futures::future::BoxFuture;
 

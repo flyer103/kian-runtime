@@ -176,6 +176,16 @@ pub trait JobBundlePolicy: Send + Sync + 'static {
     /// Reconcile the trigger cursors once the inbox rebuild has settled and
     /// arm whatever polling that reconciliation gates.
     fn initialize<'a>(&'a self) -> BoxFuture<'a, Result<(), String>>;
+
+    /// The tool scope the policy adds to the worker loop (SELF-EVOLUTION-MODEL
+    /// A18): `None` keeps the loop's tool surface byte-identical. The kernel
+    /// only calls the hook; the scope and the tool it mounts are the bundle's.
+    fn tool_scope(
+        &self,
+        _worker_provider: Arc<dyn kian_core::seams::ToolProvider>,
+    ) -> Option<Arc<dyn kian_loop::react::ToolScope>> {
+        None
+    }
 }
 
 /// What the kernel lends a bundle after the engine exists (ADR-112).

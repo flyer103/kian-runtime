@@ -23,7 +23,7 @@ use kian_superagent::job::conduct::{
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 
-use crate::config::SelfdevPublishSection;
+use kian_cli::config::SelfdevPublishSection;
 
 /// How long the configured gate may run (§9.5).
 pub(crate) const GATE_TIMEOUT_MS: u64 = 60 * 60 * 1000;
@@ -225,7 +225,7 @@ async fn push_branch(
 ) -> Result<PushReceipt, PublishError> {
     let reference = format!("refs/heads/{branch}");
     let target = format!("HEAD:{reference}");
-    let mut command = tokio::process::Command::from(crate::git_command::git_command());
+    let mut command = tokio::process::Command::from(kian_cli::git_command::git_command());
     command
         .arg("-C")
         .arg(worktree)
@@ -399,7 +399,7 @@ fn strip_credential(command: &mut tokio::process::Command, strip: Option<&str>) 
 }
 
 async fn apply_patch(worktree: &Path, patch: &str, strip: Option<&str>) -> Result<(), String> {
-    let mut command = tokio::process::Command::from(crate::git_command::git_command());
+    let mut command = tokio::process::Command::from(kian_cli::git_command::git_command());
     command
         .arg("-C")
         .arg(worktree)
@@ -444,7 +444,7 @@ async fn commit_patch(
         .map(|(key, value)| format!("{key}: {value}"))
         .collect::<Vec<_>>()
         .join("\n");
-    let mut command = tokio::process::Command::from(crate::git_command::git_command());
+    let mut command = tokio::process::Command::from(kian_cli::git_command::git_command());
     if let Some((name, email)) = author {
         command.arg("-c").arg(format!("user.name={name}"));
         command.arg("-c").arg(format!("user.email={email}"));
@@ -520,7 +520,7 @@ async fn run_gate(
     Ok(GateReceipt {
         command: gate.to_string(),
         exit_code: output.status.code().unwrap_or(-1),
-        digest: crate::archive::sha256_hex(&bytes),
+        digest: kian_cli::archive::sha256_hex(&bytes),
         output_tail: tail_text(&bytes),
     })
 }
@@ -543,7 +543,7 @@ async fn git_output(
     args: &[&str],
     strip: Option<&str>,
 ) -> Result<std::process::Output, String> {
-    let mut command = tokio::process::Command::from(crate::git_command::git_command());
+    let mut command = tokio::process::Command::from(kian_cli::git_command::git_command());
     command
         .arg("-C")
         .arg(dir)
@@ -571,7 +571,7 @@ mod tests {
     use serde_json::json;
 
     fn git(dir: &Path, args: &[&str]) -> String {
-        let output = crate::git_command::git_command()
+        let output = kian_cli::git_command::git_command()
             .arg("-C")
             .arg(dir)
             .args(args)

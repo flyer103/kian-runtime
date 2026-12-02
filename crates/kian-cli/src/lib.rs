@@ -82,8 +82,6 @@ pub mod pricing;
 pub mod replay_fork;
 pub mod rotation;
 pub mod self_inspect;
-pub mod selfdev_publish;
-mod selfdev_tool;
 pub mod server;
 pub mod sidecars;
 pub mod superagent;

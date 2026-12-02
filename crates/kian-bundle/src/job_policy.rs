@@ -14,11 +14,11 @@ use crate::job_runtime::{
     JobAlertPort, JobChildCancelPort, JobClock, JobTriggerAssembly, StoreRunLookupPort,
     deliver_port, run_port_for_ctx,
 };
+use crate::selfdev_publish::GitPublishPort;
 use futures::future::BoxFuture;
 use kian_cli::bundle::{JobBundlePolicy, JobWiring, JobWiringInput};
 use kian_cli::config::{ChannelConfig, SelfdevPublishSection};
 use kian_cli::job_config::JobCatalog;
-use kian_cli::selfdev_publish::GitPublishPort;
 use kian_cli::superagent::{EmptyDirectory, EngineInbox, StoreWorkerStreams};
 use kian_orchestrator::SystemClock;
 use kian_store::{ArtifactStore, EventStore};
@@ -36,6 +36,7 @@ pub struct BundleJobPolicy {
     artifact_store: Option<Arc<ArtifactStore>>,
     alerts: Arc<JobAlertPort>,
     triggers: Arc<JobTriggerAssembly>,
+    selfdev: Option<SelfdevPublishSection>,
 }
 
 impl BundleJobPolicy {
@@ -44,14 +45,14 @@ impl BundleJobPolicy {
         store: EventStore,
         inbox: Arc<EngineInbox>,
         job_channels: BTreeMap<String, ChannelConfig>,
-        publish: Option<SelfdevPublishSection>,
+        publish_section: Option<SelfdevPublishSection>,
         artifact_store: Option<Arc<ArtifactStore>>,
     ) -> Self {
         let wake: Arc<dyn InboxWriter> = Arc::clone(&inbox) as Arc<dyn InboxWriter>;
         let alerts = JobAlertPort::new(Arc::clone(&wake));
         let triggers = JobTriggerAssembly::new(store.clone(), wake, job_channels);
-        let publish: Arc<dyn PublishPort> = match publish {
-            Some(section) => Arc::new(GitPublishPort::from_config(&section)),
+        let publish: Arc<dyn PublishPort> = match publish_section.as_ref() {
+            Some(section) => Arc::new(GitPublishPort::from_config(section)),
             None => Arc::new(UnconfiguredPublish),
         };
         Self {
@@ -61,6 +62,7 @@ impl BundleJobPolicy {
             artifact_store,
             alerts,
             triggers,
+            selfdev: publish_section,
         }
     }
 }
@@ -132,5 +134,17 @@ impl JobBundlePolicy for BundleJobPolicy {
             });
             Ok(())
         })
+    }
+
+    fn tool_scope(
+        &self,
+        worker_provider: Arc<dyn kian_core::seams::ToolProvider>,
+    ) -> Option<Arc<dyn kian_loop::react::ToolScope>> {
+        let section = self.selfdev.as_ref()?;
+        Some(Arc::new(crate::selfdev_tool::SelfdevToolScope::new(
+            worker_provider,
+            self.store.clone(),
+            section.clone(),
+        )))
     }
 }

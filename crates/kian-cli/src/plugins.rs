@@ -673,11 +673,6 @@ pub struct SuperAgentPlugin {
     /// slots/budgets source for the per-assignee sides, never the
     /// worker template). Empty when the roster is off.
     pub roster_agent_defs: BTreeMap<String, AgentDef>,
-    /// (SELF-EVOLUTION-MODEL §13 A18) the selfdev.publish section: the
-    /// repository a frozen publish replay writes into, its one gate command and
-    /// the commit author. None = no publish configured: a frozen publish step is
-    /// admitted and fails honestly without writing.
-    pub selfdev_publish: Option<crate::config::SelfdevPublishSection>,
     /// Drain tuning shared by all three loops.
     pub max_iterations: usize,
     /// The declarative recovery-policy table.
@@ -868,14 +863,12 @@ impl SuperAgentPlugin {
                 permissions: self.worker_permissions.clone(),
             },
         );
-        let worker_react = match &self.selfdev_publish {
-            Some(publish) => {
-                worker_react.with_tool_scope(Arc::new(crate::selfdev_tool::SelfdevToolScope::new(
-                    Arc::clone(&worker_provider),
-                    self.event_store.clone(),
-                    publish.clone(),
-                )))
-            }
+        let worker_react = match self
+            .job_policy
+            .as_ref()
+            .and_then(|policy| policy.tool_scope(Arc::clone(&worker_provider)))
+        {
+            Some(scope) => worker_react.with_tool_scope(scope),
             None => worker_react,
         };
         let worker_loop = Arc::new(worker_react);
@@ -1617,14 +1610,12 @@ impl Plugin for SuperAgentPlugin {
                 },
             ),
         };
-        let worker_react = match &self.selfdev_publish {
-            Some(publish) => {
-                worker_react.with_tool_scope(Arc::new(crate::selfdev_tool::SelfdevToolScope::new(
-                    Arc::clone(&worker_provider),
-                    self.event_store.clone(),
-                    publish.clone(),
-                )))
-            }
+        let worker_react = match self
+            .job_policy
+            .as_ref()
+            .and_then(|policy| policy.tool_scope(Arc::clone(&worker_provider)))
+        {
+            Some(scope) => worker_react.with_tool_scope(scope),
             None => worker_react,
         };
         let worker_loop = Arc::new(worker_react);

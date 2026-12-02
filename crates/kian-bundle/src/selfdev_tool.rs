@@ -18,9 +18,9 @@ use kian_superagent::job::status;
 use kian_superagent::worker::WorkerStreamsPort;
 use serde_json::{Value, json};
 
-use crate::config::SelfdevPublishSection;
 use crate::selfdev_publish::GitPublishPort;
-use crate::superagent::CombinedTools;
+use kian_cli::config::SelfdevPublishSection;
+use kian_cli::superagent::CombinedTools;
 
 /// The one tool a configured self-dev deployment adds to its worker loop.
 pub(crate) const PUBLISH_TOOL_NAME: &str = PUBLISH_AGENT_TOOL;
@@ -88,7 +88,7 @@ impl SelfdevToolScope {
         store: EventStore,
         publish: SelfdevPublishSection,
     ) -> Self {
-        let streams = crate::superagent::StoreWorkerStreams::new(store.clone());
+        let streams = kian_cli::superagent::StoreWorkerStreams::new(store.clone());
         Self {
             base,
             store,
@@ -408,7 +408,7 @@ mod tests {
         let store = EventStore::open(&db).await.expect("open store");
         let session = SessionId(uuid::Uuid::new_v4());
         let streams: Arc<dyn WorkerStreamsPort> =
-            crate::superagent::StoreWorkerStreams::new(store.clone());
+            kian_cli::superagent::StoreWorkerStreams::new(store.clone());
         let tool = PublishTool::new(store, streams, publish_config(&db), session);
 
         let result = tool
@@ -458,7 +458,7 @@ mod tests {
         )
         .await;
         let streams: Arc<dyn WorkerStreamsPort> =
-            crate::superagent::StoreWorkerStreams::new(store.clone());
+            kian_cli::superagent::StoreWorkerStreams::new(store.clone());
         let tool = PublishTool::new(store.clone(), streams, publish_config(&db), session);
 
         let blocked = tool.invoke(call("c1", json!({}))).await.expect("invoke");
