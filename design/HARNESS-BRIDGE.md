@@ -336,7 +336,7 @@ iteration,body}` through the fenced ctx, so the request event always precedes th
 (retries are attempts, not dropped sends); a body over `max_body_bytes`, a closed queue or a
 non-JSON body fails the turn (413/502, never forwarded) rather than sending unrecorded input. Auth
 headers are forwarded but never persisted; the proxy is loopback-only, per-session-token and
-pinned to one upstream. With `capture:` on the session class is `"exact"`; without it both the
+pinned to one upstream. The proxy itself is the reference bundle's (`kian_bundle::capture`, [ADR-120](decisions/ADR-120-bundle-owned-capture-and-tool-pre-port.md)); the kernel keeps the `capture:` grammar and the `request_bytes` classification. With `capture:` on the session class is `"exact"`; without it both the
 class and the bytes are unchanged.
 
 ## 6. Config grammar
@@ -432,7 +432,7 @@ problem is the reason phase 2 needs its own design, not a flag.
 | `kian-claude` | Claude Code adapter: spawn, stream-json codec, control requests, approval translation |
 | `kian-codex` | Codex adapter: spawn, JSON-RPC client, thread/turn lifecycle, approval translation |
 | `kian-cli` | config + assembly: the per-harness mounts (`HarnessMounts`: one shared driver per declared harness, a host-contributed driver taking precedence when the extension host supplies one, [ADR-119](decisions/ADR-119-harness-contribution-seam.md)), the per-agent inner-loop selection, the harness mount table as one map of erased `ExtensionLoopDriver` handles, `tool/post` ports, the per-spawn `session/created` marker |
-| `kian-bundle` | reference bundle: constructs the declared and host-contributed harness drivers, adapts the bridges' `BridgeCtx`/`DshCtx` ports onto `DrainAccess` and erases every driver behind `ExtensionLoopDriver` (`harness_ctx`), wires capture and the `tool/pre` port |
+| `kian-bundle` | reference bundle: constructs the declared and host-contributed harness drivers, adapts the bridges' `BridgeCtx`/`DshCtx` ports onto `DrainAccess` and erases every driver behind `ExtensionLoopDriver` (`harness_ctx`), and owns the request-capture proxy (`capture`) and the bridge `tool/pre` port (`harness_hooks`, [ADR-120](decisions/ADR-120-bundle-owned-capture-and-tool-pre-port.md)) |
 | `ExtensionHost::harnesses` | out-of-tree contribution of named harness drivers (`HarnessContribution`); the kernel keeps selection, validation and the durable marker, and the bundle mounts a contributed driver ahead of the in-tree adapter ([ADR-119](decisions/ADR-119-harness-contribution-seam.md)) |
 
 Assembly follows the existing dsh mount ([`plugins.rs`](../crates/kian-cli/src/plugins.rs) lines

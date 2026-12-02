@@ -60,14 +60,12 @@ pub mod async_bridge;
 pub mod bundle;
 pub mod cache_metrics;
 #[doc(hidden)]
-pub mod capture;
 pub mod client;
 pub mod commands;
 pub mod config;
 pub mod cost;
 pub mod defer;
 pub mod git_command;
-pub mod harness_hooks;
 pub mod host;
 pub mod job_config;
 

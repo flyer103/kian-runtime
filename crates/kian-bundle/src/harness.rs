@@ -24,7 +24,7 @@ pub(crate) fn env_credential(key: &str) -> Option<String> {
 
 pub(crate) fn assemble_harness_mounts(
     sa: &kian_cli::config::SuperAgentConfig,
-    capture_hub: Option<&Arc<kian_cli::capture::CaptureHub>>,
+    capture_hub: Option<&Arc<crate::capture::CaptureHub>>,
     hooks: &kian_plugin::hooks::HookBus,
     markers: kian_cli::superagent::BridgeMarkers,
     harnesses: Option<&kian_cli::host::HarnessContribution>,
@@ -84,7 +84,7 @@ pub(crate) fn assemble_harness_mounts(
             },
         )
         .with_tool_pre_port(
-            Arc::new(kian_cli::harness_hooks::BusToolPre::new(hooks.clone()))
+            Arc::new(crate::harness_hooks::BusToolPre::new(hooks.clone()))
                 as Arc<dyn kian_harness::ToolPrePort>,
         );
         if let Some(hub) = capture_hub {

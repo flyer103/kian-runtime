@@ -9,9 +9,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt;
+use kian_bundle::capture::CaptureHub;
 use kian_claude::ClaudeAdapter;
 use kian_claude::mapping::ClaudeConfig;
-use kian_cli::capture::CaptureHub;
 use kian_cli::config::CaptureSettings;
 use kian_core::events::{Event, EventKind};
 use kian_core::model::SessionId;

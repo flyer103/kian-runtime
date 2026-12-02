@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt;
-use kian_cli::capture::CaptureHub;
+use kian_bundle::capture::CaptureHub;
 use kian_cli::config::CaptureSettings;
 use kian_codex::CodexAdapter;
 use kian_codex::codec::CodexConfig;

@@ -402,10 +402,10 @@ pub async fn assemble(
         );
     }
 
-    let mut capture_hub: Option<std::sync::Arc<kian_cli::capture::CaptureHub>> = None;
+    let mut capture_hub: Option<std::sync::Arc<crate::capture::CaptureHub>> = None;
     if let Some(settings) = sa.harness.capture_settings() {
         capture_hub = Some(
-            kian_cli::capture::CaptureHub::start(settings)
+            crate::capture::CaptureHub::start(settings)
                 .await
                 .map_err(ServeError::Assembly)?,
         );

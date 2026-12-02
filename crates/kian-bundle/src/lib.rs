@@ -7,9 +7,11 @@
 //! the composition root links and hands to `Server::from_config_with`.
 
 pub mod assembly;
+pub mod capture;
 pub mod cron;
 mod harness;
 mod harness_ctx;
+mod harness_hooks;
 pub mod job_cli;
 pub mod job_policy;
 pub mod job_runtime;

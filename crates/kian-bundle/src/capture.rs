@@ -19,7 +19,7 @@ use kian_core::model::SessionId;
 use kian_harness::{CaptureSource, CaptureStream};
 use tokio::sync::mpsc;
 
-use crate::config::CaptureSettings;
+use kian_cli::config::CaptureSettings;
 
 /// The one capture listener per server.
 pub struct CaptureHub {
