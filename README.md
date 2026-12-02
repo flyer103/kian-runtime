@@ -92,7 +92,7 @@ Four ways in, fastest first. Each one ends at the same `kian.yaml`.
 
 ```bash
 # 1. cargo (Rust stable 1.85+; installs both binaries)
-cargo install kian-cli kiand
+cargo install kian-bin kiand
 
 # 2. container (no toolchain; state lives in the volume)
 docker run --rm -p 7433:7433 -e DEEPSEEK_API_KEY \
@@ -156,7 +156,7 @@ in the file). A malformed config never degrades into a running server.
 
 ```bash
 export DEEPSEEK_API_KEY=sk-...      # the variable named by api_key_env above
-kian serve --config kian.yaml       # or: cargo run -p kian-cli --bin kian -- serve --config kian.yaml
+kian serve --config kian.yaml       # or: cargo run -p kian-bin --bin kian -- serve --config kian.yaml
 ```
 
 The process stays in the foreground on `127.0.0.1:7433`. Prefix local commands with
@@ -241,7 +241,7 @@ The takeover rewrites no earlier event (the stream shows `drain/claimed` epoch 2
 request derived a byte-identical message prefix. The process died; the work did not. Safety came
 from the **epoch**, not from the lease: a partitioned-but-alive old holder would be fenced out the
 same way. The automated version of this run, with six kill points and repeated iterations, is
-`crates/kian-cli/tests/chaos_recovery.rs`.
+`crates/kian-bin/tests/chaos_recovery.rs`.
 
 The GIF at the top of this file is exactly this run, recorded from a real process.
 [`docs/assets/durable-execution.cast`](docs/assets/durable-execution.cast) replays it in a terminal

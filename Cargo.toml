@@ -19,6 +19,7 @@ members = [
     "crates/kian-codex",
     "crates/kian-cron",
     "crates/kian-cli",
+    "crates/kian-bin",
     "crates/kian-testkit",
     "crates/kiand",
 ]

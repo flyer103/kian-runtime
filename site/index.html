@@ -304,7 +304,7 @@ drain claims        2</code></pre>
         <p>The takeover rewrites no earlier event: the stream shows <code>drain/claimed</code> epoch 2, and the retried request derives a byte-identical prefix.</p>
       </article>
     </div>
-    <p class="footnote">Abridged output from the README walkthrough. The automated version runs six kill points across repeated iterations in <code>crates/kian-cli/tests/chaos_recovery.rs</code>.</p>
+    <p class="footnote">Abridged output from the README walkthrough. The automated version runs six kill points across repeated iterations in <code>crates/kian-bin/tests/chaos_recovery.rs</code>.</p>
   </section>
 
   <section id="quickstart" class="section wrap">
@@ -318,7 +318,7 @@ drain claims        2</code></pre>
       <li>
         <h3><span class="step-no">1</span>Install</h3>
         <pre tabindex="0"><code># with Rust (stable 1.85+)
-cargo install kian-cli kiand
+cargo install kian-bin kiand
 
 # or a prebuilt archive, no toolchain needed
 mkdir -p ~/.local/bin

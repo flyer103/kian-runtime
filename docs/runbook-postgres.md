@@ -48,13 +48,13 @@ dropdb --if-exists kian_e2e && createdb kian_e2e
 | `cargo test -p kian-cli --test postgres_multi_replica` | `KIAN_PG_URL` | the multi-replica run (below): two replicas, kill -9, takeover, no split brain. |
 
 Absent env → every one of them **skips with a `SKIP:` log line, never fails** (verify with
-`env -u KIAN_PG_URL cargo test -p kian-cli --tests`: the suites report `0 passed; 0 failed` with
+`env -u KIAN_PG_URL cargo test -p kian-cli -p kian-bin --tests`: the suites report `0 passed; 0 failed` with
 skip lines, and the rest of the tree stays green — that is the CI default).
 
 ## The multi-replica e2e and what it proves
 
 `multi_replica_two_replicas_kill9_takeover_no_split_brain`
-(`crates/kian-cli/tests/postgres_multi_replica.rs`) is crash recovery lifted to multi-process scale:
+(`crates/kian-bin/tests/postgres_multi_replica.rs`) is crash recovery lifted to multi-process scale:
 
 1. Two `kian serve` child processes (holders `replica-a` / `replica-b`) share ONE postgres
    database; a task is submitted and claimed by replica A.
@@ -81,7 +81,7 @@ KIAN_PG_URL=postgres://$(whoami)@localhost/kian_e2e NO_PROXY=127.0.0.1,localhost
 KIAN_PG_URL=postgres://$(whoami)@localhost/kian_e2e NO_PROXY=127.0.0.1,localhost \
   cargo test -p kian-orchestrator && \
 KIAN_PG_URL=postgres://$(whoami)@localhost/kian_e2e NO_PROXY=127.0.0.1,localhost \
-  cargo test -p kian-cli --tests
+  cargo test -p kian-cli -p kian-bin --tests
 ```
 
 `NO_PROXY=127.0.0.1,localhost` is required on macOS (the system proxy intercepts localhost).
@@ -89,7 +89,7 @@ Time the multi-replica leg alone (expected: seconds, bounded by the lease TTL):
 
 ```bash
 KIAN_PG_URL=postgres://$(whoami)@localhost/kian_e2e NO_PROXY=127.0.0.1,localhost \
-  time cargo test -p kian-cli --test postgres_multi_replica -- --nocapture
+  time cargo test -p kian-bin --test postgres_multi_replica -- --nocapture
 ```
 
 And the zero-credential default (nothing above runs; the tree stays green):

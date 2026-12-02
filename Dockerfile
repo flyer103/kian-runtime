@@ -16,7 +16,7 @@ WORKDIR /src
 ENV CARGO_INCREMENTAL=0
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-RUN cargo build --release --locked -p kian-cli -p kiand
+RUN cargo build --release --locked -p kian-bin -p kiand
 
 FROM debian:bookworm-slim
 RUN apt-get update \

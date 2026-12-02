@@ -151,7 +151,7 @@ suspect.
 Server (build on a Linux host with rustup, or on the box itself):
 
 ```bash
-cd <source> && cargo build --release -p kian-cli -p kiand
+cd <source> && cargo build --release -p kian-bin -p kiand
 install -m 0755 target/release/kian /opt/kian/bin/kian.new
 mv /opt/kian/bin/kian.new /opt/kian/bin/kian     # keep a kian.bak-<ts> beside it
 systemctl restart kian && systemctl is-active kian

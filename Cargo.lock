@@ -1117,6 +1117,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "kian-bin"
+version = "0.5.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "futures",
+ "kian-claude",
+ "kian-cli",
+ "kian-codex",
+ "kian-core",
+ "kian-exec",
+ "kian-harness",
+ "kian-llm",
+ "kian-loop",
+ "kian-orchestrator",
+ "kian-store",
+ "kian-superagent",
+ "kian-testkit",
+ "reqwest",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tokio",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "kian-claude"
 version = "0.5.0"
 dependencies = [

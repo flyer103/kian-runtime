@@ -71,7 +71,7 @@ The full bridge surface with the gate present:
 KIAN_DSH_BIN=/Users/you/.hermes/node/bin/dsh NO_PROXY=127.0.0.1,localhost \
   cargo test -p kian-dsh --tests && \
 KIAN_DSH_BIN=/Users/you/.hermes/node/bin/dsh NO_PROXY=127.0.0.1,localhost \
-  cargo test -p kian-cli --test dsh_bridge && \
+  cargo test -p kian-bin --test dsh_bridge && \
 KIAN_DSH_BIN=/Users/you/.hermes/node/bin/dsh NO_PROXY=127.0.0.1,localhost \
   cargo test -p kian-superagent --test dsh_conformance
 ```

@@ -73,7 +73,3 @@ criterion = { version = "0.5", features = ["async_tokio"] }
 [[bench]]
 name = "read_path"
 harness = false
-
-[[bin]]
-name = "kian"
-path = "src/main.rs"

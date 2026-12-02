@@ -108,7 +108,7 @@ endpoints:
 With the server running:
 
 ```bash
-cargo run -p kian-cli --bin kian -- mock-channel-send mock-im --text "deploy please"
+cargo run -p kian-bin --bin kian -- mock-channel-send mock-im --text "deploy please"
 curl -s localhost:7433/metrics | jq .superagent   # evidence / subscription / channel counters
 ```
 
@@ -128,7 +128,7 @@ superagent:
 ```
 
 ```bash
-cargo run -p kian-cli --bin kian -- agents   # list the delegation roster
+cargo run -p kian-bin --bin kian -- agents   # list the delegation roster
 ```
 
 ## Channels (GitHub, Lark, WeChat, iMessage)
