@@ -24,8 +24,9 @@
   default, postgres for replicas (`KIAN_PG_URL`).
 - **Super-agent bundle** — Router/Worker over Thread delegation, event subscriptions,
   evidence-gated completion, and channel output policies — all outside the core.
-- **Real channels and intake economics** — Lark IM, GitHub (webhook + poll), WeChat iLink
-  (best-effort long-poll, QR login) and iMessage through a Mac-side bridge, two-level admission
+- **Real channels and intake economics** — GitHub (webhook + poll), WeChat iLink
+  (best-effort long-poll, QR login) and iMessage through a Mac-side bridge — plus the out-of-tree
+  Lark transport — two-level admission
   filtering, Inline/Spill shaping, Chain of Recall, and untrusted-input marking.
 - **Bundle policy layer** — speak-rules, delegation Mandate, bounded outbox retry, policy
   versioning/drift marking, and the `kian tickets` stage board.
@@ -145,9 +146,9 @@ superagent:
         topics: { "flyer103/kian-runtime": "kian-repo" }   # owner/repo → topic; also the allowlist
         send: true                                  # reply half; requires KIAN_GITHUB_TOKEN
         webhook: { max_body_bytes: 1048576 }        # mounts POST /webhooks/github
-    lark-im:
+    lark-im:                                    # out of tree: claimed by the kian-ext host
       type: lark
-      lark:
+      lark:                                     # opaque to the kernel (ADR-100/101)
         topics: { "oc_xxxxxxxxxxxxxxxx": "team-im" }
         poll_interval_ms: 2000
     wechat:
@@ -163,6 +164,13 @@ superagent:
         attachments: metadata                         # metadata (default) | bytes (needs media:)
         voice: false                                  # true = outbound voice replies (needs media: + artifacts:)
 ```
+
+`type: lark` is the one channel the kernel no longer ships: the Feishu/Lark transport lives in the
+`kian-ext` workspace and is claimed by its extension host, so the entry is assembled only when the
+server starts through `kian-ext-host serve` ([ADR-101](../design/decisions/ADR-101-lark-transport-out-of-tree.md));
+with the kernel binary alone the entry is inert and assembly refuses it. Credentials stay env-only
+(`KIAN_LARK_APP_ID` / `KIAN_LARK_APP_SECRET`, fail-closed), the channel is untrusted by default, and
+the kernel keeps admission, dedupe, receipts and the outbox.
 
 `type: wechat` is **best-effort by contract**: one long-poll loop per channel over Tencent's
 reverse-documented iLink Bot API (~35 s server hold), text-only receive, and reply-only sends that
@@ -700,7 +708,7 @@ superagent:
       - id: night-audit
         expr: "30 3 * * 1-5"          # or an @alias: @daily, @weekly, ...
         tz: Europe/Berlin
-        target: { channel: lark, topic: ops }
+        target: { channel: lark, topic: ops }   # extension-contributed (ADR-101)
         prompt: "audit the repo and summarise drift"
         worktree: true                # detached per-firing git tree
     harness:                          # optional; default is `dsh --profile headless "<prompt>"`

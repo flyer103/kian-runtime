@@ -283,7 +283,7 @@ Default CI needs none of these — every gated suite **skips with a log line, ne
 | `KIAN_CODEX_BIN` | the Codex live smoke; default command source for a configured `harness.codex` | smoke skips; a mounted harness without a command refuses to start |
 | `KIAN_GITHUB_TOKEN` | github channel send and poll reads | `send: true` refuses to start; public polls run tokenless |
 | `KIAN_GITHUB_WEBHOOK_SECRET` | webhook HMAC verification | a github webhook channel refuses to start |
-| `KIAN_LARK_APP_ID` / `KIAN_LARK_APP_SECRET` / `KIAN_LARK_CHAT_ID` / `KIAN_LARK_POLL_CHAT` | lark channel and live smoke | skip |
+| `KIAN_LARK_APP_ID` / `KIAN_LARK_APP_SECRET` / `KIAN_LARK_CHAT_ID` / `KIAN_LARK_POLL_CHAT` | the out-of-tree lark transport (`kian-ext` host) and its live smoke | skip |
 | `KIAN_IMESSAGE_BRIDGE_TOKEN` | imessage channel (the same secret as the Mac bridge's `token_file`) | a configured `type: imessage` channel refuses to start |
 | `KIAN_API_KEY` | live-provider smoke | skip |
 

@@ -79,6 +79,15 @@ pub trait ExtensionHost: Send + Sync + 'static {
         let _ = config;
         Ok(ChannelContribution::default())
     }
+
+    /// Environment variable names the host's adapters read as secrets.
+    ///
+    /// They join the assembly's redactor known-value list, so a contributed
+    /// transport's credential never leaks through exec output. Returning an
+    /// empty vector keeps the kernel's own list byte-identical.
+    fn secret_env_names(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// The kernel's host: no extension tools.

@@ -2410,9 +2410,6 @@ pub struct SuperAgentServices {
     pub subscriptions: Arc<SubscriptionService>,
     /// Mock channels by configured name (injection surface).
     pub mock_channels: BTreeMap<String, Arc<MockChannel>>,
-    /// Lark channels by configured name — the real Feishu
-    /// adapters, registered alongside the mocks.
-    pub lark_channels: BTreeMap<String, Arc<kian_superagent::LarkChannel>>,
     /// GitHub channels by configured name — the webhook-fed
     /// adapters. The receiver plane (server.rs) hands verified
     /// deliveries to the single channel through this map.

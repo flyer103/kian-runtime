@@ -721,10 +721,6 @@ pub struct SuperAgentPlugin {
     pub confirm_answers: crate::superagent::ConfirmAnswerMount,
     /// Mock channels by configured name (v1's only adapter type).
     pub mock_channels: BTreeMap<String, Arc<MockChannel>>,
-    /// Lark channels by configured name: built by the server
-    /// from env-gated credentials, registered into the channel
-    /// registry and the subscription consumers exactly like mocks.
-    pub lark_channels: BTreeMap<String, Arc<kian_superagent::LarkChannel>>,
     /// GitHub channels by configured name: webhook-fed
     /// adapters built by the server (token env-only, fail-closed when
     /// send is configured), registered alongside the others. The
@@ -830,9 +826,6 @@ impl SuperAgentPlugin {
         let mut channels = kian_superagent::ChannelRegistry::new();
         for (name, mock) in &self.mock_channels {
             channels.register(name.clone(), Arc::clone(mock) as Arc<dyn ChannelAdapter>);
-        }
-        for (name, lark) in &self.lark_channels {
-            channels.register(name.clone(), Arc::clone(lark) as Arc<dyn ChannelAdapter>);
         }
         for (name, github) in &self.github_channels {
             channels.register(name.clone(), Arc::clone(github) as Arc<dyn ChannelAdapter>);
@@ -1346,7 +1339,6 @@ impl Plugin for SuperAgentPlugin {
         let mut channels = kian_superagent::ChannelRegistry::new();
         let mut adapters = Vec::with_capacity(
             self.mock_channels.len()
-                + self.lark_channels.len()
                 + self.github_channels.len()
                 + self.wechat_channels.len()
                 + self.imessage_channels.len()
@@ -1356,13 +1348,6 @@ impl Plugin for SuperAgentPlugin {
         for (name, mock) in &self.mock_channels {
             channels.register(name.clone(), Arc::clone(mock) as Arc<dyn ChannelAdapter>);
             adapters.push(Arc::clone(mock) as Arc<dyn ChannelAdapter>);
-        }
-        // real lark adapters ride the same registry + consumer
-        // spawn (the adapter is a plugin over the seam — nothing in
-        // the subscription engine knows Feishu exists).
-        for (name, lark) in &self.lark_channels {
-            channels.register(name.clone(), Arc::clone(lark) as Arc<dyn ChannelAdapter>);
-            adapters.push(Arc::clone(lark) as Arc<dyn ChannelAdapter>);
         }
         // the github adapter rides the same registry +
         // consumer spawn; its receive half is fed exclusively by the
@@ -2455,7 +2440,6 @@ impl Plugin for SuperAgentPlugin {
             profile,
             subscriptions,
             mock_channels: self.mock_channels,
-            lark_channels: self.lark_channels,
             github_channels: self.github_channels,
             wechat_channels: self.wechat_channels,
             imessage_channels: self.imessage_channels,

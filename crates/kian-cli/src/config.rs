@@ -2874,11 +2874,6 @@ pub struct SuperAgentWorkerConfig {
 pub struct ChannelConfig {
     #[serde(rename = "type")]
     pub channel_type: String,
-    /// The lark section — required when (and only when)
-    /// `type: lark` (fail-closed both directions, validated in
-    /// [`ServeConfig::parse`]).
-    #[serde(default)]
-    pub lark: Option<LarkChannelSection>,
     /// The timer section — required when (and only when)
     /// `type: timer` (fail-closed both directions, validated in
     /// [`ServeConfig::parse`]).
@@ -3283,72 +3278,6 @@ impl TimerChannelSection {
     }
 }
 
-/// The `superagent.channels.<name>.lark:` section. Credentials
-/// are deliberately absent: `app_id`/`app_secret` come from the
-/// environment (`KIAN_LARK_APP_ID`/`KIAN_LARK_APP_SECRET`) at assembly
-/// — tokens never live in `kian.yaml` (the secrets discipline).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LarkChannelSection {
-    /// Feishu open-apis base (overridable for private deployments).
-    #[serde(default = "default_lark_api_base")]
-    pub api_base: String,
-    /// Receive poll cadence, milliseconds (must be > 0).
-    #[serde(default = "default_lark_poll_ms")]
-    pub poll_interval_ms: u64,
-    /// chat id → routing topic. The keys are exactly the chats the
-    /// adapter polls; at least one entry is required (fail-closed).
-    pub topics: BTreeMap<String, String>,
-}
-
-fn default_lark_api_base() -> String {
-    kian_superagent::DEFAULT_API_BASE.to_string()
-}
-
-fn default_lark_poll_ms() -> u64 {
-    kian_superagent::DEFAULT_POLL_INTERVAL.as_millis() as u64
-}
-
-impl LarkChannelSection {
-    /// Converts to the bundle's runtime config, fail-closed on
-    /// credentials: absent or blank `KIAN_LARK_APP_ID`/`KIAN_LARK_APP_SECRET`
-    /// is a startup error naming the env vars — never a silent default
-    /// and never a config-file token.
-    pub fn to_runtime(
-        &self,
-        name: &str,
-        app_id: Option<String>,
-        app_secret: Option<String>,
-    ) -> Result<kian_superagent::LarkConfig, ConfigError> {
-        let missing = |what: &str| {
-            invalid(format!(
-                "superagent.channels `{name}` (type lark) requires {what} in the environment \
-                 (KIAN_LARK_APP_ID / KIAN_LARK_APP_SECRET) — lark credentials never live in \
-                 kian.yaml"
-            ))
-        };
-        let app_id = app_id
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| missing("KIAN_LARK_APP_ID"))?;
-        let app_secret = app_secret
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| missing("KIAN_LARK_APP_SECRET"))?;
-        let config = kian_superagent::LarkConfig {
-            app_id,
-            app_secret,
-            api_base: self.api_base.clone(),
-            topics: self.topics.clone(),
-            poll_interval: std::time::Duration::from_millis(self.poll_interval_ms),
-        };
-        config
-            .validate()
-            .map_err(|e| invalid(format!("superagent.channels `{name}` (type lark): {e}")))?;
-        Ok(config)
-    }
-}
-
 /// The `superagent.channels.<name>.wechat:` section
 /// (CHANNEL-WECHAT §7). Credentials are deliberately absent: the bot
 /// token is issued by the QR flow and lives only in the file at
@@ -3667,16 +3596,17 @@ impl SuperAgentConfig {
     }
 
     /// The runtime untrusted set (+ +): the configured
-    /// `untrusted_channels` list **plus every lark- and github-typed
-    /// channel** — real inbound text is attacker-controllable, so a
-    /// real channel is untrusted by default (listing it again is
+    /// `untrusted_channels` list **plus every github-, wechat- and
+    /// imessage-typed channel** — real inbound text is attacker-controllable,
+    /// so a real channel is untrusted by default (listing it again is
     /// harmless; opting out is deliberately not offered — trust must
-    /// be a considered change, not a missing default).
+    /// be a considered change, not a missing default). An out-of-tree
+    /// channel type is contributed by an extension host, which decides
+    /// trust at assembly (ADR-100).
     pub fn runtime_untrusted_set(&self) -> Result<std::collections::BTreeSet<String>, ConfigError> {
         let mut set = self.untrusted_channel_set()?;
         for (name, channel) in &self.channels {
-            if channel.channel_type == kian_superagent::LARK_CHANNEL_TYPE
-                || channel.channel_type == kian_superagent::GITHUB_CHANNEL_TYPE
+            if channel.channel_type == kian_superagent::GITHUB_CHANNEL_TYPE
                 || channel.channel_type == kian_superagent::WECHAT_CHANNEL_TYPE
                 || channel.channel_type == kian_superagent::IMESSAGE_CHANNEL_TYPE
             {
@@ -3687,12 +3617,12 @@ impl SuperAgentConfig {
     }
 }
 
-/// Every channel adapter type `serve` knows how to build (v1:
-/// the first-class mock; the real lark adapter; the timer input source;
-/// the github channel + webhook receiver; the wechat iLink channel; the
-/// imessage channel over its macOS bridge).
-pub const KNOWN_CHANNEL_TYPES: [&str; 6] =
-    ["mock-im", "lark", "timer", "github", "wechat", "imessage"];
+/// Every channel adapter type the kernel itself assembles (v1: the
+/// first-class mock; the timer input source; the github channel + webhook
+/// receiver; the wechat iLink channel; the imessage channel over its macOS
+/// bridge). Every other `type:` is an out-of-tree extension type claimed by
+/// the extension host at assembly (ADR-100); lark moved there in ADR-101.
+pub const KNOWN_CHANNEL_TYPES: [&str; 5] = ["mock-im", "timer", "github", "wechat", "imessage"];
 
 /// The `workers:` section (R12, spec C1): the dynamic-membership
 /// registration listener. Workers dial in and self-register; joining or
@@ -4823,46 +4753,6 @@ impl ServeConfig {
                         "superagent.channels `{name}` (type {}) has unknown keys {keys:?}; a                          known channel type accepts only its documented section",
                         channel.channel_type
                     )));
-                }
-                // the `lark:` section is presence-locked to
-                // `type: lark` in both directions, and its contents
-                // validate fail-closed (a lark channel is unusable
-                // without a real topic map and a positive cadence).
-                match (&channel.lark, channel.channel_type.as_str()) {
-                    (Some(section), "lark") => {
-                        if section.topics.is_empty() {
-                            return Err(invalid(format!(
-                                "superagent.channels `{name}`.lark.topics must declare at \
-                                 least one chat id → topic entry"
-                            )));
-                        }
-                        for (chat_id, topic) in &section.topics {
-                            if chat_id.trim().is_empty() || topic.trim().is_empty() {
-                                return Err(invalid(format!(
-                                    "superagent.channels `{name}`.lark.topics entries must be \
-                                     non-empty (`{chat_id}`)"
-                                )));
-                            }
-                        }
-                        if section.poll_interval_ms == 0 {
-                            return Err(invalid(format!(
-                                "superagent.channels `{name}`.lark.poll_interval_ms must be > 0"
-                            )));
-                        }
-                    }
-                    (Some(_), other) => {
-                        return Err(invalid(format!(
-                            "superagent.channels `{name}`: the `lark:` section belongs to \
-                             `type: lark` channels only (this channel is `type: {other}`)"
-                        )));
-                    }
-                    (None, "lark") => {
-                        return Err(invalid(format!(
-                            "superagent.channels `{name}` (type lark) requires a `lark:` section \
-                             (api_base?, poll_interval_ms?, topics)"
-                        )));
-                    }
-                    (None, _) => {}
                 }
                 // the `timer:` section is presence-locked to
                 // `type: timer` in both directions; its cadence
@@ -8274,160 +8164,6 @@ jobs:
         );
     }
 
-    // -----------------------------------------------------------------------
-    // the lark channel wire layer
-    // -----------------------------------------------------------------------
-
-    /// A lark channel declaration spliced into the golden fixture (the
-    /// section carries no credentials — they are env-only).
-    fn lark_yaml(extra: &str) -> String {
-        superagent_yaml().replacen(
-            "  channels:\n    mock-im:",
-            &format!("  channels:\n    lark:\n      type: lark\n{extra}    mock-im:"),
-            1,
-        )
-    }
-
-    #[test]
-    fn lark_channel_config_parses_with_defaults() {
-        let yaml = lark_yaml(
-            "      lark:\n        topics:\n          oc_chat1: ci\n          oc_chat2: ops\n",
-        );
-        let cfg = ServeConfig::parse(&yaml).expect("lark config parses");
-        let sa = cfg.superagent.as_ref().unwrap();
-        let lark = sa.channels["lark"].lark.as_ref().expect("lark section");
-        assert_eq!(lark.api_base, "https://open.feishu.cn");
-        assert_eq!(lark.poll_interval_ms, 5_000);
-        assert_eq!(
-            lark.topics,
-            BTreeMap::from([
-                ("oc_chat1".to_string(), "ci".to_string()),
-                ("oc_chat2".to_string(), "ops".to_string())
-            ])
-        );
-
-        // Explicit overrides parse.
-        let yaml = lark_yaml(
-            "      lark:\n        api_base: \"https://feishu.private\"\n        poll_interval_ms: 500\n        topics:\n          oc_chat1: ci\n",
-        );
-        let cfg = ServeConfig::parse(&yaml).expect("lark overrides parse");
-        let lark = cfg.superagent.as_ref().unwrap().channels["lark"]
-            .lark
-            .as_ref()
-            .unwrap();
-        assert_eq!(lark.api_base, "https://feishu.private");
-        assert_eq!(lark.poll_interval_ms, 500);
-    }
-
-    #[test]
-    fn lark_channel_config_fails_closed_both_directions() {
-        // `type: lark` without a `lark:` section.
-        let error = ServeConfig::parse(&lark_yaml("")).unwrap_err().to_string();
-        assert!(
-            error.contains("requires a `lark:` section"),
-            "unexpected error: {error}"
-        );
-
-        // A `lark:` section on a non-lark channel.
-        let misplaced = superagent_yaml().replacen(
-            "    mock-im:\n      type: mock-im",
-            "    mock-im:\n      type: mock-im\n      lark:\n        topics:\n          oc_chat1: ci",
-            1,
-        );
-        let error = ServeConfig::parse(&misplaced).unwrap_err().to_string();
-        assert!(
-            error.contains("belongs to `type: lark` channels only"),
-            "unexpected error: {error}"
-        );
-
-        // Empty topic table / empty entries / zero cadence.
-        for (extra, needle) in [
-            ("      lark:\n        topics: {}\n", "at least one chat id"),
-            (
-                "      lark:\n        topics:\n          \"\": ci\n",
-                "must be non-empty",
-            ),
-            (
-                "      lark:\n        poll_interval_ms: 0\n        topics:\n          oc_chat1: ci\n",
-                "poll_interval_ms must be > 0",
-            ),
-        ] {
-            let error = ServeConfig::parse(&lark_yaml(extra))
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains(needle), "unexpected error: {error}");
-        }
-    }
-
-    #[test]
-    fn lark_credentials_fail_closed_at_startup() {
-        let cfg = ServeConfig::parse(&lark_yaml(
-            "      lark:\n        topics:\n          oc_chat1: ci\n",
-        ))
-        .expect("config parses (credentials are checked at conversion)");
-        let sa = cfg.superagent.as_ref().unwrap();
-        let section = sa.channels["lark"].lark.as_ref().unwrap();
-
-        // Absent credentials → a startup error naming the env vars.
-        let error = section
-            .to_runtime("lark", None, None)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("KIAN_LARK_APP_ID") && error.contains("never live in kian.yaml"),
-            "unexpected error: {error}"
-        );
-        // Blank app id is a missing credential; same for the secret.
-        let error = section
-            .to_runtime("lark", Some("  ".into()), Some("s".into()))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("KIAN_LARK_APP_ID"),
-            "unexpected error: {error}"
-        );
-        let error = section
-            .to_runtime("lark", Some("cli_x".into()), Some("".into()))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("KIAN_LARK_APP_SECRET"),
-            "unexpected error: {error}"
-        );
-
-        // Present credentials convert to a validated runtime config.
-        let runtime = section
-            .to_runtime("lark", Some("cli_x".into()), Some("sec".into()))
-            .expect("credentials build");
-        assert_eq!(runtime.app_id, "cli_x");
-        assert_eq!(runtime.topics["oc_chat1"], "ci");
-        assert_eq!(runtime.poll_interval.as_millis(), 5_000);
-    }
-
-    #[test]
-    fn lark_channels_are_untrusted_by_default() {
-        let yaml = lark_yaml("      lark:\n        topics:\n          oc_chat1: ci\n");
-        let cfg = ServeConfig::parse(&yaml).expect("lark config parses");
-        let sa = cfg.superagent.as_ref().unwrap();
-
-        // Not listed in untrusted_channels…
-        assert!(sa.untrusted_channels.is_empty());
-        // …but the runtime set (what assembly passes to the bundle)
-        // includes the lark-typed channel, and only it.
-        let set = sa.runtime_untrusted_set().expect("runtime set converts");
-        assert_eq!(
-            set,
-            std::collections::BTreeSet::from(["lark".to_string()]),
-            "real channels are untrusted by default"
-        );
-
-        // Without any lark channel the runtime set equals the legacy
-        // configured set exactly (behavior unchanged).
-        let plain = ServeConfig::parse(&superagent_yaml()).expect("golden parses");
-        let sa = plain.superagent.as_ref().unwrap();
-        assert!(sa.runtime_untrusted_set().unwrap().is_empty());
-    }
-
     #[test]
     fn superagent_defaults_slot_and_pin() {
         let yaml = superagent_yaml()
@@ -10697,7 +10433,6 @@ jobs:
             ChannelConfig {
                 channel_type: "mock-im".into(),
                 imessage: None,
-                lark: None,
                 timer: None,
                 github: None,
                 wechat: None,

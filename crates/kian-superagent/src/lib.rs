@@ -36,7 +36,7 @@
 //!   ADR-013 draft): config-owned canonical thread keys derived from
 //!   provenance/payload fields (`<channel>:<group>#<key>` — after
 //!   derivation the key *is* a topic; the rule matcher is unchanged),
-//!   stream-derived source read positions (lark message-id offsets;
+//!   stream-derived source read positions (message-id offsets;
 //!   GitHub REST `since` timestamps) with an honest idempotent
 //!   re-poll bound where no cursor derives, and the neighbors-block
 //!   surface that carries the key as context — correlation never
@@ -44,10 +44,6 @@
 //!   ADR-012)
 //! - [`mock`] — `MockChannel`: the production-quality in-memory channel
 //!   (the IM stand-in and the framework's reference implementation)
-//! - [`lark`] — `LarkChannel`: the first *real* channel adapter,
-//!   over the Feishu/Lark open APIs — chat-history poll receive (the
-//!   adapter-side, webhook-free ingestion), IM send, env-gated
-//!   credentials filled by assembly
 //! - [`github`] — `GitHubChannel`: the second *real* channel adapter
 //!   , the "group-chat message + CI events" family —
 //!   webhook-shaped receive (delivery id = the idempotency key;
@@ -113,7 +109,6 @@ pub mod imessage;
 pub mod inbox;
 pub mod intake;
 pub mod job;
-pub mod lark;
 pub mod metrics;
 pub mod mock;
 pub mod multiagent;
@@ -168,11 +163,8 @@ pub use imessage::{
 pub use inbox::{AdmitReceipt, InboxWriteError, InboxWriter};
 pub use intake::{
     GROUP_FIELD, ReadPosition, SourceCursor, THREAD_KEY_FIELD, ThreadKey, ThreadKeyRule,
-    ThreadKeySet, derive_thread_key, neighbors_with_thread_key, read_position,
-};
-pub use lark::{
-    DEFAULT_API_BASE, DEFAULT_POLL_INTERVAL, LARK_CHANNEL_TYPE, LarkChannel, LarkConfig, LarkError,
-    SUBSCRIBER_CAPACITY, payload_message_cursor,
+    ThreadKeySet, derive_thread_key, neighbors_with_thread_key, payload_message_cursor,
+    read_position,
 };
 pub use metrics::{
     ManualTurnClock, ROUTER_BATCH_BUCKETS, RouterMetrics, RouterTurnRecorder, SpeakMetrics,

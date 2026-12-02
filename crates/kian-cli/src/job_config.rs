@@ -537,28 +537,6 @@ fn validate_channel_target(channel: &ChannelConfig, target: &Value) -> Result<()
         kian_superagent::WECHAT_CHANNEL_TYPE => nonempty_string_field(target, "user_id")
             .map(|_| ())
             .ok_or_else(|| "wechat requires {\"user_id\": \"<recipient>\"}".to_string()),
-        kian_superagent::LARK_CHANNEL_TYPE => {
-            let object = target
-                .as_object()
-                .ok_or_else(|| "lark requires an object target".to_string())?;
-            let ids = ["chat_id", "open_id", "union_id", "user_id", "email"]
-                .into_iter()
-                .filter(|key| {
-                    object
-                        .get(*key)
-                        .and_then(Value::as_str)
-                        .is_some_and(|value| !value.trim().is_empty())
-                })
-                .count();
-            if ids == 1 {
-                Ok(())
-            } else {
-                Err(
-                    "lark requires exactly one non-empty receive id: chat_id | open_id | union_id | user_id | email"
-                        .to_string(),
-                )
-            }
-        }
         _ if is_deliver_target(target) => Ok(()),
         _ => Err("target must be a non-empty object or string".to_string()),
     }
@@ -1305,11 +1283,6 @@ imessage:
     bridge_url: http://127.0.0.1:7420
     topics:
       "+1": imessage
-lark:
-  type: lark
-  lark:
-    topics:
-      chat-1: lark
 wechat:
   type: wechat
   wechat:
@@ -2165,7 +2138,6 @@ alerts:
         for (channel, target) in [
             ("imessage", "{user_id: user-1}"),
             ("wechat", "{handle: \"+1\"}"),
-            ("lark", "{topic: ops}"),
         ] {
             let yaml = format!(
                 r#"

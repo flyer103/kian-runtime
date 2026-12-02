@@ -167,7 +167,8 @@ Out-of-tree capabilities live in a separate workspace: a capability crate depend
 `kian-abi` and on no other kian crate, and an extension host — a binary that links this assembly and
 contributes to it before the tool slot is built — installs it
 ([ADR-098](../design/decisions/ADR-098-extension-host-composition-root.md)). The first such
-workspace is `kian-ext`, which hosts the client-side web tools through `extensions: web:`; the
+workspace is `kian-ext`, which hosts the client-side web tools through `extensions: web:` and the
+Feishu/Lark channel transport through `ExtensionHost::channels` ([ADR-101](../design/decisions/ADR-101-lark-transport-out-of-tree.md)); the
 `kian` binary mounts none of them.
 
 An extension host can also contribute channel *transports*: a channel whose `type:` the kernel does

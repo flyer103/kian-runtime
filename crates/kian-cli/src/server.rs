@@ -259,13 +259,6 @@ struct WorkerReleaseMaintenance {
     after_ms: u64,
 }
 
-/// Reads one lark credential from the environment, treating blank as
-/// absent (a blank KIAN_LARK_APP_ID is a missing credential, not an
-/// empty-string app id).
-fn lark_env(key: &str) -> Option<String> {
-    env_credential(key)
-}
-
 /// Reads one credential from the environment, treating blank as
 /// absent (a blank value is a missing credential, never an
 /// empty-string secret).
@@ -494,7 +487,7 @@ impl Server {
             .collect();
         secret_env_names.push("KIAN_GITHUB_TOKEN".into());
         secret_env_names.push("KIAN_GITHUB_WEBHOOK_SECRET".into());
-        secret_env_names.push("KIAN_LARK_APP_SECRET".into());
+        secret_env_names.extend(host.secret_env_names());
         if let Some(pg) = config.storage.postgres.as_ref() {
             secret_env_names.push(pg.url_env.clone());
         }
@@ -902,12 +895,8 @@ impl Server {
             let harness_markers = sa.harness_markers().map_err(ServeError::Config)?;
             inbox.set_bridge_markers(harness_markers.clone());
 
-            // Mock channels by configured name; lark channels read
-            // their credentials from the environment here (fail-closed:
-            // a lark channel without KIAN_LARK_APP_ID/KIAN_LARK_APP_SECRET
-            // refuses to start — tokens never live in kian.yaml).
+            // Mock channels by configured name.
             let mut mock_channels = std::collections::BTreeMap::new();
-            let mut lark_channels = std::collections::BTreeMap::new();
             // the webhook-fed github channels (config
             // validation caps them at one — the single receiver route
             // feeds exactly one).
@@ -972,25 +961,6 @@ impl Server {
                             runtime,
                             Arc::new(kian_superagent::SystemTurnClock),
                         )));
-                    }
-                    "lark" => {
-                        let section = channel.lark.as_ref().ok_or_else(|| {
-                            ServeError::Config(crate::config::ConfigError::Invalid(format!(
-                                "superagent.channels `{name}` (type lark) requires a `lark:` section"
-                            )))
-                        })?;
-                        let runtime = section
-                            .to_runtime(
-                                name,
-                                lark_env("KIAN_LARK_APP_ID"),
-                                lark_env("KIAN_LARK_APP_SECRET"),
-                            )
-                            .map_err(ServeError::Config)?;
-                        let adapter = kian_superagent::LarkChannel::new(name.clone(), runtime)
-                            .map_err(|e| {
-                                ServeError::Assembly(format!("lark channel `{name}`: {e}"))
-                            })?;
-                        lark_channels.insert(name.clone(), Arc::new(adapter));
                     }
                     "wechat" => {
                         let section = channel.wechat.as_ref().ok_or_else(|| {
@@ -1198,7 +1168,6 @@ impl Server {
                     ttl_ms: config.confirmation.ttl_ms,
                 },
                 mock_channels,
-                lark_channels,
                 github_channels,
                 wechat_channels,
                 imessage_channels,
