@@ -75,12 +75,12 @@ same over a `mock-im` channel, so the shape is testable without the phone leg:
       type: mock-im
 ```
 
-With the `imessage:` channel block replaced, no extension-claimed channel remains, so the kernel
-binary is enough for this variant.
+The variant still declares `superagent:`, and its `mock-im` channel is assembled by the bundle, so
+run it under the extension host too — the kernel binary refuses any `superagent:` config.
 
 ```bash
 mkdir -p .state
-kian serve --config kian.yaml &
+kian-ext-host serve --config kian.yaml &
 kian mock-channel-send phone --text "运行 echo hello，把输出告诉我" --url http://127.0.0.1:7461
 kian tickets --db ./.state/kian.db
 ```

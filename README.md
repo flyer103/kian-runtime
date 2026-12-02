@@ -57,7 +57,11 @@ machines you choose, and the loop you already run.
 
 Everything else — the super-agent bundle, channels, scheduled turns, agent memory, hook plugins,
 the read model, the operator CLI and the embedded SDK — is in
-[docs/advanced.md](docs/advanced.md), one section and one runnable snippet per capability.
+[docs/advanced.md](docs/advanced.md), one section and one runnable snippet per capability. The
+reference bundle itself — the assembly, the Lark/WeChat/iMessage transports and the Claude
+Code/Codex/dsh bridges — is a separate workspace,
+[kian-ext](https://github.com/flyer103/kian-ext); the `kian` binary compiles none of it
+([ADR-123](design/decisions/ADR-123-reference-bundle-leaves-the-kernel-repo.md)).
 
 ## How it works
 
@@ -111,6 +115,10 @@ cargo build --release --workspace
 The binaries are `kian` (the runtime and operator CLI) and `kiand` (the BYOM endpoint daemon); the
 source path leaves them in `target/release/`. Both the image and the four archives are built by
 [release.yml](.github/workflows/release.yml) on every tag, with a `.sha256` next to each archive.
+
+The extension workspace is a separate checkout: `kian-ext-host` (the reference bundle and its
+operator verbs) builds from [kian-ext](https://github.com/flyer103/kian-ext); the kernel binaries
+above do not include it.
 
 ## Quickstart
 
@@ -270,6 +278,9 @@ never fail; see the [environment contract](#environment-contract).
 - **BYOM** — the hands are not a config flag: run `kiand` on the other machine with its own
   `--workspace-root`, then let a Router delegate to it with `exec_worker`. Section and recording:
   [BYOM execution endpoints](docs/advanced.md#byom-execution-endpoints).
+
+The two bundle examples run on `kian-ext-host` from the `kian-ext` workspace; the BYOM shape
+runs on the kernel binaries.
 
 ## Environment contract
 

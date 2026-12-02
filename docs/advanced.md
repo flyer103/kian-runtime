@@ -1407,7 +1407,8 @@ reported as missing in the command summary and does not fail the export. The sam
 ## Extension host: out-of-tree capability
 
 A capability that is not compiled into the kernel is installed by an extension host: a small binary
-in a separate workspace that links the assembly crate, contributes tool providers through
+in a separate workspace — the [kian-ext](https://github.com/flyer103/kian-ext) checkout — that links
+the assembly crate, contributes tool providers through
 `ExtensionHost`, and then serves. The kernel config carries the host's configuration in one opaque
 map, so the block's schema stays with the host:
 
@@ -1442,7 +1443,8 @@ method, and what a capability crate may depend on — is
 [ADR-098](../design/decisions/ADR-098-extension-host-composition-root.md).
 
 Serving the `superagent:` bundle from a host is the same composition seam one level up: the host
-links the reference `kian-bundle` crate from the `kian-ext` workspace and delegates
+links the reference `kian-bundle` crate from the
+[`kian-ext`](https://github.com/flyer103/kian-ext) workspace and delegates
 `ExtensionHost::assemble` to it, or implements the seam itself
 ([ADR-112](../design/decisions/ADR-112-host-owned-bundle-assembly.md),
 [ADR-113](../design/decisions/ADR-113-bundle-assembly-crate.md)). `kian-ext-host` does exactly
