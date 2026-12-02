@@ -108,7 +108,7 @@ pub struct BundleSeamInput<'a> {
     /// The typed service registry the contribution may extend.
     pub ctx: &'a mut Ctx,
     /// The resident re-arm walk, borrowed from the kernel.
-    pub rotation_stream: &'a RotationStreamFn,
+    pub rotation_stream: &'a Arc<RotationStreamFn>,
 }
 
 /// The `Server` fields a bundle supplies (ADR-112).
@@ -160,29 +160,38 @@ pub struct BundleStartInput<'a> {
 /// and finally calls [`Self::start`] once the engine exists. Object-safe on
 /// purpose: the kernel never names a bundle-owned type.
 pub trait BundleAssembly: Send + Sync + 'static {
-    /// The drain driver the engine runs (the kernel erases it once).
-    fn driver(&self) -> Arc<dyn kian_core::seams::LoopDriver<Ctx = DrainCtx>>;
+    /// The drain driver the engine runs (the kernel erases it once). The
+    /// activated registry is the resolver: the bundle's own plugin supplied
+    /// the services, so a missing registration is the bundle's error.
+    fn driver(
+        &self,
+        ctx: &Ctx,
+    ) -> Result<Arc<dyn kian_core::seams::LoopDriver<Ctx = DrainCtx>>, crate::server::ServeError>;
 
     /// Install the bundle's inbox into the engine (idempotent refusal kept).
     fn install_inbox(
         &self,
+        ctx: &Ctx,
         engine: Arc<Engine<SharedLoopDriver>>,
     ) -> Result<(), crate::server::ServeError>;
 
-    /// The `Server` fields this bundle supplies.
-    fn server_fields(&self) -> BundleServerFields;
+    /// The Server fields this bundle supplies (the alert port learns its
+    /// catalog here, like the kernel arm always did).
+    fn server_fields(&self, ctx: &Ctx) -> BundleServerFields;
 
     /// The resident rotation ticker's state, when the bundle keeps residents.
     fn resident_rotation(
         &self,
+        ctx: &Ctx,
         session_bootstrap: Option<&Arc<dyn kian_core::seams::SessionBootstrap>>,
-    ) -> Option<Arc<crate::rotation::RuntimeRotation>>;
+    ) -> Result<Option<Arc<crate::rotation::RuntimeRotation>>, crate::server::ServeError>;
 
     /// Start the bundle's background services and hand back its runtime.
-    fn start(
+    fn start<'a>(
         self: Box<Self>,
-        input: BundleStartInput<'_>,
-    ) -> BoxFuture<'_, Result<Option<Arc<dyn BundleRuntime>>, crate::server::ServeError>>;
+        ctx: &'a Ctx,
+        input: BundleStartInput<'a>,
+    ) -> BoxFuture<'a, Result<Option<Arc<dyn BundleRuntime>>, crate::server::ServeError>>;
 }
 
 #[cfg(test)]
@@ -206,32 +215,39 @@ mod tests {
     }
 
     impl BundleAssembly for StubBundle {
-        fn driver(&self) -> Arc<dyn LoopDriver<Ctx = DrainCtx>> {
-            self.driver.clone()
+        fn driver(
+            &self,
+            _ctx: &Ctx,
+        ) -> Result<Arc<dyn LoopDriver<Ctx = DrainCtx>>, crate::server::ServeError> {
+            Ok(self.driver.clone())
         }
 
         fn install_inbox(
             &self,
+            _ctx: &Ctx,
             _engine: Arc<Engine<SharedLoopDriver>>,
         ) -> Result<(), crate::server::ServeError> {
             Ok(())
         }
 
-        fn server_fields(&self) -> BundleServerFields {
+        fn server_fields(&self, _ctx: &Ctx) -> BundleServerFields {
             BundleServerFields::default()
         }
 
         fn resident_rotation(
             &self,
+            _ctx: &Ctx,
             _session_bootstrap: Option<&Arc<dyn kian_core::seams::SessionBootstrap>>,
-        ) -> Option<Arc<crate::rotation::RuntimeRotation>> {
-            None
+        ) -> Result<Option<Arc<crate::rotation::RuntimeRotation>>, crate::server::ServeError>
+        {
+            Ok(None)
         }
 
-        fn start(
+        fn start<'a>(
             self: Box<Self>,
-            _input: BundleStartInput<'_>,
-        ) -> BoxFuture<'_, Result<Option<Arc<dyn BundleRuntime>>, crate::server::ServeError>>
+            _ctx: &'a Ctx,
+            _input: BundleStartInput<'a>,
+        ) -> BoxFuture<'a, Result<Option<Arc<dyn BundleRuntime>>, crate::server::ServeError>>
         {
             Box::pin(async { Ok(None) })
         }
@@ -242,7 +258,8 @@ mod tests {
         let bundle: Box<dyn BundleAssembly> = Box::new(StubBundle {
             driver: Arc::new(NoopDriver),
         });
-        let fields = bundle.server_fields();
+        let ctx = Ctx::new();
+        let fields = bundle.server_fields(&ctx);
         assert!(fields.webhook_secret.is_none());
         assert!(fields.cron_schedules.is_empty());
         assert_eq!(fields.cron_max_concurrent, 0);
@@ -252,7 +269,7 @@ mod tests {
             fields.webhook_limits.max_body_bytes,
             WebhookLimits::default().max_body_bytes
         );
-        assert!(bundle.resident_rotation(None).is_none());
-        let _ = bundle.driver();
+        assert!(bundle.resident_rotation(&ctx, None).unwrap().is_none());
+        let _ = bundle.driver(&ctx).unwrap();
     }
 }

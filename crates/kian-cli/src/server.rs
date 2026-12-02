@@ -719,7 +719,40 @@ impl Server {
         // and the handoff AFTER the memory index and BEFORE the judge
         // prompt.
         let mut boot_rotation: Option<crate::rotation::BootRotation> = None;
-        let superagent_services: Option<()> = if let Some(sa) = superagent_cfg {
+        // ADR-113: the reference bundle may be assembled by the extension host
+        // instead of the inline arm below. The inline arm stays for one release
+        // so an out-of-tree host that has not adopted `assemble` keeps booting;
+        // a later change deletes it (the kernel then refuses a `superagent:`
+        // section no host assembles).
+        let rearm_store = store.clone();
+        let rotation_stream: Arc<crate::bundle::RotationStreamFn> = Arc::new(move |session| {
+            Box::pin(crate::rotation::resident_stream(
+                rearm_store.clone(),
+                session,
+            ))
+        });
+        let mut bundle: Option<Box<dyn crate::bundle::BundleAssembly>> = if superagent_cfg.is_some()
+        {
+            host.assemble(crate::bundle::BundleSeamInput {
+                config: &config,
+                store: &store,
+                artifact_store: artifact_store.as_ref(),
+                media_edge: media_edge.as_ref(),
+                hooks: &hooks,
+                startup_order: &startup_order,
+                channels: &host_channels,
+                redactor: &memory_redactor,
+                plugins: &mut plugins,
+                ctx: &mut ctx,
+                rotation_stream: &rotation_stream,
+            })
+            .await?
+        } else {
+            None
+        };
+        let superagent_services: Option<()> = if bundle.is_none()
+            && let Some(sa) = superagent_cfg
+        {
             let router_enabled = !sa.router.is_disabled();
             // Super-agent mode: the bundle plugin builds all three
             // loops (router/worker/plain); `react-loop` is absent.
@@ -1170,7 +1203,7 @@ impl Server {
                 voice_channels,
             });
             None // services resolve from the Ctx after activation
-        } else {
+        } else if bundle.is_none() {
             // built-in mode: exactly the loop plugin.
             plugins.register(ReActPlugin {
                 agent: config.agent_def(),
@@ -1185,6 +1218,8 @@ impl Server {
                 },
                 gate: config.agent.evidence_gate.clone(),
             });
+            None
+        } else {
             None
         };
         // ADR-107: the host may register an assembly plugin (a capability
@@ -1201,7 +1236,9 @@ impl Server {
 
         // -- 3. driver resolution -----------------------------------------
         let (mut driver, assembled_services): (Arc<ServeLoopDriver>, Option<AssembledServices>) =
-            if let Some(external) = host_loop {
+            if let Some(b) = bundle.as_ref() {
+                (Arc::new(ServeLoopDriver::Host(b.driver(&ctx)?)), None)
+            } else if let Some(external) = host_loop {
                 // ADR-105: the host owns the drain; the engine keeps every
                 // semantic around it (fencing, end write, recovery).
                 (
@@ -1372,7 +1409,9 @@ impl Server {
 
         // The bundle's inbox port learns the engine (the cycle
         // breaker closes here, before any wake can fire).
-        if let Some(services) = assembled_services.as_ref() {
+        if let Some(b) = bundle.as_ref() {
+            b.install_inbox(&ctx, Arc::clone(&engine))?;
+        } else if let Some(services) = assembled_services.as_ref() {
             let inbox = match services {
                 AssembledServices::Super(services) => &services.inbox,
                 AssembledServices::JobOnly(services) => &services.inbox,
@@ -1397,33 +1436,48 @@ impl Server {
         // schedule is armed only when its catalog resolved with it — a
         // firing with no mounted catalog could not admit a run, so arming
         // it would only produce a failing tick.
+        // ADR-113: a host-assembled bundle supplies these fields; the inline
+        // arm keeps deriving them for the one-release fallback.
+        let bundle_fields = bundle
+            .as_ref()
+            .map(|b| b.server_fields(&ctx))
+            .unwrap_or_default();
         let (cron_schedules, job_catalog): (
             Vec<crate::config::CronRuntimeSchedule>,
             Option<Arc<crate::job_config::JobCatalog>>,
-        ) = match superagent_cfg {
-            Some(sa) => {
-                let mut schedules = sa
-                    .cron
-                    .to_runtime(&sa.channels, chrono::Utc::now())
-                    .unwrap_or_default();
-                let taken: std::collections::BTreeSet<String> = schedules
-                    .iter()
-                    .map(|schedule| schedule.id.clone())
-                    .collect();
-                match sa.jobs.resolve(&sa.channels, &taken, chrono::Utc::now()) {
-                    Ok(resolved) => {
-                        schedules.extend(resolved.schedules);
-                        (schedules, Some(Arc::new(resolved.catalog)))
+        ) = if bundle.is_some() {
+            (
+                bundle_fields.cron_schedules.clone(),
+                bundle_fields.job_catalog.clone(),
+            )
+        } else {
+            match superagent_cfg {
+                Some(sa) => {
+                    let mut schedules = sa
+                        .cron
+                        .to_runtime(&sa.channels, chrono::Utc::now())
+                        .unwrap_or_default();
+                    let taken: std::collections::BTreeSet<String> = schedules
+                        .iter()
+                        .map(|schedule| schedule.id.clone())
+                        .collect();
+                    match sa.jobs.resolve(&sa.channels, &taken, chrono::Utc::now()) {
+                        Ok(resolved) => {
+                            schedules.extend(resolved.schedules);
+                            (schedules, Some(Arc::new(resolved.catalog)))
+                        }
+                        Err(_) => (schedules, None),
                     }
-                    Err(_) => (schedules, None),
                 }
+                None => (Vec::new(), None),
             }
-            None => (Vec::new(), None),
         };
         // (JOB-MODEL §13.3) the alert port learns the catalogue it admits
         // against. Without it a failed run is still recorded honestly; only
         // the pushed alert is missing, never invented.
-        if let Some(catalog) = job_catalog.as_ref() {
+        if bundle.is_none()
+            && let Some(catalog) = job_catalog.as_ref()
+        {
             match assembled_services.as_ref() {
                 Some(AssembledServices::Super(services)) => {
                     services.job_alerts.install(Arc::clone(catalog));
@@ -1442,11 +1496,15 @@ impl Server {
                     .is_some_and(|catalog| triggers.install(Arc::clone(catalog)))
                     .then_some(triggers)
             });
-        let cron_max_concurrent = superagent_cfg
-            .as_ref()
-            .map_or(crate::config::DEFAULT_CRON_GLOBAL_MAX_CONCURRENT, |sa| {
-                sa.cron.global_max_concurrent()
-            });
+        let cron_max_concurrent = if bundle.is_some() {
+            bundle_fields.cron_max_concurrent
+        } else {
+            superagent_cfg
+                .as_ref()
+                .map_or(crate::config::DEFAULT_CRON_GLOBAL_MAX_CONCURRENT, |sa| {
+                    sa.cron.global_max_concurrent()
+                })
+        };
 
         let session_bootstrap: Option<Arc<dyn kian_core::seams::SessionBootstrap>> =
             memory.as_ref().map(|memory| {
@@ -1460,28 +1518,42 @@ impl Server {
         // the superagent Router sets `rotate_after_events`; it holds the
         // boot profile (cloned per rotation), the memory-index seam, the
         // mounted residency inbox and the shared live-resident binding.
-        let resident_rotation = match (superagent.as_ref(), superagent_cfg) {
-            (Some(services), Some(sa)) => match sa.router.rotate_after_events {
-                Some(threshold) => {
-                    let pinned = kian_core::model::SessionId(
-                        uuid::Uuid::parse_str(&sa.router.session_id).map_err(|_| {
-                            ServeError::Assembly("router session id is not a uuid".into())
-                        })?,
-                    );
-                    Some(Arc::new(crate::rotation::RuntimeRotation::new(
-                        pinned,
-                        Arc::clone(&services.router_binding),
-                        threshold,
-                        config.drain.heartbeat_interval_ms.clamp(1_000, 60_000),
-                        services.profile.clone(),
-                        session_bootstrap.clone(),
-                        Arc::clone(&services.router_inbox),
-                        memory_redactor.clone(),
-                    )))
-                }
-                None => None,
-            },
-            _ => None,
+        let resident_rotation = if let Some(b) = bundle.as_ref() {
+            b.resident_rotation(&ctx, session_bootstrap.as_ref())?
+        } else {
+            match (superagent.as_ref(), superagent_cfg) {
+                (Some(services), Some(sa)) => match sa.router.rotate_after_events {
+                    Some(threshold) => {
+                        let pinned = kian_core::model::SessionId(
+                            uuid::Uuid::parse_str(&sa.router.session_id).map_err(|_| {
+                                ServeError::Assembly("router session id is not a uuid".into())
+                            })?,
+                        );
+                        Some(Arc::new(crate::rotation::RuntimeRotation::new(
+                            pinned,
+                            Arc::clone(&services.router_binding),
+                            threshold,
+                            config.drain.heartbeat_interval_ms.clamp(1_000, 60_000),
+                            services.profile.clone(),
+                            session_bootstrap.clone(),
+                            Arc::clone(&services.router_inbox),
+                            memory_redactor.clone(),
+                        )))
+                    }
+                    None => None,
+                },
+                _ => None,
+            }
+        };
+        // ADR-113: a host-assembled bundle supplies the Server fields it owns.
+        let (webhook_secret, webhook_limits, child_timeout_plan) = if bundle.is_some() {
+            (
+                bundle_fields.webhook_secret.clone(),
+                bundle_fields.webhook_limits.clone(),
+                bundle_fields.child_timeout.clone(),
+            )
+        } else {
+            (webhook_secret, webhook_limits, child_timeout_plan)
         };
         let default_budgets = config.agent_def().budgets;
         let job_price_book = config.price_book().map_err(ServeError::Config)?;
@@ -1569,33 +1641,47 @@ impl Server {
 
         // -- 6. superagent services start (registry → subscriptions →
         //       watchdog → router bootstrap), strictly AFTER the rebuild.
-        let superagent = match assembled_services {
-            Some(AssembledServices::Super(services)) => Some(
-                crate::superagent::start_services(
-                    services,
-                    Arc::clone(&server.engine),
-                    server.store.clone(),
-                    Arc::clone(&startup_order),
-                    server.session_bootstrap.clone(),
-                    boot_rotation,
-                )
-                .await
-                .map_err(ServeError::Assembly)?,
-            ),
-            Some(AssembledServices::JobOnly(services)) => {
-                crate::superagent::start_job_services(
-                    services,
-                    server.store.clone(),
-                    server.session_bootstrap.clone(),
-                )
-                .await
-                .map_err(ServeError::Assembly)?;
-                None
-            }
-            None => None,
+        let runtime: Option<Arc<dyn BundleRuntime>> = if let Some(b) = bundle.take() {
+            b.start(
+                &ctx,
+                crate::bundle::BundleStartInput {
+                    engine: &server.engine,
+                    store: &server.store,
+                    startup_order: &startup_order,
+                    session_bootstrap: server.session_bootstrap.as_ref(),
+                },
+            )
+            .await?
+        } else {
+            let legacy = match assembled_services {
+                Some(AssembledServices::Super(services)) => Some(
+                    crate::superagent::start_services(
+                        services,
+                        Arc::clone(&server.engine),
+                        server.store.clone(),
+                        Arc::clone(&startup_order),
+                        server.session_bootstrap.clone(),
+                        boot_rotation,
+                    )
+                    .await
+                    .map_err(ServeError::Assembly)?,
+                ),
+                Some(AssembledServices::JobOnly(services)) => {
+                    crate::superagent::start_job_services(
+                        services,
+                        server.store.clone(),
+                        server.session_bootstrap.clone(),
+                    )
+                    .await
+                    .map_err(ServeError::Assembly)?;
+                    None
+                }
+                None => None,
+            };
+            legacy.map(|runtime| Arc::new(runtime) as Arc<dyn BundleRuntime>)
         };
         let mut server = server;
-        server.bundle = superagent.map(|runtime| Arc::new(runtime) as Arc<dyn BundleRuntime>);
+        server.bundle = runtime;
 
         Ok(server)
     }

@@ -12,6 +12,7 @@ categories.workspace = true
 
 [dependencies]
 kian-cli.workspace = true
+kian-bundle.workspace = true
 kian-core.workspace = true
 tokio.workspace = true
 uuid.workspace = true

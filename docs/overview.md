@@ -129,7 +129,7 @@ mutates projections directly. After a crash, replay rebuilds every in-memory str
 
 ## 4. Crate map
 
-Twenty-one crates, one responsibility each. Dependency direction is the crate form of the iron rule:
+Twenty-two crates, one responsibility each. Dependency direction is the crate form of the iron rule:
 `kian-orchestrator` depends only on core + store + seam traits, and no provider, channel or harness
 implementation ever enters its dependency tree.
 
@@ -161,6 +161,7 @@ long name list at `v0.1.0` buys.
 | `kian-codex` | Codex adapter: `app-server` JSON-RPC child, server-initiated approvals, interrupt |
 | `kian-bin` | The `kian` binary: the kernel composition root (`serve` + operator CLI) over the assembly library; the only target that defines `[[bin]] name = "kian"`, so every process-spawning suite locates it via `CARGO_BIN_EXE_kian` |
 | `kian-cli` | The assembly library: `serve` assembly, operator CLI (`inspect`/`replay`/`export`/`wake-now`/`usage-stats`/`cost`/`raise-budget`), the GitHub webhook receiver; shipped as a library so any composition root — this binary or an extension host — can link it |
+| `kian-bundle` | The in-tree reference super-agent bundle assembly: implements `BundleHost` over `ExtensionHost::assemble`, owning the plugin registration, the loop/harness construction, the cron/job lowering and the bundle services; depends on the assembly library, never the reverse (ADR-113) |
 | `kian-testkit` | Test-only fixtures for the binary's integration suites: the scripted mock openai-compat provider, the `kian.yaml` writer and the `NO_PROXY` bootstrap; `publish = false`, never a product dependency |
 | `kiand` | The endpoint daemon binary (`kian-endpoint` + a thin main) |
 

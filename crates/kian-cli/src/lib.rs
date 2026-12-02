@@ -70,7 +70,7 @@ pub mod cron_engine;
 pub mod cron_tick;
 pub mod cron_worktree;
 pub mod defer;
-mod harness_hooks;
+pub mod harness_hooks;
 pub mod host;
 pub mod job_cli;
 pub mod job_config;

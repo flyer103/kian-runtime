@@ -1123,6 +1123,7 @@ dependencies = [
  "axum",
  "chrono",
  "futures",
+ "kian-bundle",
  "kian-claude",
  "kian-cli",
  "kian-codex",
@@ -1141,6 +1142,29 @@ dependencies = [
  "sqlx",
  "tokio",
  "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "kian-bundle"
+version = "0.5.0"
+dependencies = [
+ "chrono",
+ "futures",
+ "kian-claude",
+ "kian-cli",
+ "kian-codex",
+ "kian-core",
+ "kian-dsh",
+ "kian-harness",
+ "kian-llm",
+ "kian-orchestrator",
+ "kian-plugin",
+ "kian-store",
+ "kian-superagent",
+ "serde_json",
+ "tokio",
+ "tracing",
  "uuid",
 ]
 

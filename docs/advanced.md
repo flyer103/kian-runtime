@@ -1428,6 +1428,13 @@ The capability itself is unchanged: `web_search` / `web_fetch` are the audited c
 method, and what a capability crate may depend on — is
 [ADR-098](../design/decisions/ADR-098-extension-host-composition-root.md).
 
+Serving the `superagent:` bundle from a host is the same composition seam one level up: the host
+depends on the reference `kian-bundle` crate and delegates `ExtensionHost::assemble` to it, or
+implements the seam itself ([ADR-112](../design/decisions/ADR-112-host-owned-bundle-assembly.md),
+[ADR-113](../design/decisions/ADR-113-bundle-assembly-crate.md)). The in-tree `kian` binary does
+exactly that through `BundleHost`; a kernel-only binary refuses a `superagent:` config instead of
+assembling the bundle silently.
+
 ### Contributing an assembly plugin
 
 A capability that is a *plugin* (the super-agent bundle is one) rather than a value needs the

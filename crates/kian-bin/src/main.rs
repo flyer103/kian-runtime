@@ -288,7 +288,12 @@ fn serve(args: &[String]) -> ExitCode {
     };
 
     runtime.block_on(async move {
-        let server = match kian_cli::server::Server::from_config(config).await {
+        let server = match kian_cli::server::Server::from_config_with(
+            config,
+            std::sync::Arc::new(kian_bundle::BundleHost),
+        )
+        .await
+        {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("kian: refusing to start — {e}");

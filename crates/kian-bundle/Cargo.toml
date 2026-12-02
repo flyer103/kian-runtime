@@ -1,0 +1,27 @@
+[package]
+name = "kian-bundle"
+description = "The in-tree reference super-agent bundle assembly (ADR-113)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+kian-cli.workspace = true
+kian-core.workspace = true
+kian-store.workspace = true
+kian-orchestrator.workspace = true
+kian-plugin.workspace = true
+kian-superagent.workspace = true
+kian-llm.workspace = true
+kian-harness.workspace = true
+kian-claude.workspace = true
+kian-codex.workspace = true
+kian-dsh.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+futures.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+tracing.workspace = true
