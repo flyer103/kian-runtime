@@ -1347,6 +1347,12 @@ maintenance body is never reported as an unexpected prefix change), and `kian co
 maintenance requests and their subtotal apart from turns. Semantics:
 [ADR-058](../design/decisions/ADR-058-production-compaction-and-maintenance-reserve.md).
 
+The cost axiom is checkable rather than asserted: [scripts/cache-evidence.sh](../scripts/cache-evidence.sh)
+drives three ordinary turns through a mock provider, kill -9's the server mid-turn, restarts it on
+the same sqlite, and prints the persisted request-prefix hashes plus `kian cache-stats`. The
+[runbook](../docs/runbook-cache.md) records the expected output and what the proxy does not prove
+(no provider-side hit rate).
+
 ## Tool result artifacts
 
 A large tool result (a fetch, an OCR page, an `exec` dump) does not belong in the log or in the
