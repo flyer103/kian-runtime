@@ -726,6 +726,7 @@ binary mounts none of them.
 | P2 (prerequisite) | kian-core, kian-orchestrator, kian-cli | `DrainAccess` / `ExtensionLoopDriver` in the narrow waist, the `ExtensionLoop` adapter, `ExtensionHost::loop_driver` and `ServeLoopDriver::External`; the engine keeps claim, fencing, end write and recovery, and a contribution plus the `superagent:` bundle refuses assembly | landed |
 | P2 (prerequisite) | kian-core, kian-superagent | `SessionBootstrap` owned by `kian-core::seams` and re-exported by the bundle; the kernel implements a seam the bundle calls without depending on a bundle crate | landed |
 | P2 | kian-cli | `ExtensionHost::contribute` + `AssemblyContext` (plugin set, `Ctx`, opened event store) before activation; the kernel host registers nothing and a failed contribution refuses assembly | landed |
+| P2 (prerequisite) | kian-orchestrator, kian-cli | `SharedDriver`, an object-safe `LoopDriver` wrapper over `Arc<dyn LoopDriver<Ctx = DrainCtx>>`; assembly resolves the concrete driver, wraps the memory router, then erases once before `Engine::new`, so no kernel engine handle names a bundle driver type | landed |
 
 Non-goals recorded with the phase: no plugin replacement (a plugin contributes typed `Ctx`
 services, not tool slots or routes), no wire method per capability, no per-extension config schema in

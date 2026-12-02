@@ -140,6 +140,36 @@ impl Default for EngineConfig {
     }
 }
 
+/// An object-safe driver handle for [`Engine`]: the assembly resolves a
+/// concrete driver first (the built-in loop, the bundle's router, or an
+/// out-of-tree host's), wraps it here and hands the engine this one handle.
+/// The engine's signature then names no concrete driver type, so a bundle
+/// driver can live outside the kernel crate without leaking into the engine
+/// (ADR-105, ADR-108). `Engine<D>` stores `Arc<D>`, so this adds exactly one
+/// allocation and no extra indirection per drain.
+pub struct SharedDriver(Arc<dyn LoopDriver<Ctx = DrainCtx>>);
+
+impl SharedDriver {
+    #[must_use]
+    pub fn new(driver: Arc<dyn LoopDriver<Ctx = DrainCtx>>) -> Self {
+        Self(driver)
+    }
+
+    /// The erased driver behind the handle.
+    #[must_use]
+    pub fn get(&self) -> &Arc<dyn LoopDriver<Ctx = DrainCtx>> {
+        &self.0
+    }
+}
+
+impl LoopDriver for SharedDriver {
+    type Ctx = DrainCtx;
+
+    fn drive(&self, ctx: Self::Ctx) -> BoxStream<'static, LoopOutcome> {
+        self.0.drive(ctx)
+    }
+}
+
 /// Operator-configured tool-result spill (ADR-056): when present, the
 /// engine's single append path rewrites an oversized successful
 /// `tool/result` into a content-addressed reference plus a bounded preview

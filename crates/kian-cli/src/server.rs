@@ -72,7 +72,7 @@ enum AssembledServices {
 
 /// The assembled single-machine server.
 pub struct Server {
-    engine: Arc<Engine<ServeLoopDriver>>,
+    engine: Arc<Engine<crate::superagent::SharedLoopDriver>>,
     store: EventStore,
     /// The config-declared default agent budgets pinned into every
     /// `session/created` this server creates (ADR-055): the projection's
@@ -1308,6 +1308,10 @@ impl Server {
             }
             None => None,
         };
+        // ADR-105/ADR-108: erase the assembled variant into the one
+        // object-safe driver handle the engine names - the kernel never
+        // mentions a bundle-owned driver type in its engine handles.
+        let driver = crate::superagent::SharedLoopDriver::new(driver);
         let _ = superagent_services;
 
         // -- 4. engine ------------------------------------------------------
@@ -1362,7 +1366,7 @@ impl Server {
         let event_stream_enabled = config.api.event_stream.enabled;
         let engine = Engine::new_with_read_model_and_artifacts(
             store.clone(),
-            driver,
+            Arc::new(driver),
             engine_config,
             read_model,
             artifact_runtime,
@@ -2304,7 +2308,7 @@ impl Server {
 async fn inject_memory_index_with(
     memory: Option<&Arc<MemoryAssembly>>,
     store: &EventStore,
-    engine: &Arc<Engine<ServeLoopDriver>>,
+    engine: &Arc<Engine<crate::superagent::SharedLoopDriver>>,
     session: SessionId,
     fresh_only: bool,
 ) {
@@ -2424,7 +2428,7 @@ async fn inject_memory_index_with(
 struct MemorySessionBootstrap {
     memory: Arc<MemoryAssembly>,
     store: EventStore,
-    engine: Arc<Engine<ServeLoopDriver>>,
+    engine: Arc<Engine<crate::superagent::SharedLoopDriver>>,
 }
 
 impl kian_core::seams::SessionBootstrap for MemorySessionBootstrap {

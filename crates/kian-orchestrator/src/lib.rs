@@ -37,7 +37,7 @@ pub use compaction::{
 pub use engine::{
     ArtifactRuntime, BudgetOutcome, Clock, ConfirmOutcome, DrainCtx, DrainHandle, Engine,
     EngineConfig, EngineError, InterruptOutcome, ManualClock, PendingConfirmation, ReleaseOutcome,
-    RotateOutcome, SystemClock, WakeOutcome,
+    RotateOutcome, SharedDriver, SystemClock, WakeOutcome,
 };
 pub use extension_driver::ExtensionLoop;
 pub use metrics::{Metrics, MetricsSnapshot};

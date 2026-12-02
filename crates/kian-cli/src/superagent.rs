@@ -96,7 +96,7 @@ pub fn record_rebuild_done(order: &StartupOrder) {
 /// filled exactly once by [`crate::server::Server::from_config`] before
 /// the first wake can fire.
 pub struct EngineInbox {
-    engine: OnceLock<Arc<Engine<ServeLoopDriver>>>,
+    engine: OnceLock<Arc<Engine<SharedLoopDriver>>>,
     /// (ADR-049) The per-spawn `session/created` class marker (HARNESS-BRIDGE §4.7): the default
     /// worker template's harness marker plus one per roster assignee. Unset = the historical `{}`.
     markers: OnceLock<BridgeMarkers>,
@@ -115,7 +115,7 @@ impl EngineInbox {
     /// engine needs the driver, the driver needs the subscription
     /// service), so it resolves the handle at call time like the inbox
     /// does.
-    pub fn engine_handle(&self) -> Option<Arc<Engine<ServeLoopDriver>>> {
+    pub fn engine_handle(&self) -> Option<Arc<Engine<SharedLoopDriver>>> {
         self.engine.get().cloned()
     }
 
@@ -129,8 +129,8 @@ impl EngineInbox {
     /// already installed — exactly one engine per port, ever.
     pub fn install(
         &self,
-        engine: Arc<Engine<ServeLoopDriver>>,
-    ) -> Result<(), Arc<Engine<ServeLoopDriver>>> {
+        engine: Arc<Engine<SharedLoopDriver>>,
+    ) -> Result<(), Arc<Engine<SharedLoopDriver>>> {
         self.engine.set(engine)
     }
 }
@@ -975,6 +975,13 @@ impl ToolProvider for RefusingFsTool {
 // ---------------------------------------------------------------------------
 // The assembled driver
 // ---------------------------------------------------------------------------
+
+/// The erased driver handle the assembled `Engine` runs (`Engine<D>` keeps
+/// `Arc<D>`, and `Arc<D>: LoopDriver` delegates). Assembly resolves a concrete
+/// [`ServeLoopDriver`] variant, wraps the dream router when a `memory:` section
+/// is configured, then erases - so no engine handle in the kernel names a
+/// bundle-owned driver type (ADR-105/ADR-108).
+pub type SharedLoopDriver = kian_orchestrator::SharedDriver;
 
 /// The driver every assembled engine runs: the built-in plain loop, or
 /// the super-agent three-way router (built-in behavior with the bundle
@@ -2539,7 +2546,7 @@ pub async fn start_job_services(
 /// **after** the inbox rebuild returned; every step lands in `order`.
 pub async fn start_services(
     services: Arc<SuperAgentServices>,
-    engine: Arc<Engine<ServeLoopDriver>>,
+    engine: Arc<Engine<SharedLoopDriver>>,
     store: EventStore,
     order: StartupOrder,
     session_bootstrap: Option<Arc<dyn kian_core::seams::SessionBootstrap>>,
