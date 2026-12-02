@@ -129,7 +129,7 @@ mutates projections directly. After a crash, replay rebuilds every in-memory str
 
 ## 4. Crate map
 
-Twenty-one crates, one responsibility each. Dependency direction is the crate form of the iron rule:
+Twenty crates, one responsibility each. Dependency direction is the crate form of the iron rule:
 `kian-orchestrator` depends only on core + store + seam traits, and no provider, channel or harness
 implementation ever enters its dependency tree.
 
@@ -162,7 +162,6 @@ long name list at `v0.1.0` buys.
 | `kian-media` | The client-side media tools bundle: `image_ocr`/`audio_transcribe`/`speech_synthesize` over the DeepSeek media HTTP APIs as an audited `ToolProvider`, with bytes through the artifact store (ADR-061) |
 | `kian-cli` | The `kian` binary: `serve` assembly, operator CLI (`inspect`/`replay`/`export`/`wake-now`/`usage-stats`/`cost`/`raise-budget`), the GitHub webhook receiver |
 | `kiand` | The endpoint daemon binary (`kian-endpoint` + a thin main) |
-| `kian-imessage-bridge` | The macOS-side iMessage bridge: loopback HTTP over `imsg rpc` for the `type: imessage` channel |
 
 Out-of-tree capabilities live in a separate workspace: a capability crate depends on
 `kian-abi` and on no other kian crate, and an extension host — a binary that links this assembly and
@@ -170,6 +169,11 @@ contributes to it before the tool slot is built — installs it
 ([ADR-098](../design/decisions/ADR-098-extension-host-composition-root.md)). The first such
 workspace is `kian-ext`, which hosts the client-side web tools through `extensions: web:`; the
 `kian` binary mounts none of them.
+
+A component can also leave while linking nothing kian: the macOS iMessage bridge is a standalone
+daemon behind a loopback HTTP ABI, so it moved to the same workspace as
+`kian-ext-imessage-bridge` without a seam or a wire change; the ABI contract stays in this repo
+([ADR-099](../design/decisions/ADR-099-imessage-bridge-out-of-tree.md)).
 
 ## 5. What has been demonstrated
 

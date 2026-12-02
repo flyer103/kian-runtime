@@ -155,8 +155,8 @@ when the owner asks. Negative results commit documentation only — never broken
 - `design/CHANNEL-IMESSAGE.md` — the normative iMessage channel contract (source of truth,
   best-effort by construction): the macOS bridge ABI (health/updates/send), the two allowlists,
   the privacy filter, cursor/generation discipline, degradation, acceptance. **Any iMessage
-  channel change starts here**; the `kian-imessage-bridge` crate and `kian-cli` config/CLI carry
-  no semantics of their own (ADR-042).
+  channel change starts here**; the out-of-tree `kian-ext-imessage-bridge` crate (kian-ext repo)
+  and `kian-cli` config/CLI carry no semantics of their own (ADR-042, ADR-099).
 - `design/WORKER-MODEL.md` — the normative worker-domain contract (source of truth): membership
   lifecycle, binding/dispatch, catalog/discovery, security boundary, version policy and
   degradation. **Any worker-membership semantic change starts here**; wire shapes stay in

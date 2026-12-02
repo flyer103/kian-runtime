@@ -421,13 +421,13 @@ async fn one_inbound_text_maps_to_one_event() {
     adapter.shutdown();
 }
 
-/// The §3.2 sample, checked in once: the bridge crate asserts its emitter
-/// produces this row and this test asserts the adapter carries it into the
-/// payload, so a field renamed on either side fails here instead of
-/// disappearing from a model's view.
+/// The §3.2 sample, checked in on both sides of the ABI: the out-of-tree
+/// bridge crate asserts its emitter produces this row and this test asserts
+/// the adapter carries it into the payload, so a field renamed on either side
+/// fails here instead of disappearing from a model's view (ADR-099).
 const ABI_ROW: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../kian-imessage-bridge/tests/fixtures/row-with-attachment.json"
+    "/tests/fixtures/row-with-attachment.json"
 );
 
 #[tokio::test]

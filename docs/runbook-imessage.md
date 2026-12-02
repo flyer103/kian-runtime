@@ -1,10 +1,12 @@
 # Runbook — iMessage channel (design + phase-1 contract)
 
 - **Status**: **phase 1a landed (2026-11-19); first live L3 run 2026-11-20.** The adapter, the
-  `kian-imessage-bridge` crate, the config key and `kian imessage check` exist and are covered by
-  L1/L2 tests ([design/CHANNEL-IMESSAGE.md](../design/CHANNEL-IMESSAGE.md),
-  [ADR-042](../design/decisions/ADR-042-imessage-channel.md)); the Mac/iPhone legs were executed on
-  2026-11-20 (§7 records what was verified and what remains).
+  out-of-tree `kian-ext-imessage-bridge` crate (kian-ext workspace), the config key and
+  `kian imessage check` exist and are covered by L1/L2 tests
+  ([design/CHANNEL-IMESSAGE.md](../design/CHANNEL-IMESSAGE.md),
+  [ADR-042](../design/decisions/ADR-042-imessage-channel.md),
+  [ADR-099](../design/decisions/ADR-099-imessage-bridge-out-of-tree.md)); the Mac/iPhone legs were
+  executed on 2026-11-20 (§7 records what was verified and what remains).
 - **Scope**: how an iPhone iMessage reaches `kian serve`, the Mac-side bridge that makes it
   possible, the three macOS grants, the transport, and the failure modes operators actually hit.
 - **Owner docs**: semantics and the bridge ABI live in
@@ -86,8 +88,10 @@ iPhone Messages ──iMessage──▶ Apple ──▶ Mac Messages.app ──�
 ### 3.3 Install and configure the bridge
 
 ```bash
-# on the Mac, from a kian checkout
-cargo build -p kian-imessage-bridge --release
+# on the Mac: the bridge lives in the kian-ext workspace, not the kian checkout
+# (ADR-099); it links no kian crate, so it builds on its own
+git clone https://github.com/flyer103/kian-ext.git && cd kian-ext
+cargo build -p kian-ext-imessage-bridge --release
 mkdir -p ~/bin
 install -m 0755 target/release/kian-imessage-bridge ~/bin/kian-imessage-bridge
 

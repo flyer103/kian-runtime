@@ -1,8 +1,9 @@
 # Kian — iMessage Channel (normative)
 
 > **Status: normative; phase 1a landed (2026-11-19); first live L3 run 2026-11-20.** The contract,
-> the adapter (`kian-superagent::imessage`), the macOS-side `kian-imessage-bridge` crate, the
-> config/CLI surfaces, the L1/L2 suites and a real Mac + dedicated Apple ID + iPhone round trip are
+> the adapter (`kian-superagent::imessage`), the macOS-side `kian-ext-imessage-bridge` crate
+> (out of tree in the `kian-ext` workspace, [ADR-099](decisions/ADR-099-imessage-bridge-out-of-tree.md)),
+> the config/CLI surfaces, the L1/L2 suites and a real Mac + dedicated Apple ID + iPhone round trip are
 > in place: §12 records the L3 evidence and §13 keeps the items still unverified. Rationale:
 > [ADR-042](decisions/ADR-042-imessage-channel.md); operator setup:
 > [runbook-imessage](../docs/runbook-imessage.md).
@@ -51,7 +52,8 @@ graph LR
 ```
 
 The bridge is **not** kian: it is a small standalone daemon (shipped as
-`kian-imessage-bridge`) that owns the macOS integration. Kian sees only its HTTP ABI (§3).
+`kian-imessage-bridge`, built from the out-of-tree `kian-ext-imessage-bridge` crate) that owns the
+macOS integration. Kian sees only its HTTP ABI (§3).
 A future bridge implementation (a macOS VM, a hosted Mac, a different reader) can replace it
 without touching this channel's contract, provided the ABI is honoured.
 
@@ -235,8 +237,9 @@ Frozen semantics the bridge relies on:
 
 ### 3.1 Placement, configuration, state
 
-- **Process**: `kian-imessage-bridge`, a standalone Rust binary (its own crate; not linked into
-  `kian`/`kiand`). Installed at a stable absolute path (the TCC grant is per path) and started by a
+- **Process**: `kian-imessage-bridge`, a standalone Rust binary (the out-of-tree
+  `kian-ext-imessage-bridge` crate; links no kian crate, not linked into `kian`/`kiand` —
+  [ADR-099](decisions/ADR-099-imessage-bridge-out-of-tree.md)). Installed at a stable absolute path (the TCC grant is per path) and started by a
   user **LaunchAgent** with `RunAtLoad` + `KeepAlive`.
 - **Config**: `~/.config/kian/imessage-bridge.json`, mode `0600`:
 
@@ -356,10 +359,11 @@ long-poll until at least one row arrives or `wait_ms` elapses:
  "service": "iMessage", "is_from_me": false, "is_group": false, "is_reaction": false}
 ```
 
-The sample row is checked in as
-`crates/kian-imessage-bridge/tests/fixtures/row-with-attachment.json`; the bridge's emitter and the
-adapter's parser each assert against that one file, so a field renamed on either side fails a test
-instead of disappearing from a model's view.
+The sample row ships on both sides of the ABI:
+`crates/kian-ext-imessage-bridge/tests/fixtures/row-with-attachment.json` in the `kian-ext`
+workspace and `crates/kian-superagent/tests/fixtures/row-with-attachment.json` here; the bridge's
+emitter and the adapter's parser each assert against their copy of that one sample, so a field
+renamed on either side fails a test instead of disappearing from a model's view.
 
 - `attachments[]` is the row's projection (`[]` when there are none): `attachment_id`
   (`{rowid}:{index}`), `filename` (the basename of the original path), `mime_type`,
