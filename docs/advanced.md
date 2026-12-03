@@ -471,7 +471,8 @@ superagent:
 
 The live smoke runs only when `KIAN_DSH_BIN` is present; default CI runs against the scripted
 contract-v0 fixture peer. The live leg ran green on 2026-11-02 via
-[`contrib/dsh-v0-peer/`](../contrib/dsh-v0-peer/) against real dsh 0.2.1-rc.5 and real
+[`contrib/dsh-v0-peer/`](https://github.com/flyer103/kian-ext/tree/main/contrib/dsh-v0-peer) in
+`kian-ext` against real dsh 0.2.1-rc.5 and real
 `deepseek-chat` — full mapped chain, honest `Settled`. Re-run commands and the survey:
 [docs/runbook-dsh.md](../docs/runbook-dsh.md).
 

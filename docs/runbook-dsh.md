@@ -103,7 +103,8 @@ ecosystem half. Verified live twice in a row against real dsh 0.2.1-rc.5 +
 - The peer's adaptation facts (observed SDK vocabulary → v0 frames, the
   pre-flight `request/header` → `assistant/attempt` synthesis, the buffered
   `step/end` outcome derivation, the no-cancel interrupt limitation) are
-  recorded in [contrib/dsh-v0-peer/README.md](../contrib/dsh-v0-peer/README.md).
+  recorded in [contrib/dsh-v0-peer/README.md](https://github.com/flyer103/kian-ext/blob/main/contrib/dsh-v0-peer/README.md)
+  in the `kian-ext` workspace.
 - Zero-credential default suites stay green (both live tests SKIP).
 
 Known operational notes: `initialize` rejects provider `deepseek` (the

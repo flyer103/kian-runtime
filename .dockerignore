@@ -4,7 +4,6 @@ target
 .github
 docs
 design
-contrib
 examples
 *.db
 *.db-wal

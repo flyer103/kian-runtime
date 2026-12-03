@@ -126,7 +126,7 @@ while IFS= read -r path; do
       pkgs="$pkgs ${crate%%/*}"
       ;;
     *)
-      : # not compiled: docker/, contrib/, .github/, ...
+      : # not compiled: docker/, .github/, ...
       ;;
   esac
 done <"$changed"
