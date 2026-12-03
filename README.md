@@ -85,6 +85,23 @@ Code/Codex/dsh bridges — is a separate workspace,
 - **The loop is control flow** — the core holds and persists execution; the agent loop (built-in
   ReAct, or a harness behind the `LoopDriver` seam) decides what to do inside a drain.
 
+The dependency direction is the crate form of the iron rule: a band may use only the bands below it,
+and everything above the three core crates is a seam implementation, a bundle or an adapter:
+
+```text
+assembly   kian-bin · kian-cli                 the `kian` binary, serve, operator CLI
+bundle     kian-superagent                     Router / Worker, channels, policies
+seams      kian-llm · kian-loop · kian-plugin  provider, loop, hooks, memory,
+           kian-memory · kian-exec · kian-cron  remote exec, schedule grammar
+core       kian-orchestrator                   Admit → Wake → Drain → Promote
+           kian-core · kian-store              model, events, seam traits; EventStore
+contract   kian-sdk · kian-abi                 frozen wire; extension facade
+```
+
+`kiand` (`kian-endpoint` + a main) is the BYOM half: it speaks KiandProto to `kian-exec` over TCP and
+takes no Cargo edge to it; `kian-testkit` is test-only. [overview §4](docs/overview.md#4-crate-map) has
+one line per crate, [DESIGN §7](design/DESIGN.md#7-module-layout-crate-structure) the blueprint.
+
 Read more: [docs/overview.md](docs/overview.md) (the model in one page),
 [docs/SPEC.md](docs/SPEC.md) (the contract), [design/DESIGN.md](design/DESIGN.md) (the blueprint),
 [design/EVENT-MODEL.md](design/EVENT-MODEL.md) and [design/API-CONTRACT.md](design/API-CONTRACT.md)
