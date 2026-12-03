@@ -26,8 +26,8 @@ contract, the enrollment config and the runbook. The iOS repo vendors/pins the p
 from a kian commit; a wire change is already required to update both halves' goldens, so the
 fixture pin is the cross-repo gate.
 
-If the only deliverable is the codec (no app), it may live under `contrib/ios-worker/`; an app does
-not belong in the product repo.
+If the only deliverable is the codec (no app), it may live under `contrib/ios-worker/` in the
+sibling `kian-ext` checkout; an app does not belong in the product repo.
 
 ## Architecture
 
