@@ -51,7 +51,7 @@ macOS system proxy intercepts localhost (AGENTS.md environment gotcha). The scri
 ## Reproduce
 
 ```bash
-cd /Users/yifeizhang/git/src/github.com/flyer103/kian
+cd /Users/yifeizhang/git/src/github.com/flyer103/kian-runtime
 ./scripts/cache-evidence.sh
 ```
 
