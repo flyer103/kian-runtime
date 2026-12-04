@@ -36,10 +36,9 @@
 //! same signatures, sqlite or postgres.
 
 use kian_core::model::SessionId;
-use kian_core::seams::ExecCommand;
 use uuid::Uuid;
 
-use crate::store::{ExecStore, QueueStoreError, now_ms};
+use crate::store::{CommandKind, ExecStore, QueueStoreError, WorkerCommand, now_ms};
 
 /// Lifecycle of one async job. Monotone: `Done`, `Cancelled` and
 /// `Abandoned` are terminal (see the module docs).
@@ -91,7 +90,7 @@ pub struct AsyncJob {
     pub job_id: Uuid,
     pub session: SessionId,
     pub endpoint_id: String,
-    pub cmd: ExecCommand,
+    pub cmd: WorkerCommand,
     pub status: AsyncJobStatus,
     pub tool_call_ref: Option<String>,
     pub result: Option<serde_json::Value>,
@@ -118,11 +117,12 @@ impl ExecStore {
         job_id: Uuid,
         session: SessionId,
         endpoint_id: &str,
-        cmd: &ExecCommand,
+        cmd: impl Into<WorkerCommand>,
         tool_call_ref: Option<&str>,
     ) -> Result<AsyncEnqueueOutcome, QueueStoreError> {
-        let cmd_json = serde_json::to_string(cmd)
-            .map_err(|e| QueueStoreError::Corrupt(format!("cmd not serializable: {e}")))?;
+        let command: WorkerCommand = cmd.into();
+        let cmd_json = command.to_cmd_json()?;
+        let kind = command.kind().as_str();
         let now = now_ms();
         let session_key = session.0.to_string();
         let inserted = match self {
@@ -133,6 +133,7 @@ impl ExecStore {
                     &session_key,
                     endpoint_id,
                     &cmd_json,
+                    kind,
                     tool_call_ref,
                     now,
                 )
@@ -145,6 +146,7 @@ impl ExecStore {
                     &session_key,
                     endpoint_id,
                     &cmd_json,
+                    kind,
                     tool_call_ref,
                     now,
                 )
@@ -255,27 +257,39 @@ impl ExecStore {
 }
 
 /// Parses one async job row tuple.
-fn parse_async_row(
-    (job_id, session, endpoint_id, cmd, status, tool_call_ref, result, created_at, updated_at): (
-        String,
-        String,
-        String,
-        String,
-        String,
-        Option<String>,
-        Option<String>,
-        i64,
-        i64,
-    ),
-) -> Result<AsyncJob, QueueStoreError> {
+fn parse_async_row(row: crate::sqlite::AsyncRow) -> Result<AsyncJob, QueueStoreError> {
+    let (
+        job_id,
+        session,
+        endpoint_id,
+        cmd,
+        status,
+        tool_call_ref,
+        result,
+        created_at,
+        updated_at,
+        kind,
+    ) = row;
     let job_id = Uuid::parse_str(&job_id)
         .map_err(|e| QueueStoreError::Corrupt(format!("bad job id: {e}")))?;
     let session = kian_core::model::SessionId(
         Uuid::parse_str(&session)
             .map_err(|e| QueueStoreError::Corrupt(format!("bad session id: {e}")))?,
     );
-    let cmd: ExecCommand = serde_json::from_str(&cmd)
-        .map_err(|e| QueueStoreError::Corrupt(format!("bad cmd json: {e}")))?;
+    let cmd = match CommandKind::from_str(&kind)? {
+        CommandKind::Exec => WorkerCommand::Exec(
+            serde_json::from_str(&cmd)
+                .map_err(|e| QueueStoreError::Corrupt(format!("bad cmd json: {e}")))?,
+        ),
+        CommandKind::Fs => WorkerCommand::Fs(
+            serde_json::from_str(&cmd)
+                .map_err(|e| QueueStoreError::Corrupt(format!("bad cmd json: {e}")))?,
+        ),
+        CommandKind::Agent => WorkerCommand::Agent(
+            serde_json::from_str(&cmd)
+                .map_err(|e| QueueStoreError::Corrupt(format!("bad cmd json: {e}")))?,
+        ),
+    };
     let status = AsyncJobStatus::from_str(&status)?;
     let result = match (&result, status) {
         (None, AsyncJobStatus::Done) => {

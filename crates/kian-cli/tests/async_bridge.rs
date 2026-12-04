@@ -113,12 +113,12 @@ fn settled_job(session: SessionId, status: AsyncJobStatus) -> AsyncJob {
         job_id: Uuid::new_v4(),
         session,
         endpoint_id: "ep1".into(),
-        cmd: kian_core::seams::ExecCommand {
+        cmd: kian_exec::store::WorkerCommand::Exec(kian_core::seams::ExecCommand {
             argv: vec!["echo".into(), "hi".into()],
             env: Default::default(),
             cwd: None,
             timeout_ms: None,
-        },
+        }),
         status,
         tool_call_ref: Some("call-1".into()),
         result: Some(json!({"exit_code": 0, "stdout": "hi\n"})),

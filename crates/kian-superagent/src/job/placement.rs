@@ -274,6 +274,7 @@ mod tests {
             description: None,
             version: Some(3),
             capabilities: capabilities.iter().map(|c| (*c).to_string()).collect(),
+            agents: Vec::new(),
             declaration_stale: false,
             state,
             last_seen_ms: 1,

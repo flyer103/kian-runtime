@@ -86,6 +86,7 @@ fn registered(id: &str, generation: u64) -> (RegisteredWorker, FakeWorker) {
         RegisteredWorker {
             description: None,
             capabilities: Vec::new(),
+            agents: Vec::new(),
             id: id.into(),
             generation,
             peer_addr: "127.0.0.1:50000".parse().unwrap(),
@@ -729,6 +730,7 @@ async fn full_loop_register_drains_bye_detaches() {
             description: Some("e2e box".into()),
             token: kian_endpoint::proto::RegisterToken::new(TOKEN.into()),
             capabilities: Vec::new(),
+            agents: Vec::new(),
         },
         addr,
         shutdown_rx,
@@ -849,6 +851,7 @@ async fn dynamic_default_resolves_the_online_member() {
             description: None,
             token: kian_endpoint::proto::RegisterToken::new(TOKEN.into()),
             capabilities: Vec::new(),
+            agents: Vec::new(),
         },
         addr,
         shutdown_rx,

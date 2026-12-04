@@ -1302,6 +1302,11 @@ pub struct WorkerRow {
     /// is the durable declaration, not a live fact.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
+    /// The worker's last-declared **sanitized** agent list from the durable
+    /// registry cache (v4, ADR-125); omitted when the latest declaration
+    /// omitted it. Probe evidence, never installation authority.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<kian_core::agent::AgentDeclaration>,
     /// Always `offline` for the read-only board: this process has no live
     /// worker connection, so a durable registry row and cached heartbeat
     /// cannot establish membership. `draining` never appears here.
@@ -1420,6 +1425,7 @@ pub async fn run_workers(config_path: &Path, db: Option<&Path>, json: bool) -> C
                 description: row.description,
                 protocol_version: row.protocol_version,
                 capabilities,
+                agents: row.agents,
                 state,
                 last_seen_ms: row.last_heartbeat_ms,
                 bound_session,
@@ -1441,8 +1447,8 @@ fn render_workers(rows: &[WorkerRow], now_ms: u64) -> String {
         return "no workers registered in this store\n".into();
     }
     let mut out = format!(
-        "{:<24} {:<8} {:>18} {:<28} {}\n",
-        "WORKER", "STATE", "LAST HEARTBEAT", "CAPABILITIES", "BOUND SESSION (THREAD)"
+        "{:<24} {:<8} {:>18} {:<28} {:<28} {}\n",
+        "WORKER", "STATE", "LAST HEARTBEAT", "CAPABILITIES", "AGENTS", "BOUND SESSION (THREAD)"
     );
     for row in rows {
         let binding = match (&row.bound_session, &row.bound_thread) {
@@ -1456,12 +1462,22 @@ fn render_workers(rows: &[WorkerRow], now_ms: u64) -> String {
         } else {
             row.capabilities.join(",")
         };
+        let agents = if row.agents.is_empty() {
+            "-".to_string()
+        } else {
+            row.agents
+                .iter()
+                .map(|a| format!("{} {}", a.name, a.version))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
         out.push_str(&format!(
-            "{:<24} {:<8} {:>18} {:<28} {}\n",
+            "{:<24} {:<8} {:>18} {:<28} {:<28} {}\n",
             row.id,
             row.state,
             format_age(now_ms.saturating_sub(row.last_seen_ms)),
             capabilities,
+            agents,
             binding,
         ));
     }

@@ -11,11 +11,12 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use kian_core::agent::{AgentCommand, AgentDeclaration, AgentResult};
 use kian_core::fs::{FsCommand, FsResult};
 use kian_core::seams::{ExecCommand, ExecResult};
 
 /// Version of the KiandProto wire protocol implemented by this crate.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// The closed register-refusal reason set (v1) — this crate's own
 /// independent declaration of the server half's contract (the mirror
@@ -116,6 +117,11 @@ pub enum ServerFrame {
     /// [`EndpointFrame::FsCommandResult`] carrying the same `id`.
     #[serde(rename = "fs_command")]
     FsCommandFrame { id: CommandId, cmd: FsCommand },
+    /// Run one delegation on this machine (v4, ADR-125); answer with an
+    /// [`EndpointFrame::AgentResultFrame`] carrying the same `id`. An
+    /// unknown adapter name is a typed error, never a fallback program.
+    #[serde(rename = "agent_command")]
+    AgentCommandFrame { id: CommandId, cmd: AgentCommand },
     /// Liveness probe; the endpoint answers with an immediate heartbeat.
     Ping,
     /// Graceful close.
@@ -157,6 +163,11 @@ pub enum EndpointFrame {
         /// omitted when empty.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         capabilities: Vec<String>,
+        /// The adapters this worker probed successfully at startup (v4,
+        /// ADR-125). Optional; omitted when empty, so every v3 register
+        /// byte is unchanged. Ordered by probe order.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        agents: Vec<AgentDeclaration>,
     },
     /// Liveness signal, emitted on the negotiated interval and on ping.
     /// `inflight` reports this connection's executing commands.
@@ -182,6 +193,16 @@ pub enum EndpointFrame {
         id: CommandId,
         #[serde(skip_serializing_if = "Option::is_none")]
         result: Option<FsResult>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<CommandError>,
+    },
+    /// Result of one [`ServerFrame::AgentCommandFrame`] (v4, ADR-125).
+    /// Exactly one of `result` / `error` is present.
+    #[serde(rename = "agent_result")]
+    AgentResultFrame {
+        id: CommandId,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        result: Option<AgentResult>,
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<CommandError>,
     },
@@ -229,7 +250,39 @@ impl EndpointFrame {
     /// The correlation id when this is a result frame (either family).
     pub fn command_id(&self) -> Option<CommandId> {
         match self {
-            Self::CommandResult { id, .. } | Self::FsCommandResult { id, .. } => Some(*id),
+            Self::CommandResult { id, .. }
+            | Self::FsCommandResult { id, .. }
+            | Self::AgentResultFrame { id, .. } => Some(*id),
+            _ => None,
+        }
+    }
+
+    /// Build a successful agent result frame (v4).
+    pub fn agent_ok(id: CommandId, result: AgentResult) -> Self {
+        Self::AgentResultFrame {
+            id,
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    /// Build a failed agent result frame (v4).
+    pub fn agent_failed(id: CommandId, error: CommandError) -> Self {
+        Self::AgentResultFrame {
+            id,
+            result: None,
+            error: Some(error),
+        }
+    }
+
+    /// Split an agent result frame into its outcome parts (v4).
+    pub fn agent_result_parts(
+        &self,
+    ) -> Option<(CommandId, Option<AgentResult>, Option<CommandError>)> {
+        match self {
+            Self::AgentResultFrame { id, result, error } => {
+                Some((*id, result.clone(), error.clone()))
+            }
             _ => None,
         }
     }
@@ -323,6 +376,7 @@ mod tests {
             version: 1,
             max_concurrent: 4,
             capabilities: Vec::new(),
+            agents: Vec::new(),
         };
         assert_eq!(
             serde_json::to_value(&frame).unwrap(),
@@ -348,6 +402,7 @@ mod tests {
             version: 1,
             max_concurrent: 4,
             capabilities: Vec::new(),
+            agents: Vec::new(),
         };
         let value = serde_json::to_value(&frame).unwrap();
         assert_eq!(
@@ -363,10 +418,12 @@ mod tests {
         assert!(value.get("description").is_none());
     }
 
-    /// v3 golden: the endpoint half's register frame declares the same
-    /// optional capability list (empty omitted, never `null`).
+    /// v4 golden: the register frame carries the optional capability list
+    /// and the optional declared-agent list; both are omitted when empty,
+    /// never `null`. A v4 worker and a v3 worker share this frame shape —
+    /// only `version` and the additive keys differ.
     #[test]
-    fn v3_golden_register_with_capabilities() {
+    fn v4_golden_register_with_capabilities_and_agents() {
         let frame = EndpointFrame::Register {
             endpoint_id: "iphone".into(),
             description: Some("iPhone worker".into()),
@@ -374,6 +431,7 @@ mod tests {
             version: PROTOCOL_VERSION,
             max_concurrent: 1,
             capabilities: vec!["exec".into(), "apple-calendar".into()],
+            agents: Vec::new(),
         };
         assert_eq!(
             serde_json::to_value(&frame).unwrap(),
@@ -382,11 +440,57 @@ mod tests {
                 "endpoint_id": "iphone",
                 "description": "iPhone worker",
                 "token": "t0ken-not-a-secret",
-                "version": 3,
+                "version": 4,
                 "max_concurrent": 1,
                 "capabilities": ["exec", "apple-calendar"]
             })
         );
+
+        let with_agents = EndpointFrame::Register {
+            endpoint_id: "mac-mini".into(),
+            description: None,
+            token: RegisterToken::new("t0ken-not-a-secret".into()),
+            version: PROTOCOL_VERSION,
+            max_concurrent: 2,
+            capabilities: Vec::new(),
+            agents: vec![
+                AgentDeclaration {
+                    name: "codex".into(),
+                    version: "codex-cli 0.166.0".into(),
+                },
+                AgentDeclaration {
+                    name: "claude".into(),
+                    version: "2.1.318".into(),
+                },
+            ],
+        };
+        assert_eq!(
+            serde_json::to_value(&with_agents).unwrap(),
+            json!({
+                "type": "register",
+                "endpoint_id": "mac-mini",
+                "token": "t0ken-not-a-secret",
+                "version": 4,
+                "max_concurrent": 2,
+                "agents": [
+                    {"name": "codex", "version": "codex-cli 0.166.0"},
+                    {"name": "claude", "version": "2.1.318"}
+                ]
+            })
+        );
+        // A v3 register (no agents key) still decodes into empty.
+        let v3: EndpointFrame = serde_json::from_value(json!({
+            "type": "register",
+            "endpoint_id": "old",
+            "token": "t",
+            "version": 3,
+            "max_concurrent": 1
+        }))
+        .unwrap();
+        match v3 {
+            EndpointFrame::Register { agents, .. } => assert!(agents.is_empty()),
+            other => panic!("expected register, got {other:?}"),
+        }
         let empty = EndpointFrame::Register {
             endpoint_id: "builder-1".into(),
             description: None,
@@ -394,6 +498,7 @@ mod tests {
             version: PROTOCOL_VERSION,
             max_concurrent: 4,
             capabilities: Vec::new(),
+            agents: Vec::new(),
         };
         assert!(
             serde_json::to_value(&empty)
@@ -502,6 +607,7 @@ mod tests {
             version: 1,
             max_concurrent: 4,
             capabilities: Vec::new(),
+            agents: Vec::new(),
         };
         assert!(!format!("{frame:?}").contains("t0ken-not-a-secret"));
     }
@@ -700,6 +806,7 @@ mod tests {
                 version: PROTOCOL_VERSION,
                 max_concurrent: 4,
                 capabilities: Vec::new(),
+                agents: Vec::new(),
             },
             EndpointFrame::Bye,
             EndpointFrame::Heartbeat {

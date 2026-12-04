@@ -18,6 +18,8 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 
+use kian_core::agent::AgentDeclaration;
+
 use crate::endpoint::{Endpoint, EndpointError};
 use crate::proto::{
     EndpointFrame, PROTOCOL_VERSION, RegisterToken, ServerFrame, decode_server_frame,
@@ -67,6 +69,10 @@ pub struct RegisterInfo {
     /// bounded by the caller (`kiand`); the wire form omits an empty
     /// list.
     pub capabilities: Vec<String>,
+    /// The local agents this worker probed successfully (v4, ADR-125).
+    /// Probed once per process; a reconnect re-sends the same list. The
+    /// wire form omits an empty list.
+    pub agents: Vec<AgentDeclaration>,
 }
 
 /// One register-mode connection: dial, register, then serve the steady
@@ -114,6 +120,7 @@ async fn register_session(
             version: PROTOCOL_VERSION,
             max_concurrent: endpoint.max_concurrent() as u32,
             capabilities: info.capabilities.clone(),
+            agents: info.agents.clone(),
         })
         .await
         .map_err(|_| EndpointError::TransportClosed)?;
@@ -263,6 +270,7 @@ mod tests {
             description: Some("linux builder".into()),
             token: RegisterToken::new(TOKEN.into()),
             capabilities: Vec::new(),
+            agents: Vec::new(),
         }
     }
 

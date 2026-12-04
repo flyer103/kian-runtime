@@ -117,6 +117,7 @@ fn qa_register(id: &str, token: &str, version: u32) -> EndpointFrame {
         version,
         max_concurrent: 3,
         capabilities: Vec::new(),
+        agents: Vec::new(),
     }
 }
 
@@ -177,7 +178,10 @@ fn qa_ok_result() -> ExecResult {
 
 #[test]
 fn qa_frame_goldens_v1_value_equality_and_round_trip() {
-    assert_eq!(PROTOCOL_VERSION, 3, "P1: server half is v3");
+    assert_eq!(
+        PROTOCOL_VERSION, 4,
+        "P1: server half is the current version"
+    );
 
     // register, full: exact value shape (description present).
     let full = qa_register("builder-1", "t0ken-not-a-secret", PROTOCOL_VERSION);
@@ -188,7 +192,7 @@ fn qa_frame_goldens_v1_value_equality_and_round_trip() {
             "endpoint_id": "builder-1",
             "description": "qa probe worker",
             "token": "t0ken-not-a-secret",
-            "version": 3,
+            "version": 4,
             "max_concurrent": 3,
         })
     );
@@ -200,6 +204,7 @@ fn qa_frame_goldens_v1_value_equality_and_round_trip() {
         version: PROTOCOL_VERSION,
         max_concurrent: 4,
         capabilities: Vec::new(),
+        agents: Vec::new(),
     };
     let bare_value = serde_json::to_value(&bare).unwrap();
     assert_eq!(
@@ -208,7 +213,7 @@ fn qa_frame_goldens_v1_value_equality_and_round_trip() {
             "type": "register",
             "endpoint_id": "builder-1",
             "token": "t0ken-not-a-secret",
-            "version": 3,
+            "version": 4,
             "max_concurrent": 4,
         })
     );
@@ -273,7 +278,7 @@ fn qa_frame_goldens_v1_value_equality_and_round_trip() {
             heartbeat_ms: None,
         })
         .unwrap(),
-        serde_json::json!({"type": "welcome", "v": 3, "heartbeat_ms": null})
+        serde_json::json!({"type": "welcome", "v": 4, "heartbeat_ms": null})
     );
 
     // encode → decode line round-trip over every endpoint-frame variant.
@@ -382,7 +387,7 @@ async fn qa_register_refusal_matrix_and_welcome_cadence() {
             reason: RefusalReason::VersionMismatch,
             detail: Some(text),
         }) => assert_eq!(
-            text, "server speaks KiandProto 3; worker announced 0",
+            text, "server speaks KiandProto 4; worker announced 0",
             "P10: fixed template, versions only"
         ),
         other => panic!("version_mismatch must be typed, got {other:?}"),
@@ -479,6 +484,7 @@ async fn qa_clamp_and_description_drop_are_non_fatal() {
             version: PROTOCOL_VERSION,
             max_concurrent: 0,
             capabilities: Vec::new(),
+            agents: Vec::new(),
         })
         .await;
     match client.recv().await {
@@ -802,6 +808,7 @@ impl QaFakeRoute {
         let worker = kian_exec::registration::RegisteredWorker {
             description: None,
             capabilities: Vec::new(),
+            agents: Vec::new(),
             id: id.to_string(),
             generation: 1,
             peer_addr: "127.0.0.1:59999".parse().unwrap(),

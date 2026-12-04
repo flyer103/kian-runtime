@@ -1,0 +1,439 @@
+//! RemoteAgentTool -- worker-delegated local agents as model-visible tools
+//! (KiandProto v4, ADR-125).
+//!
+//! One provider per worker endpoint carries the three tools the ADR fixes:
+//!
+//! - agent_run: the synchronous family, exactly like exec: it derives a
+//!   durable command id from the tool-call id, enqueues an agent row and
+//!   waits only for the deployment's queue wait bound. A timeout_ms above
+//!   that bound is refused before a row exists.
+//! - agent_start: the same command through the async job row, lease and
+//!   observer (mounted only when the deployment enabled async tools; the
+//!   stop tool is reused unchanged).
+//! - agent_list: a local read of the server's registry projection, no wire
+//!   round trip.
+//!
+//! The schemas never name an agent and never depend on what a worker
+//! declared (WORKER-MODEL section 5): a declaration change must not move a
+//! single prompt-prefix byte. The guard lives at invocation time: an agent
+//! the worker did not declare is a typed refusal that names agent_list, and
+//! a static-pin endpoint declares nothing at all (ADR-032 D4).
+
+use std::sync::Arc;
+
+use futures::future::BoxFuture;
+use serde_json::json;
+
+use kian_core::agent::{AgentCommand, AgentDeclaration, AgentKind, validate_agent_command};
+use kian_core::seams::{ToolCall, ToolError, ToolProvider, ToolResult, ToolSchema};
+
+use crate::async_tool::AsyncJobs;
+use crate::store::WorkerCommand;
+use crate::tool::command_id_for_tool_call;
+use crate::{ExecWaitError, ExpiredRow, RemoteExecBackend, WaitPolicy};
+
+/// How this endpoint's declaration is known (an assembly fact, never a
+/// declaration itself).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentSurface {
+    /// A registered worker (workers membership): its declaration rides the
+    /// register frame and the registry projection.
+    Registered,
+    /// A configured static pin (ADR-032 D4): it declares nothing.
+    StaticPin,
+}
+
+/// The agent_run / agent_start / agent_list surface for one endpoint.
+#[derive(Clone)]
+pub struct RemoteAgentTool {
+    backend: Arc<RemoteExecBackend>,
+    endpoint_id: String,
+    surface: AgentSurface,
+    jobs: Option<Arc<AsyncJobs>>,
+}
+
+impl RemoteAgentTool {
+    /// The registered-worker surface (no async half; add it with
+    /// `with_jobs` when the deployment mounts async tools).
+    pub fn new(backend: Arc<RemoteExecBackend>, endpoint_id: impl Into<String>) -> Self {
+        Self {
+            backend,
+            endpoint_id: endpoint_id.into(),
+            surface: AgentSurface::Registered,
+            jobs: None,
+        }
+    }
+
+    /// The static-pin surface: agent_run refuses before a row exists.
+    pub fn static_pin(backend: Arc<RemoteExecBackend>, endpoint_id: impl Into<String>) -> Self {
+        Self {
+            backend,
+            endpoint_id: endpoint_id.into(),
+            surface: AgentSurface::StaticPin,
+            jobs: None,
+        }
+    }
+
+    /// Attaches the async jobs engine the agent_start half admits through.
+    #[must_use]
+    pub fn with_jobs(mut self, jobs: Arc<AsyncJobs>) -> Self {
+        self.jobs = Some(jobs);
+        self
+    }
+
+    /// The endpoint this surface routes through.
+    pub fn endpoint_id(&self) -> &str {
+        &self.endpoint_id
+    }
+
+    /// The three schemas, in stable order (agent_run, agent_start,
+    /// agent_list); agent_start is present only when the deployment mounts
+    /// async tools, mirroring the start/stop pair.
+    pub fn agent_schemas(async_tools: bool) -> Vec<ToolSchema> {
+        let mut schemas = vec![ToolSchema {
+            name: "agent_run".into(),
+            description: "Hand one prompt to an agent CLI installed on the execution \
+                endpoint and return its final answer. The call waits only for the \
+                deployment's queue wait bound; a longer run is refused before anything \
+                is queued -- use agent_start for work that may outlive the bound, and \
+                never poll with sleep. The worker must have declared the adapter: call \
+                agent_list first (the declared set is worker state, not a schema)."
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "agent": {
+                        "type": "string",
+                        "description": "the declared agent adapter (see agent_list)"
+                    },
+                    "prompt": {"type": "string"},
+                    "cwd": {"type": "string"},
+                    "timeout_ms": {"type": "integer"}
+                },
+                "required": ["agent", "prompt"]
+            }),
+        }];
+        if async_tools {
+            schemas.push(ToolSchema {
+                name: "agent_start".into(),
+                description: "Start a long agent run on the execution endpoint and return \
+                    immediately with a job_id; the answer arrives later as an input message \
+                    (kian async_result). Use this for anything that may outlive the sync \
+                    agent_run wait bound; do not poll for it -- the completion arrives on \
+                    its own, and stop cancels the job row."
+                    .into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "agent": {
+                            "type": "string",
+                            "description": "the declared agent adapter (see agent_list)"
+                        },
+                        "prompt": {"type": "string"},
+                        "cwd": {"type": "string"}
+                    },
+                    "required": ["agent", "prompt"]
+                }),
+            });
+        }
+        schemas.push(ToolSchema {
+            name: "agent_list".into(),
+            description: "List the agent adapters this worker declared at registration. \
+                A local read of the server's registry projection -- no wire round trip. \
+                source says how fresh the evidence is: live, cached_declaration, or \
+                static_pin (a static endpoint pin declares nothing)."
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {},
+            }),
+        });
+        schemas
+    }
+
+    /// The declaration this endpoint is acting on, plus its freshness label.
+    async fn declaration(&self) -> Result<(Vec<AgentDeclaration>, &'static str), ToolError> {
+        if self.surface == AgentSurface::StaticPin {
+            return Ok((Vec::new(), "static_pin"));
+        }
+        let rows = self
+            .backend
+            .store()
+            .endpoints_lenient()
+            .await
+            .map_err(|e| ToolError::Execution(format!("worker registry: {e}")))?;
+        match rows.into_iter().find(|r| r.endpoint_id == self.endpoint_id) {
+            Some(row) => {
+                let source = if row.state == "online" {
+                    "live"
+                } else {
+                    "cached_declaration"
+                };
+                Ok((row.agents, source))
+            }
+            // Nothing durable is known yet (the worker never registered in
+            // this database). An honest empty declaration, never a guess.
+            None => Ok((Vec::new(), "cached_declaration")),
+        }
+    }
+
+    /// The invocation-time gate shared by both running tools: static pins
+    /// refuse, and an undeclared agent refuses with a hint at agent_list.
+    fn gate(
+        &self,
+        agent: &str,
+        declared: &[AgentDeclaration],
+        source: &str,
+        call_id: &str,
+    ) -> Option<ToolResult> {
+        if self.surface == AgentSurface::StaticPin {
+            return Some(ToolResult {
+                call_id: call_id.to_string(),
+                output: json!({
+                    "error": "agent runs require a registered worker; a static endpoint pin declares no agents",
+                    "rejected": true,
+                    "source": source,
+                }),
+                is_error: true,
+                redactions: Vec::new(),
+            });
+        }
+        if declared.iter().any(|d| d.name == agent) {
+            return None;
+        }
+        Some(ToolResult {
+            call_id: call_id.to_string(),
+            output: json!({
+                "error": format!(
+                    "worker {:?} did not declare agent {agent:?}", self.endpoint_id
+                ),
+                "rejected": true,
+                "declared": declared,
+                "source": source,
+                "hint": "call agent_list for this worker's declared adapters; a run needs \
+                         evidence the adapter was probed at registration",
+            }),
+            is_error: true,
+            redactions: Vec::new(),
+        })
+    }
+
+    async fn run(&self, call: ToolCall) -> Result<ToolResult, ToolError> {
+        let cmd = parse_agent_command(&call.arguments)?;
+        let (declared, source) = self.declaration().await?;
+        if let Some(refusal) = self.gate(&cmd.agent, &declared, source, &call.id) {
+            return Ok(refusal);
+        }
+        let wait_bound_ms =
+            u64::try_from(self.backend.queue_timeout().as_millis()).unwrap_or(u64::MAX);
+        if let Some(ms) = cmd.timeout_ms
+            && ms > wait_bound_ms
+        {
+            return Ok(ToolResult {
+                call_id: call.id,
+                output: json!({
+                    "error": format!(
+                        "timeout_ms {ms} exceeds the sync agent-run wait bound {wait_bound_ms} ms"
+                    ),
+                    "timed_out": false,
+                    "rejected": true,
+                    "wait_bound_ms": wait_bound_ms,
+                    "hint": "an agent run that may outlive the wait bound belongs in the async \
+                             agent_start tool, which returns a job id immediately and delivers \
+                             the answer as a later input; never poll with sleep",
+                }),
+                is_error: true,
+                redactions: Vec::new(),
+            });
+        }
+        let command_id = command_id_for_tool_call(&call.id);
+        let tool_call_ref = call.id.clone();
+        let (value, is_error) = match self
+            .backend
+            .tracked_command(
+                command_id,
+                &self.endpoint_id,
+                WorkerCommand::Agent(cmd),
+                Some(tool_call_ref),
+                WaitPolicy::Caller,
+            )
+            .await
+        {
+            Ok(outcome) => match outcome.to_agent() {
+                Ok(result) => (
+                    json!({
+                        "text": result.text,
+                        "exit_code": result.exit_code,
+                        "timed_out": result.timed_out,
+                        "stderr_tail": result.stderr_tail,
+                        "text_truncated": result.text_truncated,
+                    }),
+                    result.timed_out || result.exit_code != Some(0),
+                ),
+                Err(e) => (json!({"error": e.to_string()}), true),
+            },
+            Err(ExecWaitError::Timeout { row, bound_ms }) => (
+                json!({
+                    "error": "agent run timed out",
+                    "timed_out": true,
+                    "row_state": row.as_str(),
+                    "still_running": row.still_running(),
+                    "row_abandoned": matches!(
+                        row,
+                        ExpiredRow::Pending | ExpiredRow::Abandoned
+                    ),
+                    "wait_bound_ms": bound_ms,
+                    "hint": "this call stopped waiting; a still_running agent keeps executing on \
+                             the worker and its answer is discarded -- use agent_start for long \
+                             work and never poll with sleep",
+                }),
+                true,
+            ),
+            Err(ExecWaitError::Failure(e)) => (json!({"error": e.to_string()}), true),
+        };
+        Ok(ToolResult {
+            call_id: call.id,
+            output: value,
+            is_error,
+            redactions: Vec::new(),
+        })
+    }
+
+    async fn start(&self, call: ToolCall) -> Result<ToolResult, ToolError> {
+        let Some(jobs) = self.jobs.clone() else {
+            return Ok(ToolResult {
+                call_id: call.id,
+                output: json!({
+                    "error": "agent_start is not mounted: this deployment does not enable \
+                              superagent.async_tools",
+                    "rejected": true,
+                    "hint": "use agent_run, or enable superagent.async_tools",
+                }),
+                is_error: true,
+                redactions: Vec::new(),
+            });
+        };
+        let cmd = parse_agent_command(&call.arguments)?;
+        let (declared, source) = self.declaration().await?;
+        if let Some(refusal) = self.gate(&cmd.agent, &declared, source, &call.id) {
+            return Ok(refusal);
+        }
+        jobs.start_command(call, WorkerCommand::Agent(cmd)).await
+    }
+
+    async fn list(&self, call: ToolCall) -> Result<ToolResult, ToolError> {
+        let (agents, source) = self.declaration().await?;
+        Ok(ToolResult {
+            call_id: call.id,
+            output: json!({
+                "endpoint_id": self.endpoint_id,
+                "agents": agents,
+                "source": source,
+            }),
+            is_error: false,
+            redactions: Vec::new(),
+        })
+    }
+}
+
+impl ToolProvider for RemoteAgentTool {
+    fn schemas(&self) -> Vec<ToolSchema> {
+        Self::agent_schemas(self.jobs.is_some())
+    }
+
+    fn invoke(&self, call: ToolCall) -> BoxFuture<'static, Result<ToolResult, ToolError>> {
+        let this = self.clone();
+        Box::pin(async move {
+            match call.name.as_str() {
+                "agent_run" => this.run(call).await,
+                "agent_start" => this.start(call).await,
+                "agent_list" => this.list(call).await,
+                other => Err(ToolError::InvalidCall(format!("unknown tool {other:?}"))),
+            }
+        })
+    }
+}
+
+/// The argument contract both running tools share. The vocabulary is
+/// validated here (the closed set), and the core validator owns the prompt
+/// and cwd bounds.
+fn parse_agent_command(args: &serde_json::Value) -> Result<AgentCommand, ToolError> {
+    let agent = args
+        .get("agent")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ToolError::InvalidCall("'agent' must be a non-empty string".into()))?;
+    if AgentKind::parse(agent).is_none() {
+        return Err(ToolError::InvalidCall(format!(
+            "unknown agent {agent:?} (use codex | claude | dsh | hermes | kimi)"
+        )));
+    }
+    let prompt = args
+        .get("prompt")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| ToolError::InvalidCall("'prompt' must be a string".into()))?;
+    let cmd = AgentCommand {
+        agent: agent.to_string(),
+        prompt: prompt.to_string(),
+        cwd: args
+            .get("cwd")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        timeout_ms: args.get("timeout_ms").and_then(serde_json::Value::as_u64),
+    };
+    if let Err(e) = validate_agent_command(&cmd) {
+        return Err(ToolError::InvalidCall(e));
+    }
+    Ok(cmd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schemas_never_name_an_agent() {
+        let schemas = RemoteAgentTool::agent_schemas(true);
+        assert_eq!(
+            schemas.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            vec!["agent_run", "agent_start", "agent_list"]
+        );
+        let text = serde_json::to_string(&schemas).expect("schemas serialize");
+        for name in ["codex", "claude", "dsh", "hermes", "kimi"] {
+            assert!(
+                !text.contains(name),
+                "a schema must not bake in the adapter name {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn async_off_drops_only_the_start_tool() {
+        let schemas = RemoteAgentTool::agent_schemas(false);
+        assert_eq!(
+            schemas.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            vec!["agent_run", "agent_list"]
+        );
+    }
+
+    #[test]
+    fn parse_rejects_unknown_agents() {
+        let err = parse_agent_command(&json!({"agent": "gemini", "prompt": "hi"}))
+            .expect_err("unknown adapter");
+        assert!(err.to_string().contains("unknown agent"));
+    }
+
+    #[test]
+    fn parse_keeps_the_optional_fields() {
+        let cmd = parse_agent_command(&json!({
+            "agent": "codex",
+            "prompt": "hello",
+            "cwd": "sub",
+            "timeout_ms": 5000
+        }))
+        .expect("valid command");
+        assert_eq!(cmd.agent, "codex");
+        assert_eq!(cmd.cwd.as_deref(), Some("sub"));
+        assert_eq!(cmd.timeout_ms, Some(5000));
+    }
+}

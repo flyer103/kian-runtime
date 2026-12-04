@@ -17,13 +17,14 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use kian_core::agent::{AgentCommand, AgentDeclaration, AgentResult};
 use kian_core::fs::{FsCommand, FsResult};
 use kian_core::seams::{ExecCommand, ExecResult};
 
 /// Version of the KiandProto wire protocol implemented by this crate.
 /// Must equal `kian_endpoint::proto::PROTOCOL_VERSION` — asserted by the
 /// integration pairing tests.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// The closed register-refusal reason set (v1). Exactly five variants;
 /// a worker sending an unknown string gets a decode error, never a
@@ -111,6 +112,12 @@ pub enum ServerFrame {
     /// [`EndpointFrame::FsCommandResult`] carrying the same `id`.
     #[serde(rename = "fs_command")]
     FsCommandFrame { id: CommandId, cmd: FsCommand },
+    /// Run one delegation on the worker machine (v4, ADR-125); answer
+    /// with an [`EndpointFrame::AgentResultFrame`] carrying the same
+    /// `id`. The worker owns the launch policy: this frame carries an
+    /// adapter name, never an argv vector.
+    #[serde(rename = "agent_command")]
+    AgentCommandFrame { id: CommandId, cmd: AgentCommand },
     /// Liveness probe; the endpoint answers with an immediate heartbeat.
     Ping,
     /// Graceful close.
@@ -154,6 +161,13 @@ pub enum EndpointFrame {
         /// ≤16) and caches the accepted set.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         capabilities: Vec<String>,
+        /// The adapters the worker probed successfully at startup (v4,
+        /// ADR-125). Optional; omitted when empty, so every v3 register
+        /// byte is unchanged. Ordered by the worker's probe order; the
+        /// server re-sanitizes (closed vocabulary, unique, ≤8) and caches
+        /// the accepted set. Evidence, never authority.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        agents: Vec<AgentDeclaration>,
     },
     /// Liveness signal, emitted on the negotiated interval and on ping.
     /// `inflight` reports this connection's executing commands.
@@ -179,6 +193,16 @@ pub enum EndpointFrame {
         id: CommandId,
         #[serde(skip_serializing_if = "Option::is_none")]
         result: Option<FsResult>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<CommandError>,
+    },
+    /// Result of one [`ServerFrame::AgentCommandFrame`] (v4, ADR-125).
+    /// Exactly one of `result` / `error` is present.
+    #[serde(rename = "agent_result")]
+    AgentResultFrame {
+        id: CommandId,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        result: Option<AgentResult>,
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<CommandError>,
     },
@@ -223,10 +247,42 @@ impl EndpointFrame {
         }
     }
 
-    /// The correlation id when this is a result frame (either family).
+    /// Build a successful agent result frame (v4).
+    pub fn agent_ok(id: CommandId, result: AgentResult) -> Self {
+        Self::AgentResultFrame {
+            id,
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    /// Build a failed agent result frame (v4).
+    pub fn agent_failed(id: CommandId, error: CommandError) -> Self {
+        Self::AgentResultFrame {
+            id,
+            result: None,
+            error: Some(error),
+        }
+    }
+
+    /// The correlation id when this is a result frame (any family).
     pub fn command_id(&self) -> Option<CommandId> {
         match self {
-            Self::CommandResult { id, .. } | Self::FsCommandResult { id, .. } => Some(*id),
+            Self::CommandResult { id, .. }
+            | Self::FsCommandResult { id, .. }
+            | Self::AgentResultFrame { id, .. } => Some(*id),
+            _ => None,
+        }
+    }
+
+    /// Split an agent result frame into its outcome parts (v4).
+    pub fn agent_result_parts(
+        &self,
+    ) -> Option<(CommandId, Option<AgentResult>, Option<CommandError>)> {
+        match self {
+            Self::AgentResultFrame { id, result, error } => {
+                Some((*id, result.clone(), error.clone()))
+            }
             _ => None,
         }
     }
@@ -329,6 +385,7 @@ mod tests {
                 version,
                 max_concurrent,
                 capabilities,
+                agents,
             } => {
                 assert_eq!(endpoint_id, "builder-1");
                 assert_eq!(description, None);
@@ -336,16 +393,18 @@ mod tests {
                 assert_eq!(version, 1);
                 assert_eq!(max_concurrent, 4);
                 assert!(capabilities.is_empty());
+                assert!(agents.is_empty());
             }
             other => panic!("expected register, got {other:?}"),
         }
     }
 
-    /// v3 golden: a register frame carries an optional capability list;
-    /// the field is omitted (not `null`) when empty, keeping every v0–v2
-    /// register byte-identical.
+    /// v4 golden: a register frame carries an optional capability list
+    /// (v3) and an optional agent declaration (v4); each field is
+    /// omitted (not `null`) when empty, keeping older registers
+    /// byte-identical.
     #[test]
-    fn v3_golden_register_with_capabilities() {
+    fn v4_golden_register_with_capabilities_and_agents() {
         let frame = EndpointFrame::Register {
             endpoint_id: "iphone".into(),
             description: Some("iPhone worker".into()),
@@ -353,6 +412,10 @@ mod tests {
             version: PROTOCOL_VERSION,
             max_concurrent: 1,
             capabilities: vec!["exec".into(), "apple-calendar".into()],
+            agents: vec![AgentDeclaration {
+                name: "codex".into(),
+                version: "codex-cli 0.166.0".into(),
+            }],
         };
         assert_eq!(
             serde_json::to_value(&frame).unwrap(),
@@ -361,9 +424,10 @@ mod tests {
                 "endpoint_id": "iphone",
                 "description": "iPhone worker",
                 "token": "t0ken-not-a-secret",
-                "version": 3,
+                "version": 4,
                 "max_concurrent": 1,
-                "capabilities": ["exec", "apple-calendar"]
+                "capabilities": ["exec", "apple-calendar"],
+                "agents": [{"name": "codex", "version": "codex-cli 0.166.0"}]
             })
         );
         let empty = EndpointFrame::Register {
@@ -373,13 +437,26 @@ mod tests {
             version: PROTOCOL_VERSION,
             max_concurrent: 4,
             capabilities: Vec::new(),
+            agents: Vec::new(),
         };
-        assert!(
-            serde_json::to_value(&empty)
-                .unwrap()
-                .get("capabilities")
-                .is_none()
-        );
+        let wire = serde_json::to_value(&empty).unwrap();
+        assert!(wire.get("capabilities").is_none());
+        assert!(wire.get("agents").is_none());
+
+        // A v3 register (no agents key) still decodes; the list is empty.
+        let v3 = json!({
+            "type": "register",
+            "endpoint_id": "builder-1",
+            "token": "t0ken-not-a-secret",
+            "version": 3,
+            "max_concurrent": 4,
+            "capabilities": ["exec"]
+        });
+        let decoded: EndpointFrame = serde_json::from_value(v3).unwrap();
+        match decoded {
+            EndpointFrame::Register { agents, .. } => assert!(agents.is_empty()),
+            other => panic!("expected register, got {other:?}"),
+        }
     }
 
     /// v1: the endpoint-side bye frame is the same bytes as the server's.
@@ -412,6 +489,7 @@ mod tests {
             version: 1,
             max_concurrent: 4,
             capabilities: Vec::new(),
+            agents: Vec::new(),
         };
         assert!(!format!("{frame:?}").contains("t0ken-not-a-secret"));
         let back: RegisterToken = serde_json::from_value(json!("t0ken-not-a-secret")).unwrap();
@@ -595,6 +673,7 @@ mod tests {
                 version: PROTOCOL_VERSION,
                 max_concurrent: 4,
                 capabilities: Vec::new(),
+                agents: Vec::new(),
             },
             EndpointFrame::Register {
                 endpoint_id: "builder-1".into(),
@@ -603,6 +682,7 @@ mod tests {
                 version: PROTOCOL_VERSION,
                 max_concurrent: 4,
                 capabilities: Vec::new(),
+                agents: Vec::new(),
             },
             EndpointFrame::Heartbeat {
                 endpoint_id: "e".into(),

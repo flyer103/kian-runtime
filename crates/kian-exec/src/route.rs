@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 
+use kian_core::agent::{AgentCommand, AgentResult};
 use kian_core::fs::{FsCommand, FsResult};
 use kian_core::seams::{ExecCommand, ExecResult};
 
@@ -130,6 +131,42 @@ impl RouteTransport {
             }
         }
     }
+
+    /// Dispatch one agent run (v4, ADR-125). A static endpoint pin has no
+    /// agent declaration (it never registers), so the managed transport
+    /// refuses instead of dispatching into a worker that cannot answer.
+    pub async fn dispatch_agent_with_id(
+        &self,
+        id: CommandId,
+        cmd: AgentCommand,
+    ) -> Result<Result<AgentResult, CommandError>, ConnectionError> {
+        match self {
+            Self::Managed(_) => Err(ConnectionError::Protocol(
+                "agent runs require a registered worker; a static endpoint pin declares no agents"
+                    .into(),
+            )),
+            Self::Registered(registered) => registered.dispatch_agent_with_id(id, cmd).await,
+        }
+    }
+
+    pub async fn dispatch_agent_with_id_after_write(
+        &self,
+        id: CommandId,
+        cmd: AgentCommand,
+        written: oneshot::Sender<()>,
+    ) -> Result<Result<AgentResult, CommandError>, ConnectionError> {
+        match self {
+            Self::Managed(_) => Err(ConnectionError::Protocol(
+                "agent runs require a registered worker; a static endpoint pin declares no agents"
+                    .into(),
+            )),
+            Self::Registered(registered) => {
+                registered
+                    .dispatch_agent_with_id_after_write(id, cmd, written)
+                    .await
+            }
+        }
+    }
 }
 
 /// The server-side half of one registered worker connection: the
@@ -166,6 +203,7 @@ impl RegisteredTransport {
             version,
             description: _,
             capabilities: _,
+            agents: _,
             max_concurrent,
             writer,
             mut inbound,
@@ -249,6 +287,30 @@ impl RegisteredTransport {
                             ),
                         }
                     }
+                    EndpointFrame::AgentResultFrame { id, result, error } => {
+                        let outcome = match (result, error) {
+                            (Some(result), None) => Ok(DispatchReply::Agent(Ok(result))),
+                            (None, Some(error)) => Ok(DispatchReply::Agent(Err(error))),
+                            _ => {
+                                tracing::warn!(
+                                    endpoint = %pump.id,
+                                    command_id = %id,
+                                    "agent result frame must carry exactly one of result/error; dropping"
+                                );
+                                continue;
+                            }
+                        };
+                        match pump.pending.lock().unwrap().remove(&id) {
+                            Some(sender) => {
+                                let _ = sender.send(outcome);
+                            }
+                            None => tracing::debug!(
+                                endpoint = %pump.id,
+                                command_id = %id,
+                                "agent result for unknown command (already failed or duplicate)"
+                            ),
+                        }
+                    }
                     // Hello/register cannot reach steady state (the
                     // listener closes those); heartbeats above; bye ends
                     // the channel instead of travelling it.
@@ -306,7 +368,7 @@ impl RegisteredTransport {
             .await?
         {
             DispatchReply::Exec(outcome) => Ok(outcome),
-            DispatchReply::Fs(_) => Err(ConnectionError::Protocol(
+            DispatchReply::Fs(_) | DispatchReply::Agent(_) => Err(ConnectionError::Protocol(
                 "fs result on an exec command id".into(),
             )),
         }
@@ -323,7 +385,7 @@ impl RegisteredTransport {
             .await?
         {
             DispatchReply::Exec(outcome) => Ok(outcome),
-            DispatchReply::Fs(_) => Err(ConnectionError::Protocol(
+            DispatchReply::Fs(_) | DispatchReply::Agent(_) => Err(ConnectionError::Protocol(
                 "fs result on an exec command id".into(),
             )),
         }
@@ -341,7 +403,7 @@ impl RegisteredTransport {
             .await?
         {
             DispatchReply::Fs(outcome) => Ok(outcome),
-            DispatchReply::Exec(_) => Err(ConnectionError::Protocol(
+            DispatchReply::Exec(_) | DispatchReply::Agent(_) => Err(ConnectionError::Protocol(
                 "exec result on an fs command id".into(),
             )),
         }
@@ -358,8 +420,46 @@ impl RegisteredTransport {
             .await?
         {
             DispatchReply::Fs(outcome) => Ok(outcome),
-            DispatchReply::Exec(_) => Err(ConnectionError::Protocol(
+            DispatchReply::Exec(_) | DispatchReply::Agent(_) => Err(ConnectionError::Protocol(
                 "exec result on an fs command id".into(),
+            )),
+        }
+    }
+
+    /// Dispatch one agent run (v4) and await its correlated result.
+    pub async fn dispatch_agent_with_id(
+        &self,
+        id: CommandId,
+        cmd: AgentCommand,
+    ) -> Result<Result<AgentResult, CommandError>, ConnectionError> {
+        match self
+            .dispatch_frame(id, ServerFrame::AgentCommandFrame { id, cmd }, None)
+            .await?
+        {
+            DispatchReply::Agent(outcome) => Ok(outcome),
+            _ => Err(ConnectionError::Protocol(
+                "non-agent result on an agent command id".into(),
+            )),
+        }
+    }
+
+    pub async fn dispatch_agent_with_id_after_write(
+        &self,
+        id: CommandId,
+        cmd: AgentCommand,
+        written: oneshot::Sender<()>,
+    ) -> Result<Result<AgentResult, CommandError>, ConnectionError> {
+        match self
+            .dispatch_frame(
+                id,
+                ServerFrame::AgentCommandFrame { id, cmd },
+                Some(written),
+            )
+            .await?
+        {
+            DispatchReply::Agent(outcome) => Ok(outcome),
+            _ => Err(ConnectionError::Protocol(
+                "non-agent result on an agent command id".into(),
             )),
         }
     }

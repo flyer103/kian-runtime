@@ -28,6 +28,7 @@ use tokio::sync::{Notify, Semaphore, oneshot, watch};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+use kian_core::agent::AgentDeclaration;
 use kian_core::fs::{FsCommand, FsResult};
 use kian_core::seams::{ExecBackend, ExecCommand, ExecError, ExecResult};
 use kian_core::secrets::SecretRedactor;
@@ -74,6 +75,10 @@ pub enum ExpiredRow {
     /// A previous wait already abandoned this command id.
     Abandoned,
 }
+
+/// The declaration carried by a registration handoff (ADR-025/ADR-032/
+/// ADR-125): description, protocol version, capabilities, agents.
+type RouteDeclaration<'a> = Option<(Option<&'a str>, u32, &'a [String], &'a [AgentDeclaration])>;
 
 impl ExpiredRow {
     /// The vocabulary reported to the model, one word per observed state.
@@ -459,6 +464,7 @@ impl RemoteExecBackend {
     /// `description`/`protocol_version` on the registry row in the same
     /// upsert that marks it online, so a kian restart does not lose the
     /// catalog text before the worker re-registers.
+    #[allow(clippy::too_many_arguments)]
     pub async fn attach_route_with_declaration(
         &self,
         endpoint_id: impl Into<String>,
@@ -467,12 +473,13 @@ impl RemoteExecBackend {
         description: Option<&str>,
         protocol_version: u32,
         capabilities: &[String],
+        agents: &[AgentDeclaration],
     ) {
         self.attach_route_inner(
             endpoint_id.into(),
             transport,
             generation,
-            Some((description, protocol_version, capabilities)),
+            Some((description, protocol_version, capabilities, agents)),
         )
         .await;
     }
@@ -482,11 +489,11 @@ impl RemoteExecBackend {
         id: String,
         transport: RouteTransport,
         generation: u64,
-        declaration: Option<(Option<&str>, u32, &[String])>,
+        declaration: RouteDeclaration<'_>,
     ) {
         let status = transport.status();
         let registry = match declaration {
-            Some((description, protocol_version, capabilities)) => {
+            Some((description, protocol_version, capabilities, agents)) => {
                 self.core
                     .store
                     .upsert_endpoint_with_declaration(
@@ -497,6 +504,7 @@ impl RemoteExecBackend {
                         description,
                         protocol_version,
                         capabilities,
+                        agents,
                     )
                     .await
             }
@@ -681,6 +689,21 @@ impl RemoteExecBackend {
         .to_fs()
     }
 
+    /// Enqueue-first tracked execution of any command family, carrying
+    /// the raw completion value (the async observer's re-drive path,
+    /// ADR-008/ADR-125).
+    pub async fn tracked_command(
+        &self,
+        command_id: CommandId,
+        endpoint_id: &str,
+        command: WorkerCommand,
+        tool_call_ref: Option<String>,
+        policy: WaitPolicy,
+    ) -> Result<CommandOutcome, ExecWaitError> {
+        self.tracked(command_id, endpoint_id, command, tool_call_ref, policy)
+            .await
+    }
+
     /// The shared enqueue → park → correlate path for both command
     /// families. `policy` decides how long the caller waits after the row
     /// stops being `pending` (ADR-030); the enqueue half is identical.
@@ -697,6 +720,7 @@ impl RemoteExecBackend {
         // wait from it.
         let exec_bound_ms = match &command {
             WorkerCommand::Exec(cmd) => cmd.timeout_ms,
+            WorkerCommand::Agent(cmd) => cmd.timeout_ms,
             WorkerCommand::Fs(_) => None,
         };
         let route = self.core.route(endpoint_id);
@@ -1424,6 +1448,14 @@ async fn drive_row_inner(
             .await
             .map(|reply| match reply {
                 Ok(result) => CommandOutcome::Fs { result },
+                Err(error) => CommandOutcome::Err { error },
+            }),
+        WorkerCommand::Agent(cmd) => route
+            .transport
+            .dispatch_agent_with_id_after_write(row.command_id, cmd.clone(), written_tx)
+            .await
+            .map(|reply| match reply {
+                Ok(result) => CommandOutcome::Agent { result },
                 Err(error) => CommandOutcome::Err { error },
             }),
     };

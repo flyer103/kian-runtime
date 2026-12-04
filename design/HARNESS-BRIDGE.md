@@ -23,6 +23,14 @@ tools, sandbox, model choice and interaction model; kian keeps the durable sessi
 stream, control (steer/interrupt), recovery, audit and the channel/thread plumbing. The
 substrate never fights the harness over the interaction layer ([SPEC](../docs/SPEC.md) §1).
 
+Worker-side agent runs are **not** bridges. A worker-declared local agent
+(`codex`, `claude`, `dsh`, `hermes`, `kimi`) invoked by `agent_run` on a BYOM endpoint runs on the
+worker machine as one subprocess under the worker's own full-access launch policy and returns one
+tool result: no `LoopDriver`, no event mapping, no control frames, no bridge marker
+([WORKER-MODEL](WORKER-MODEL.md) §4.6,
+[ADR-125](decisions/ADR-125-worker-delegated-local-agents.md)). Nothing in this document governs that
+path, and a bridge never binds an exec machine ([ADR-049](decisions/ADR-049-per-agent-harness-selection.md)).
+
 In scope (phase 1): the shared bridge skeleton, the Claude Code and Codex adapters, a
 declarative approval policy, the durable bridge marker, capability matrix, config grammar,
 fixtures and conformance tests, and the live-smoke gates. The bridge crates ship in the
@@ -30,7 +38,8 @@ fixtures and conformance tests, and the live-smoke gates. The bridge crates ship
 
 Not in scope (phase 1), each with a named phase in §10: byte-level request capture
 (`step/request` for harness-owned calls), durable interactive `ask` approvals,
-harness-hook → kian-plugin bridging, cron per-schedule harness selection, ACP, and moving the out-of-tree `kian-ext-dsh` onto the shared skeleton.
+harness-hook → kian-plugin bridging, cron per-schedule harness selection, ACP, moving the out-of-tree `kian-ext-dsh` onto the shared skeleton, and worker-delegated local agents
+(a worker command family, not a bridge — [WORKER-MODEL](WORKER-MODEL.md) §4.6).
 
 ## 1. Terms and the split of truth
 

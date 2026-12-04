@@ -635,6 +635,7 @@ impl StoreWorkerDirectory {
                     description: row.description.clone(),
                     version: row.protocol_version,
                     capabilities: row.capabilities,
+                    agents: row.agents,
                     declaration_stale: true,
                     state,
                     last_seen_ms: row.last_heartbeat_ms,
@@ -651,6 +652,7 @@ impl StoreWorkerDirectory {
                 kian_exec::MemberState::Offline => kian_superagent::MemberState::Offline,
             };
             let capabilities = member.capabilities;
+            let agents = member.agents;
             views.insert(
                 id.clone(),
                 kian_superagent::MemberView {
@@ -658,6 +660,7 @@ impl StoreWorkerDirectory {
                     description: member.description,
                     version: Some(member.version),
                     capabilities,
+                    agents,
                     declaration_stale: false,
                     state,
                     last_seen_ms: member.last_seen_ms,
@@ -680,6 +683,7 @@ impl StoreWorkerDirectory {
                     description: ep.description.clone(),
                     version: None,
                     capabilities: Vec::new(),
+                    agents: Vec::new(),
                     declaration_stale: false,
                     state: kian_superagent::MemberState::Offline,
                     last_seen_ms: 0,

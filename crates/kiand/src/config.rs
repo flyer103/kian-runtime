@@ -112,6 +112,30 @@ pub struct FileConfig {
     pub dedupe_dir: Option<String>,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// ADR-125: worker-local adapter policy. The closed adapter set is
+    /// fixed by the kernel; this block only overrides binary paths,
+    /// disables adapters and bounds timeouts — it cannot add one.
+    #[serde(default)]
+    pub agents: AgentsFile,
+}
+
+/// The `agents:` block of `kiand.yaml` (ADR-125). Absent keys mean
+/// "probe the adapter on `PATH`, enabled, kernel defaults".
+#[derive(Debug, Default, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentsFile {
+    /// `agents.bins.<adapter>: /path/to/binary` overrides the `PATH`
+    /// lookup for one adapter.
+    #[serde(default)]
+    pub bins: std::collections::BTreeMap<String, String>,
+    /// `agents.disabled: [kimi]` skips both the probe and dispatch for
+    /// an adapter on this worker.
+    #[serde(default)]
+    pub disabled: Vec<String>,
+    /// Default run timeout when a command carries none.
+    pub timeout_ms: Option<u64>,
+    /// Bound for one `--version` probe.
+    pub probe_timeout_ms: Option<u64>,
 }
 
 /// The resolved daemon configuration.
@@ -142,6 +166,10 @@ pub struct Config {
     /// 1..=64 bytes, at most 16, unique. Refuse startup on a bad entry so
     /// the worker never sends a declaration the server would sanitize.
     pub capabilities: Vec<String>,
+    /// Worker-local agent adapter policy (ADR-125): binary overrides,
+    /// disabled adapters and the default/probe timeouts. The adapters
+    /// themselves are the kernel's closed set.
+    pub agents: kian_endpoint::AgentSettings,
 }
 
 impl Config {
@@ -239,6 +267,7 @@ pub fn resolve_with(env_get: EnvGetter<'_>, flags: Flags) -> Result<Config, Conf
         .map(|f| f.capabilities.clone())
         .unwrap_or_default();
     capabilities.extend(flags.capabilities.clone());
+    let agents = agents_from_file(file.as_ref().map(|f| f.agents.clone()).unwrap_or_default())?;
 
     let config = Config {
         endpoint_id,
@@ -253,8 +282,56 @@ pub fn resolve_with(env_get: EnvGetter<'_>, flags: Flags) -> Result<Config, Conf
         dedupe,
         dedupe_dir,
         capabilities,
+        agents,
     };
     validate(config)
+}
+
+/// Translate the `agents:` block into the endpoint's launch policy,
+/// refusing unknown adapters and out-of-range timeouts (ADR-125: the
+/// vocabulary is closed, so a typo must not silently disable an adapter).
+fn agents_from_file(file: AgentsFile) -> Result<kian_endpoint::AgentSettings, ConfigError> {
+    for name in file.bins.keys().chain(file.disabled.iter()) {
+        if kian_core::agent::AgentKind::parse(name).is_none() {
+            return Err(ConfigError::Invalid(format!(
+                "agents: `{name}` is not a known adapter (use codex | claude | dsh | hermes | kimi)"
+            )));
+        }
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for name in &file.disabled {
+        if !seen.insert(name.as_str()) {
+            return Err(ConfigError::Invalid(format!(
+                "agents: `{name}` is disabled more than once"
+            )));
+        }
+    }
+    let timeout_ms = file
+        .timeout_ms
+        .unwrap_or(kian_core::agent::AGENT_TIMEOUT_DEFAULT_MS);
+    if !(kian_core::agent::AGENT_TIMEOUT_MIN_MS..=kian_core::agent::AGENT_TIMEOUT_MAX_MS)
+        .contains(&timeout_ms)
+    {
+        return Err(ConfigError::Invalid(format!(
+            "agents.timeout_ms must be within {}..={}",
+            kian_core::agent::AGENT_TIMEOUT_MIN_MS,
+            kian_core::agent::AGENT_TIMEOUT_MAX_MS
+        )));
+    }
+    let probe_timeout_ms = file
+        .probe_timeout_ms
+        .unwrap_or(kian_endpoint::DEFAULT_PROBE_TIMEOUT_MS);
+    if probe_timeout_ms == 0 || probe_timeout_ms > 60_000 {
+        return Err(ConfigError::Invalid(
+            "agents.probe_timeout_ms must be within 1..=60000".into(),
+        ));
+    }
+    Ok(kian_endpoint::AgentSettings {
+        bins: file.bins,
+        disabled: file.disabled,
+        timeout_ms,
+        probe_timeout_ms,
+    })
 }
 
 /// Read + parse the config file. The default path is optional; an

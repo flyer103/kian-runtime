@@ -492,8 +492,9 @@ never restarts the server; a kian restart/upgrade requires no worker-side change
 and re-register). The decision record is
 [ADR-021](../design/decisions/ADR-021-runtime-worker-membership.md) (supersedes ADR-020 D5/D6/D7
 only); the worker-domain contract is [WORKER-MODEL](../design/WORKER-MODEL.md); the wire is
-KiandProto v3 ([API-CONTRACT](../design/API-CONTRACT.md) §8). **No new event kind, no new HTTP
-surface, no core change; wire v3 adds only the optional `register.capabilities` field, with dual
+KiandProto (v4 since [ADR-125](../design/decisions/ADR-125-worker-delegated-local-agents.md);
+[API-CONTRACT](../design/API-CONTRACT.md) §8). **No new event kind, no new HTTP
+surface, no core change; wire v3 added only the optional `register.capabilities` field, with dual
 goldens.** **Amendment (ADR-035)**: binding release and bounded idle reclaim — one ops method
 (`release_worker`), one `workers:` key (`release_after_ms`), and one additive engine primitive
 (`Engine::release_idle`, composed from the existing claim + batch-append primitives) — still no new
@@ -532,6 +533,32 @@ ops method; one wire bump (v1 → v2) and one additive queue migration (v3 `kind
 | Root + limits | `kiand --workspace-root` (default cwd, must exist); lexical `..` guard on both sides; 1 MiB read/write bounds; non-UTF-8 read is a typed `io` error surfaced as the local `{"error": …}` result; root is a guard, not a sandbox | landed |
 | Live deployment | Owner deployment (Vultr + local worker + WeChat) redeployed at v2; the L3 fs round-trip through the WeChat Router path is an owner-run result | landed (owner L3) |
 | Binary/streaming/fs_edit/glob, symlink-proof sandbox | Out of scope (WORKER-MODEL §9) | deferred |
+
+### Worker-delegated local agents (KiandProto v4)
+
+Scope: a bound worker session drives the **worker's own** coding agents (`codex`, `claude`, `dsh`,
+`hermes`, `kimi`) as ordinary tool calls — `agent_run` (synchronous), `agent_start` (the async
+job pair, with the existing `stop`), and `agent_list` (the declared set). The worker probes its
+machine at startup, declares only the adapters whose `--version` probe succeeded, and runs each
+command with its own full-access launch policy; the server sends a name, a prompt, a working
+directory and a kill bound, never argv or flags. Decision record:
+[ADR-125](../design/decisions/ADR-125-worker-delegated-local-agents.md); semantics:
+[WORKER-MODEL](../design/WORKER-MODEL.md) §4.6/§6/§9; wire:
+[API-CONTRACT](../design/API-CONTRACT.md) §8.1/§8.3/§8.8. **No new event kind, no new HTTP route,
+no new ops method, no core seam change; one wire bump (v3 → v4), one registry column, one
+async-job column.**
+
+| Item | Contents | Status |
+|------|----------|--------|
+| Wire v4 | `register.agents` (optional, ≤8, closed set `codex` / `claude` / `dsh` / `hermes` / `kimi`, `{name,version}`) plus the `agent_command`/`agent_result` frames; `PROTOCOL_VERSION = 4`; v3 frames keep their bytes; dual goldens; upgrade order kian-first with no shim (a v3 worker reads offline with rows parked) | landed |
+| Worker probe + declaration | `kiand` probes each configured adapter's `--version` once at startup under `agents.probe_timeout_ms` (5 000); only successful probes are declared; an undeclared adapter is refused at call time, never at registration | landed |
+| Worker-side launch policy | The adapter table lives in `kiand` config (`agents.bins`, `agents.disabled`, `agents.timeout_ms` 1 800 000); full-access flags are the worker's (no approval prompt, no sandbox); the wire carries no argv, environment, or model choice | landed |
+| Queue family | `exec_queue.kind = 'agent'` (no queue migration — TEXT, no CHECK) and `async_jobs.kind` (migration v8, `DEFAULT 'exec'`); agent rows share dispatch, settlement, bounded re-drive, the worker result cache and `queue_timeout` | landed |
+| Catalog | `endpoint_registry.agents` (migration v7) written by the same declaration upsert as `capabilities`; `list_workers`/`kian workers` serve the live or cached list under `declaration_stale`; static pins declare none and refuse runs | landed |
+| Model surface | `agent_run`/`agent_start`/`agent_list` mounted per worker endpoint; schemas byte-identical whether agents were declared or not (the name is an argument); a sync `timeout_ms` above the wait bound is refused before a row exists | landed |
+| Honest bounds | `AgentResult{text, exit_code, timed_out, stderr_tail, text_truncated}`: 1 MiB answer truncation, 4 KiB stderr tail, process-group kill at the run's bound, typed `spawn` error on a failed start, no fabricated answer | landed |
+| Not a bridge | No `LoopDriver`, no event mapping, no steer/interrupt of a live run, no agent-session resume; the answer is one tool result on the kian loop's events ([HARNESS-BRIDGE](../design/HARNESS-BRIDGE.md) §0; ADR-049 stands) | landed (boundary) |
+| Progress streaming, live steer/interrupt, resume, approval bridging, model selection, capability routing | Out of scope (WORKER-MODEL §9) | deferred |
 
 ### Thinking-mode reasoning replay (ADR-022)
 

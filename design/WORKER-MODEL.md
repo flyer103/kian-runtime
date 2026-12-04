@@ -167,9 +167,9 @@ When workers are configured, a worker session created without a binding keeps th
 
 ### 4.1 Queue before dispatch
 
-Every `exec`, `fs_list`, `fs_read`, and `fs_write` command creates a durable queue row keyed by the session's bound worker id before any transport write. The row carries the command family, command id, command payload or durable reference, attempt count, and current state.
+Every `exec`, `fs_list`, `fs_read`, `fs_write`, and `agent_run` command creates a durable queue row keyed by the session's bound worker id before any transport write. The row carries the command family, command id, command payload or durable reference, attempt count, and current state.
 
-One queue serves both families. A missing route is not an admission error: the row remains `pending` until a route appears or it becomes `abandoned` at `queue_timeout`. Settlement is durable; a duplicate command id reads the prior settled outcome, including the same timeout.
+One queue serves all three families. A missing route is not an admission error: the row remains `pending` until a route appears or it becomes `abandoned` at `queue_timeout`. Settlement is durable; a duplicate command id reads the prior settled outcome, including the same timeout.
 
 Attaching a route re-drives the id's `pending` and `inflight` rows; detaching leaves them durable. Every driver filters by its own worker id; there is no fallback route, any-online candidate, local substitution, or cross-worker dispatch.
 
@@ -180,6 +180,8 @@ A command may be dispatched again after a crash or reconnect. Its command id is 
 The worker also dedupes by command id. Before sending a result, it records the result in a bounded local cache with a 24-hour TTL. A re-dispatched cache hit is answered without re-execution; a duplicate arriving during the first execution joins it. A cache miss, oversized result, or disabled cache re-executes the command and never fabricates a result.
 
 Filesystem command replay preserves its payload: `fs_list` and `fs_read` are idempotent, and repeated `fs_write` uses the same path and bytes. Modification time may move; path and payload may not change.
+
+An agent run is not idempotent. The same command id re-executed after a result-cache miss is a second paid model turn, so the worker cache is the only replay protection and its 24-hour TTL and entry cap bound it (§4.6).
 
 ### 4.3 Bounded re-drive and NotWritten refund
 
@@ -236,6 +238,51 @@ automatic reclaim. It is never silently released while it can resume.
 A caller waits on the durable command id, not on a route, connection, or command frame. A detach,
 attach, replacement, restart, or reconnect does not sever the wait.
 
+### 4.6 Agent runs
+
+The worker also runs local coding agents: `codex`, `claude`, `dsh`, `hermes`, and `kimi`. A run is
+a command of the third family — `agent_command` on the wire, `agent` in the queue's `kind` column
+— with one durable row, one dedupe key, and one result.
+
+The server sends the adapter name, the prompt, an optional working directory, and an optional kill
+bound. It never sends argv, flags, environment, model choice, or approval policy. The worker owns
+that table: each adapter maps to a fixed command line with full-access flags — no approval prompt and
+no sandbox — and an undeclared name is refused before any process starts. Launch policy is
+deployment configuration because "run this agent with all of its permissions" is a property of the
+machine, not of the caller.
+
+What a run is not:
+
+- **Not an event source.** The session's events remain the kian ReAct loop's: one assistant turn with
+  a tool call, then one tool result carrying the run's final text. The adapter's transcript, tool
+  calls, sub-agents, and file edits stay inside the child process and never become kian events.
+- **Not steerable.** A run is one subprocess with a kill bound. `stop` settles the queue row and
+  discards a late result; it sends the agent nothing. The next run starts a fresh agent session —
+  there is no resume handle, because a harness-side session is not a kian session.
+- **Not incremental.** The result arrives when the process exits. A caller that must do other work
+  uses the asynchronous start tool and receives the answer as a job completion, exactly like any
+  other async command.
+- **Not retried by the queue.** At-least-once dispatch and the worker result cache apply as they do
+  to the other families; a cache miss is a second paid run, and no result is ever fabricated.
+
+The declaration (§5) records what the worker *probed* at startup; it is evidence, not authorization
+either way. The call-time guard is the live declaration plus the adapter table: an adapter that was
+never declared, or whose probe failed, is refused before a queue row exists, so the refusal cannot
+park, cannot be re-driven, and cannot consume budget. A declaration that went stale — the binary
+disappeared after a successful probe — surfaces as that adapter's own `spawn` error.
+
+The tools:
+
+| Tool | Shape | Bounds |
+|---|---|---|
+| `agent_run` | synchronous; the answer is the tool result | the same sync wait bound as `exec`; a `timeout_ms` above it is refused before a row exists |
+| `agent_start` | asynchronous job; returns a job id | the same job semantics as the async exec tool, including `stop` and completion delivery |
+| `agent_list` | read-only; the bound worker's declared agents | no argument beyond the worker id; a statically pinned endpoint reports an empty list with `source: "static_pin"` and refuses runs |
+
+No agent name, version, or declaration appears in a mounted schema or a prompt: the name is an
+argument value validated at call time, so a worker with five adapters and a worker with none present
+the same bytes to the model.
+
 ## 5. Catalog, discovery, and spawn authority
 
 The catalog is runtime data: the union of configured static ids and every id in the durable registry.
@@ -249,10 +296,11 @@ dispatch. It returns rows ordered by id with:
 - computed live state `online`, `offline`, or `draining`;
 - protocol version;
 - optional non-empty worker-declared capabilities;
+- optional non-empty worker-declared local agents, each as `{"name", "version"}` (§4.6);
 - the live bound worker session and thread, when one exists.
 
-For a registry-only id, description, protocol version, and capabilities may come from the
-last-declared cache, and the row includes `declaration_stale: true`. That flag describes declaration
+For a registry-only id, description, protocol version, capabilities, and declared agents may come
+from the last-declared cache, and the row includes `declaration_stale: true`. That flag describes declaration
 data only. It cannot change the computed state, make the worker bindable, or make a claim about the
 worker's live execution authority. A live registration omits the flag. An empty declaration omits
 its optional field.
@@ -275,7 +323,10 @@ selection before step 4 is advisory and may race with another admission.
 `spawn_worker.exec_worker` is a required plain non-empty string whenever membership is enabled. It is
 never an enum or a catalog object. The prompt contains one frozen instruction to call `list_workers`
 and never invent an id. Joins, leaves, state changes, and declaration changes therefore alter no
-prompt or schema byte. Capabilities appear only in result data.
+prompt or schema byte. Capabilities and declared agents appear only in result data; `agent_run`
+carries the agent name as an argument, so the mounted schema is byte-identical for a worker with five
+adapters and one with none. Whether a run is permitted is decided at call time from the live
+declaration, never from a schema.
 
 ## 6. Security boundary
 
@@ -305,17 +356,25 @@ The v2 filesystem commands resolve under `--workspace-root` and refuse `..`; `ex
 arbitrary programs as the same user, so filesystem commands add no authority. A symlink may still
 point outside the root.
 
+An agent run adds no authority either. The worker executes its own adapter with its own full-access
+flags, so a run is exactly as privileged as `exec` on that machine and reaches no host the worker
+could not already drive by running the same CLI. The server chooses the adapter name and the prompt;
+the worker chooses the command line. Because launch policy — binary, flags, environment, working
+directory handling — is worker configuration and never a wire field, a compromised or buggy server
+cannot point a run at an arbitrary program and a model cannot choose flags. The prompt is not a
+sandbox in either direction: the agent's own tools, hooks, and approvals decide what it may touch.
+
 Per-worker bearer tokens remain identity claims, not cryptographic machine attestation. Without mTLS,
 a deployment must treat a leaked token as full impersonation of that worker id.
 
 ## 7. Protocol version and upgrade policy
 
-The worker wire protocol is KiandProto v3. Both halves declare `PROTOCOL_VERSION = 3`
+The worker wire protocol is KiandProto v4. Both halves declare `PROTOCOL_VERSION = 4`
 independently and pin golden frames. The worker-domain frame set consists of registration
-(`register`, `welcome`, `heartbeat`, `bye`), command frames for `exec` and the v2 filesystem family,
-their correlated result frames, and the closed typed rejection set. Registration carries the peer's
-protocol revision and optional capabilities; `welcome` carries the server's revision and heartbeat
-cadence.
+(`register`, `welcome`, `heartbeat`, `bye`), command frames for `exec`, the v2 filesystem family, and
+the v4 agent family, their correlated result frames, and the closed typed rejection set.
+Registration carries the peer's protocol revision, optional capabilities, and optional declared local
+agents; `welcome` carries the server's revision and heartbeat cadence.
 
 Kian upgrades before workers. During the mixed-version window:
 
@@ -323,6 +382,8 @@ Kian upgrades before workers. During the mixed-version window:
   stays offline and no fake connection is reported.
 - A v0 worker that cannot use registration remains offline.
 - A v1 worker that lacks the filesystem frames is refused `version_mismatch` until upgraded.
+- A v3 worker that lacks the agent frames is refused `version_mismatch` until upgraded; a v4 worker
+  pointed at a v3 kian is refused the same way and keeps its bounded reconnect backoff.
 - Parked commands remain parked; none is lost or sent to a wrong machine.
 
 A peer whose declaration does not match the accepted revision is refused
@@ -349,6 +410,12 @@ integer rewrite, and silent translation would make a partially upgraded deployme
 | Listener shutdown | Shutdown | Send `bye` where possible, detach routes, preserve queued rows, and refuse new registrations. | All workers |
 | Filesystem path escapes root | Server lexical check, then worker re-check | Return a typed `io` result or `InvalidCall` before any write; never write outside the intended path. | That call |
 | Filesystem body over 1 MiB or non-UTF-8 read | Worker bound or decode | Return a typed `io` tool error; never truncate or partially write. | That call |
+| Agent run requested for an agent the worker does not declare | Live declaration check at call time | Refuse before a queue row exists, naming the declared adapters; create no row, dispatch nothing, and leave the mounted schema untouched. | That call |
+| Declared agent cannot start (binary removed, credentials expired) | Worker adapter spawn | Return the typed `spawn` command error and one audit line; never fabricate an answer and never retry with another adapter. | That run |
+| Agent run reaches its kill bound | Worker execution timeout | Kill the run's process group and return `timed_out: true` with a null exit code; keep whatever text the adapter produced and say it may be partial. | That run |
+| Agent answer over 1 MiB | Worker bound | Truncate to 1 MiB, set `text_truncated: true`, keep the exit code; never drop the run. | That run |
+| Agent run requested for a statically pinned endpoint | No declaration source | Report an empty list with `source: "static_pin"` and refuse every run; a static pin declares no agents. | That call |
+| Asynchronous agent job cancelled while the run is live | `stop` | Settle the job row cancelled and discard the late result; the subprocess keeps its own kill bound because the worker cannot see a stop. | That job |
 | Queue timeout | Timer | Move `pending` to `abandoned`; duplicate command ids receive the same timeout. | That command |
 | Drain dies or model call stalls | Lease expiry, provider timeout, or panic cleanup | Unwind bookkeeping, let the bounded takeover chain take over, and settle one honest end; never continue hiding a lost holder. | That thread; no command moves |
 | Bound thread ends `interrupted` or `failed` | Idle resumable projection with no live inbox or queue row | Hold the worker until explicit release or `workers.release_after_ms` reclaim. | That thread; no command moves |
@@ -385,6 +452,16 @@ to another worker.
   The effective bound is the maximum of static endpoint bounds and this value.
 - **No capability-based spawn authorization.** Spawn eligibility is identity, one-live-binding,
   ownership, speculation, and mandate. A declaration does not bypass any of them.
+- **Agents are declared adapters, not arbitrary programs.** The closed set is
+  `codex | claude | dsh | hermes | kimi`. The worker adds or removes an adapter by changing its own
+  configuration (`agents.*`), never through wire input, and a model selects among declared adapters
+  by name and nothing else. The server has no surface to add an adapter to a worker.
+- **No server-side agent harness on the worker path.** An agent run is a worker-side tool call with
+  the worker's own full-access launch policy; it is not a bridge ([HARNESS-BRIDGE](HARNESS-BRIDGE.md))
+  and not a `LoopDriver`. The session's events stay the kian ReAct loop's and the run's answer is one
+  tool result. Event mapping, progress streaming, steer, interrupt of a live run, resumption of an
+  agent session across runs, approval bridging, model or reasoning selection, and routing a run by
+  capability are all outside this domain.
 - **The worker filesystem surface is text-only.** `fs_list`, `fs_read`, and `fs_write` have 1 MiB
   bounds and use `--workspace-root` with a lexical `..` guard. Binary bodies, streaming or large
   files, `fs_edit`, glob, symlink-proof sandboxing, and filesystem tools on unbound Router sessions
@@ -404,7 +481,10 @@ to another worker.
   `workers.queue_redrive_grace_ms`, and `workers.release_after_ms`. The numeric defaults are
   `offline_after_ms: 30_000`, `queue_timeout_ms: 60_000`, `queue_max_redrives: 1`,
   `queue_redrive_grace_ms: 5_000`, and `release_after_ms: 300_000`; the remaining keys are
-  flags or environment-variable names with no numeric default.
+  flags or environment-variable names with no numeric default. The worker's adapter table is
+  `kiand`'s own surface — `agents.bins.<adapter>` (a binary-path override), `agents.disabled`,
+  `agents.timeout_ms` (1_800_000), and `agents.probe_timeout_ms` (5_000), overridable per run by the
+  command's `timeout_ms` — and takes no `workers.*` key.
 
 ## 10. Change protocol
 

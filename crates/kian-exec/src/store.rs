@@ -48,6 +48,7 @@ use sqlx::sqlite::{
 };
 use uuid::Uuid;
 
+use kian_core::agent::{AgentCommand, AgentDeclaration, AgentResult};
 use kian_core::fs::{FsCommand, FsResult};
 use kian_core::seams::{ExecCommand, ExecError, ExecResult};
 
@@ -112,16 +113,19 @@ impl QueueStatus {
 pub enum CommandOutcome {
     Ok { result: ExecResult },
     Fs { result: FsResult },
+    Agent { result: AgentResult },
     Err { error: CommandError },
 }
 
-/// The two command families the durable queue carries (ADR-023). The
-/// stored `kind` column disambiguates the payload and result JSON; rows
-/// written before the v3 migration carry the default `exec`.
+/// The three command families the durable queue carries (ADR-023,
+/// ADR-125). The stored `kind` column disambiguates the payload and result
+/// JSON; rows written before v3 carry the default `exec`, and rows written
+/// before v8 carry no agent run at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandKind {
     Exec,
     Fs,
+    Agent,
 }
 
 impl CommandKind {
@@ -130,13 +134,15 @@ impl CommandKind {
         match self {
             Self::Exec => "exec",
             Self::Fs => "fs",
+            Self::Agent => "agent",
         }
     }
 
-    fn from_str(raw: &str) -> Result<Self, QueueStoreError> {
+    pub(crate) fn from_str(raw: &str) -> Result<Self, QueueStoreError> {
         match raw {
             "exec" => Ok(Self::Exec),
             "fs" => Ok(Self::Fs),
+            "agent" => Ok(Self::Agent),
             other => Err(QueueStoreError::Corrupt(format!(
                 "unknown command kind {other:?}"
             ))),
@@ -144,12 +150,13 @@ impl CommandKind {
     }
 }
 
-/// One queued worker command: the `exec` family (unchanged wire shape) or
-/// the v2 filesystem family.
+/// One queued worker command: the `exec` family (unchanged wire shape),
+/// the v2 filesystem family, or the v4 agent-run family.
 #[derive(Debug, Clone, PartialEq)]
 pub enum WorkerCommand {
     Exec(ExecCommand),
     Fs(FsCommand),
+    Agent(AgentCommand),
 }
 
 impl From<ExecCommand> for WorkerCommand {
@@ -176,6 +183,7 @@ impl WorkerCommand {
         match self {
             Self::Exec(_) => CommandKind::Exec,
             Self::Fs(_) => CommandKind::Fs,
+            Self::Agent(_) => CommandKind::Agent,
         }
     }
 
@@ -183,7 +191,7 @@ impl WorkerCommand {
     pub fn as_exec(&self) -> Option<&ExecCommand> {
         match self {
             Self::Exec(cmd) => Some(cmd),
-            Self::Fs(_) => None,
+            Self::Fs(_) | Self::Agent(_) => None,
         }
     }
 
@@ -191,14 +199,15 @@ impl WorkerCommand {
     pub fn as_fs(&self) -> Option<&FsCommand> {
         match self {
             Self::Fs(cmd) => Some(cmd),
-            Self::Exec(_) => None,
+            Self::Exec(_) | Self::Agent(_) => None,
         }
     }
 
-    fn to_cmd_json(&self) -> Result<String, QueueStoreError> {
+    pub(crate) fn to_cmd_json(&self) -> Result<String, QueueStoreError> {
         let value = match self {
             Self::Exec(cmd) => serde_json::to_value(cmd),
             Self::Fs(cmd) => serde_json::to_value(cmd),
+            Self::Agent(cmd) => serde_json::to_value(cmd),
         }
         .map_err(|e| QueueStoreError::Corrupt(format!("cmd not serializable: {e}")))?;
         serde_json::to_string(&value)
@@ -219,6 +228,9 @@ impl CommandOutcome {
             Self::Fs { .. } => Err(ExecError::Io(
                 "fs result on the exec path (internal)".into(),
             )),
+            Self::Agent { .. } => Err(ExecError::Io(
+                "agent result on the exec path (internal)".into(),
+            )),
         }
     }
 
@@ -229,10 +241,30 @@ impl CommandOutcome {
             Self::Ok { .. } => Err(ExecError::Io(
                 "exec result on the fs path (internal)".into(),
             )),
+            Self::Agent { .. } => Err(ExecError::Io(
+                "agent result on the fs path (internal)".into(),
+            )),
             Self::Err { error } => Err(match error.code {
                 ErrorCode::Timeout => ExecError::Timeout,
                 _ => ExecError::Io(error.message),
             }),
+        }
+    }
+
+    /// The agent family's own mapping: its error shape is the tool-result
+    /// shape, not the exec seam's (an agent run that timed out is a
+    /// `timed_out` result field, and a nonzero exit is a result, not an
+    /// error).
+    pub fn to_agent(self) -> Result<AgentResult, ExecError> {
+        match self {
+            Self::Agent { result } => Ok(result),
+            Self::Err { error } => Err(match error.code {
+                ErrorCode::Timeout => ExecError::Timeout,
+                _ => ExecError::Io(error.message),
+            }),
+            Self::Ok { .. } | Self::Fs { .. } => Err(ExecError::Io(
+                "non-agent result on the agent path (internal)".into(),
+            )),
         }
     }
 
@@ -242,6 +274,10 @@ impl CommandOutcome {
                 .expect("exec results always serialize"),
             Self::Fs { result } => serde_json::to_string(&serde_json::json!({ "fs": result }))
                 .expect("fs results always serialize"),
+            Self::Agent { result } => {
+                serde_json::to_string(&serde_json::json!({ "agent": result }))
+                    .expect("agent results always serialize")
+            }
             Self::Err { error } => serde_json::to_string(&serde_json::json!({ "error": error }))
                 .expect("command errors always serialize"),
         }
@@ -271,6 +307,14 @@ impl CommandOutcome {
                 serde_json::from_value(result.clone())
                     .map(|result| Self::Fs { result })
                     .map_err(|e| QueueStoreError::Corrupt(format!("bad fs outcome: {e}")))
+            }
+            CommandKind::Agent => {
+                let result = value.get("agent").ok_or_else(|| {
+                    QueueStoreError::Corrupt("agent outcome carries no `agent`".into())
+                })?;
+                serde_json::from_value(result.clone())
+                    .map(|result| Self::Agent { result })
+                    .map_err(|e| QueueStoreError::Corrupt(format!("bad agent outcome: {e}")))
             }
         }
     }
@@ -323,6 +367,11 @@ pub struct EndpointRegistryRow {
     /// ADR-029), cached for the cold-start catalog. Empty means the latest
     /// declaration omitted it (or no declaration has happened yet).
     pub capabilities: Vec<String>,
+    /// The worker's last-declared **sanitized** local-agent list (v4,
+    /// ADR-125), cached for the cold-start catalog. Empty means the latest
+    /// declaration omitted it. A declaration is probe evidence, never
+    /// installation authority or execution permission.
+    pub agents: Vec<AgentDeclaration>,
 }
 
 /// Wall-clock milliseconds since the unix epoch (i64, matching the store's
@@ -431,6 +480,26 @@ const V6_QUEUE_DISPATCH_ATTEMPTS: Migration = Migration {
     up: "ALTER TABLE exec_queue ADD COLUMN dispatch_attempts INTEGER NOT NULL DEFAULT 0",
 };
 
+/// v7 — the worker-declared local-agent cache (KiandProto v4, ADR-125):
+/// the sanitized `[{name,version}]` list is JSON text on the existing
+/// registry projection. Additive nullable column; a pre-v7 row reads as
+/// "no declaration", and the live registration always wins over the cache.
+const V7_REGISTRY_AGENTS: Migration = Migration {
+    version: 7,
+    name: "v7_registry_agents",
+    up: "ALTER TABLE endpoint_registry ADD COLUMN agents TEXT",
+};
+
+/// v8 — the async job's command family (ADR-125): `agent_start` parks a
+/// row in the same table as `exec_start`, so the job row needs the same
+/// `kind` discriminator the queue row already has (v3). `DEFAULT 'exec'`
+/// keeps every pre-v8 row decoding as the exec family.
+const V8_ASYNC_JOBS_KIND: Migration = Migration {
+    version: 8,
+    name: "v8_async_jobs_kind",
+    up: "ALTER TABLE async_jobs ADD COLUMN kind TEXT NOT NULL DEFAULT 'exec'",
+};
+
 /// The registered adjacent sqlite chain, ordered v0 → head. Extensible by
 /// appending; committed entries are never edited.
 pub fn chain() -> &'static [Migration] {
@@ -442,6 +511,8 @@ pub fn chain() -> &'static [Migration] {
         V4_REGISTRY_DECLARATION,
         V5_REGISTRY_CAPABILITIES,
         V6_QUEUE_DISPATCH_ATTEMPTS,
+        V7_REGISTRY_AGENTS,
+        V8_ASYNC_JOBS_KIND,
     ]
 }
 
@@ -501,6 +572,22 @@ const PG_V6_QUEUE_DISPATCH_ATTEMPTS: Migration = Migration {
     up: "ALTER TABLE exec_queue ADD COLUMN dispatch_attempts BIGINT NOT NULL DEFAULT 0",
 };
 
+/// v7 (postgres chain) — the local-agent cache, pg DDL. Same version and
+/// name as the sqlite v7.
+const PG_V7_REGISTRY_AGENTS: Migration = Migration {
+    version: 7,
+    name: "v7_registry_agents",
+    up: "ALTER TABLE endpoint_registry ADD COLUMN agents TEXT",
+};
+
+/// v8 (postgres chain) — the async job's command family, pg DDL. Same
+/// version and name as the sqlite v8.
+const PG_V8_ASYNC_JOBS_KIND: Migration = Migration {
+    version: 8,
+    name: "v8_async_jobs_kind",
+    up: "ALTER TABLE async_jobs ADD COLUMN kind TEXT NOT NULL DEFAULT 'exec'",
+};
+
 /// The postgres chain: same versions, same names, same ordering as
 /// [`chain`] (enforced by `pg_chain_mirrors_sqlite_chain_versions_and_names`).
 pub fn pg_chain() -> &'static [Migration] {
@@ -512,6 +599,8 @@ pub fn pg_chain() -> &'static [Migration] {
         PG_V4_REGISTRY_DECLARATION,
         PG_V5_REGISTRY_CAPABILITIES,
         PG_V6_QUEUE_DISPATCH_ATTEMPTS,
+        PG_V7_REGISTRY_AGENTS,
+        PG_V8_ASYNC_JOBS_KIND,
     ]
 }
 
@@ -1117,6 +1206,7 @@ impl ExecStore {
         description: Option<&str>,
         protocol_version: u32,
         capabilities: &[String],
+        agents: &[AgentDeclaration],
     ) -> Result<(), QueueStoreError> {
         match self {
             Self::Sqlite(pool) => {
@@ -1129,6 +1219,7 @@ impl ExecStore {
                     description,
                     protocol_version,
                     capabilities,
+                    agents,
                 )
                 .await?
             }
@@ -1142,6 +1233,7 @@ impl ExecStore {
                     description,
                     protocol_version,
                     capabilities,
+                    agents,
                 )
                 .await?
             }
@@ -1185,6 +1277,10 @@ fn parse_row(row: crate::sqlite::QueueRow) -> Result<QueuedCommand, QueueStoreEr
         CommandKind::Fs => WorkerCommand::Fs(
             serde_json::from_str(&cmd)
                 .map_err(|e| QueueStoreError::Corrupt(format!("bad fs cmd json: {e}")))?,
+        ),
+        CommandKind::Agent => WorkerCommand::Agent(
+            serde_json::from_str(&cmd)
+                .map_err(|e| QueueStoreError::Corrupt(format!("bad agent cmd json: {e}")))?,
         ),
     };
     let status = QueueStatus::from_str(&status)?;

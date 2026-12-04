@@ -21,9 +21,11 @@ use uuid::Uuid;
 
 use std::path::PathBuf;
 
+use kian_core::agent::{AgentCommand, AgentKind};
 use kian_core::fs::{FsCommand, FsResult};
 use kian_core::seams::{ExecBackend, ExecCommand, ExecResult};
 
+use crate::agent::AgentSettings;
 use crate::dedupe::{Claim, ResultCache};
 use crate::proto::{CommandError, CommandId, EndpointFrame, PROTOCOL_VERSION, ServerFrame};
 
@@ -102,6 +104,8 @@ pub struct Endpoint {
     /// Recorded results (ADR-037), when the caller opted in: a duplicate
     /// dispatch is answered from here instead of being executed again.
     result_cache: Option<Arc<ResultCache>>,
+    /// Worker-local agent adapter policy (v4, ADR-125).
+    agent_settings: Arc<AgentSettings>,
 }
 
 impl Endpoint {
@@ -117,7 +121,23 @@ impl Endpoint {
             heartbeat_tap: None,
             semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT)),
             result_cache: None,
+            agent_settings: Arc::new(AgentSettings::default()),
         }
+    }
+
+    /// Install the worker-local agent policy (v4, ADR-125): binary
+    /// overrides, disabled adapters, the run timeout default and the probe
+    /// bound. The policy never adds an adapter.
+    #[must_use]
+    pub fn with_agents(mut self, settings: AgentSettings) -> Self {
+        self.agent_settings = Arc::new(settings);
+        self
+    }
+
+    /// The adapter policy this endpoint launches under.
+    #[must_use]
+    pub fn agent_settings(&self) -> &AgentSettings {
+        &self.agent_settings
     }
 
     /// Answer a re-dispatched command id from the recorded result instead
@@ -300,6 +320,9 @@ impl Endpoint {
                     }
                     Some(ServerFrame::FsCommandFrame { id, cmd }) => {
                         self.spawn_fs(id, cmd, &outbound, &inflight).await;
+                    }
+                    Some(ServerFrame::AgentCommandFrame { id, cmd }) => {
+                        self.spawn_agent(id, cmd, &outbound, &inflight).await;
                     }
                     Some(ServerFrame::Ping) => {
                         let info = HeartbeatInfo {
@@ -503,6 +526,84 @@ impl Endpoint {
             inflight.fetch_sub(1, Ordering::SeqCst);
             if outbound.send(frame).await.is_err() {
                 tracing::warn!(command_id = %id, "fs result dropped: connection closed");
+            }
+            drop(permit);
+        });
+    }
+
+    /// Run one delegated local agent under the worker-local adapter policy
+    /// (v4, ADR-125). Same permit, backpressure and ADR-037 record
+    /// discipline as the other two families: an agent run is **not**
+    /// idempotent, so the recorded result is the only replay protection.
+    async fn spawn_agent(
+        self: &Arc<Self>,
+        id: CommandId,
+        cmd: AgentCommand,
+        outbound: &mpsc::Sender<EndpointFrame>,
+        inflight: &Arc<AtomicUsize>,
+    ) {
+        let owner = match self.result_cache.as_ref() {
+            Some(cache) => match cache.claim(id) {
+                Claim::Cached(frame) => {
+                    tracing::info!(
+                        command_id = %id,
+                        "re-dispatch answered from the recorded result; not running the agent again"
+                    );
+                    let _ = outbound.send(frame).await;
+                    return;
+                }
+                Claim::Follower(mut rx) => {
+                    tracing::info!(
+                        command_id = %id,
+                        "duplicate agent dispatch joined the running run"
+                    );
+                    let outbound = outbound.clone();
+                    tokio::spawn(async move {
+                        if let Ok(frame) = rx.recv().await {
+                            let _ = outbound.send(frame).await;
+                        }
+                    });
+                    return;
+                }
+                Claim::Owner(guard) => Some((Arc::clone(cache), guard)),
+            },
+            None => None,
+        };
+        let permit = match self.semaphore.clone().acquire_owned().await {
+            Ok(permit) => permit,
+            Err(_) => return,
+        };
+        let settings = Arc::clone(&self.agent_settings);
+        let outbound = outbound.clone();
+        let inflight = inflight.clone();
+        inflight.fetch_add(1, Ordering::SeqCst);
+        tokio::spawn(async move {
+            let frame = match AgentKind::parse(&cmd.agent) {
+                Some(kind) => match crate::agent::run(kind, &cmd, &settings).await {
+                    Ok(result) => EndpointFrame::agent_ok(id, result),
+                    Err(error) => EndpointFrame::agent_failed(id, error.into()),
+                },
+                None => EndpointFrame::agent_failed(
+                    id,
+                    CommandError {
+                        code: crate::proto::ErrorCode::Spawn,
+                        message: format!(
+                            "unknown agent {:?} (use codex | claude | dsh | hermes | kimi)",
+                            cmd.agent
+                        ),
+                    },
+                ),
+            };
+            if let Some((cache, mut guard)) = owner {
+                cache.record(id, frame.clone()).await;
+                guard.disarm();
+            }
+            inflight.fetch_sub(1, Ordering::SeqCst);
+            if outbound.send(frame).await.is_err() {
+                tracing::warn!(
+                    command_id = %id,
+                    "connection lost before the agent result was delivered; delivery retries are server-side"
+                );
             }
             drop(permit);
         });

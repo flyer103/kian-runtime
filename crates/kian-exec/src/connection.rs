@@ -26,6 +26,7 @@ use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+use kian_core::agent::{AgentCommand, AgentResult};
 use kian_core::fs::{FsCommand, FsResult};
 use kian_core::seams::{ExecCommand, ExecResult};
 
@@ -295,7 +296,7 @@ impl ConnectionManager {
             .await?
         {
             DispatchReply::Exec(outcome) => Ok(outcome),
-            DispatchReply::Fs(_) => Err(ConnectionError::Protocol(
+            DispatchReply::Fs(_) | DispatchReply::Agent(_) => Err(ConnectionError::Protocol(
                 "fs result on an exec command id".into(),
             )),
         }
@@ -315,7 +316,7 @@ impl ConnectionManager {
             .await?
         {
             DispatchReply::Exec(outcome) => Ok(outcome),
-            DispatchReply::Fs(_) => Err(ConnectionError::Protocol(
+            DispatchReply::Fs(_) | DispatchReply::Agent(_) => Err(ConnectionError::Protocol(
                 "fs result on an exec command id".into(),
             )),
         }
@@ -334,7 +335,7 @@ impl ConnectionManager {
             .await?
         {
             DispatchReply::Fs(outcome) => Ok(outcome),
-            DispatchReply::Exec(_) => Err(ConnectionError::Protocol(
+            DispatchReply::Exec(_) | DispatchReply::Agent(_) => Err(ConnectionError::Protocol(
                 "exec result on an fs command id".into(),
             )),
         }
@@ -353,8 +354,50 @@ impl ConnectionManager {
             .await?
         {
             DispatchReply::Fs(outcome) => Ok(outcome),
-            DispatchReply::Exec(_) => Err(ConnectionError::Protocol(
+            DispatchReply::Exec(_) | DispatchReply::Agent(_) => Err(ConnectionError::Protocol(
                 "exec result on an fs command id".into(),
+            )),
+        }
+    }
+
+    /// Dispatch one agent run (v4, ADR-125) and await its correlated
+    /// result. Same permit/parking/correlation discipline as
+    /// [`ConnectionManager::dispatch_with_id`]: the agent family is a
+    /// third command family on the same wire, never an exec alias.
+    pub async fn dispatch_agent_with_id(
+        &self,
+        id: CommandId,
+        cmd: AgentCommand,
+    ) -> Result<Result<AgentResult, CommandError>, ConnectionError> {
+        match self
+            .dispatch_frame(id, ServerFrame::AgentCommandFrame { id, cmd }, None)
+            .await?
+        {
+            DispatchReply::Agent(outcome) => Ok(outcome),
+            _ => Err(ConnectionError::Protocol(
+                "non-agent result on an agent command id".into(),
+            )),
+        }
+    }
+
+    /// Agent-run twin of [`ConnectionManager::dispatch_with_id_after_write`].
+    pub async fn dispatch_agent_with_id_after_write(
+        &self,
+        id: CommandId,
+        cmd: AgentCommand,
+        written: tokio::sync::oneshot::Sender<()>,
+    ) -> Result<Result<AgentResult, CommandError>, ConnectionError> {
+        match self
+            .dispatch_frame(
+                id,
+                ServerFrame::AgentCommandFrame { id, cmd },
+                Some(written),
+            )
+            .await?
+        {
+            DispatchReply::Agent(outcome) => Ok(outcome),
+            _ => Err(ConnectionError::Protocol(
+                "non-agent result on an agent command id".into(),
             )),
         }
     }
@@ -602,6 +645,24 @@ async fn run_connection(shared: &Arc<Shared>) -> Result<(), ConnectionError> {
                         None => tracing::warn!(
                             command_id = %id,
                             "fs result for unknown command (already failed or duplicate)"
+                        ),
+                    }
+                }
+                Some(EndpointFrame::AgentResultFrame { id, result, error }) => {
+                    let outcome = match (result, error) {
+                        (Some(result), None) => Ok(DispatchReply::Agent(Ok(result))),
+                        (None, Some(error)) => Ok(DispatchReply::Agent(Err(error))),
+                        _ => break Err(ConnectionError::Protocol(format!(
+                            "agent result frame for {id} must carry exactly one of result/error"
+                        ))),
+                    };
+                    match shared.pending.lock().unwrap().remove(&id) {
+                        Some(sender) => {
+                            let _ = sender.send(outcome);
+                        }
+                        None => tracing::warn!(
+                            command_id = %id,
+                            "agent result for unknown command (already failed or duplicate)"
                         ),
                     }
                 }

@@ -70,6 +70,9 @@ pub struct RegisteredWorker {
     pub description: Option<String>,
     /// The sanitized capability declaration (v3, ADR-029).
     pub capabilities: Vec<String>,
+    /// The sanitized agent declaration (v4, ADR-125): probe evidence
+    /// only, never an installation or authority claim.
+    pub agents: Vec<kian_core::agent::AgentDeclaration>,
     pub max_concurrent: u32,
     pub writer: mpsc::Sender<ServerFrame>,
     pub inbound: mpsc::Receiver<EndpointFrame>,
@@ -523,27 +526,30 @@ impl RegistrationListener {
         // deadline.
         let first =
             tokio::time::timeout(self.config.register_deadline, next_frame(&mut lines)).await;
-        let (endpoint_id, description, token, version, max_concurrent, capabilities) = match first {
-            Ok(Some(EndpointFrame::Register {
-                endpoint_id,
-                description,
-                token,
-                version,
-                max_concurrent,
-                capabilities,
-            })) => (
-                endpoint_id,
-                description,
-                token,
-                version,
-                max_concurrent,
-                capabilities,
-            ),
-            _ => {
-                tracing::warn!(peer = %peer, "protocol: first frame must be register; closing");
-                return; // no reply frame, no half-registered state
-            }
-        };
+        let (endpoint_id, description, token, version, max_concurrent, capabilities, agents) =
+            match first {
+                Ok(Some(EndpointFrame::Register {
+                    endpoint_id,
+                    description,
+                    token,
+                    version,
+                    max_concurrent,
+                    capabilities,
+                    agents,
+                })) => (
+                    endpoint_id,
+                    description,
+                    token,
+                    version,
+                    max_concurrent,
+                    capabilities,
+                    agents,
+                ),
+                _ => {
+                    tracing::warn!(peer = %peer, "protocol: first frame must be register; closing");
+                    return; // no reply frame, no half-registered state
+                }
+            };
 
         // Validation order: version → token → identity → static pin.
         if version != PROTOCOL_VERSION {
@@ -617,6 +623,21 @@ impl RegistrationListener {
             );
         }
 
+        // v4 (ADR-125): same discipline for the agent declaration —
+        // unknown names, duplicates and over-limit lists are dropped
+        // with an audit line; registration still succeeds.
+        let declared_agents = agents.len();
+        let agents = kian_core::agent::sanitize_agents(&agents);
+        if agents.len() != declared_agents {
+            tracing::warn!(
+                endpoint_id = %endpoint_id,
+                peer = %peer,
+                declared = declared_agents,
+                accepted = agents.len(),
+                "dropped unknown, duplicate or over-limit agent declarations"
+            );
+        }
+
         // P8: clamp the announced cap.
         let max_concurrent = if max_concurrent == 0 {
             tracing::warn!(endpoint_id = %endpoint_id, "announced max_concurrent=0; clamping to 1");
@@ -668,6 +689,7 @@ impl RegistrationListener {
             description.clone(),
             version,
             capabilities.clone(),
+            agents.clone(),
             max_concurrent,
             peer,
             now,
@@ -687,6 +709,7 @@ impl RegistrationListener {
                 version,
                 description: description.clone(),
                 capabilities: capabilities.clone(),
+                agents: agents.clone(),
                 max_concurrent,
                 writer: writer_tx.clone(),
                 inbound: inbound_rx,

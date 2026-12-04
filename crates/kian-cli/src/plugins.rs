@@ -370,6 +370,7 @@ impl RegistrationSink for ExecRegistrationSink {
             let description = worker.description.clone();
             let protocol_version = worker.version;
             let capabilities = worker.capabilities.clone();
+            let agents = worker.agents.clone();
             let transport = RouteTransport::Registered(RegisteredTransport::new(worker));
             backend
                 .attach_route_with_declaration(
@@ -379,6 +380,7 @@ impl RegistrationSink for ExecRegistrationSink {
                     description.as_deref(),
                     protocol_version,
                     &capabilities,
+                    &agents,
                 )
                 .await;
         })
@@ -1524,6 +1526,13 @@ impl Plugin for SuperAgentPlugin {
             // dynamic) endpoints; every worker side mounts it filtered
             // by the agent's `tools:` list.
             worker_mounted.extend(kian_exec::RemoteFsTool::fs_schemas());
+            // (ADR-125) the worker-delegated agent surface: mounted for
+            // every worker endpoint regardless of what it declared — the
+            // declaration guard is invocation-time, so a declaration change
+            // never moves a prompt-prefix byte.
+            worker_mounted.extend(kian_exec::RemoteAgentTool::agent_schemas(
+                async_jobs_factory.is_some(),
+            ));
         }
         if let Some(pair) = &async_validation_pair {
             worker_mounted.extend(pair.schemas());
@@ -1546,7 +1555,24 @@ impl Plugin for SuperAgentPlugin {
                 let provider: Arc<dyn ToolProvider> = tool;
                 worker_tools.push(provider);
                 worker_tools.push(Arc::new(FilteredTools::new(
-                    Arc::new(RemoteFsTool::new(Arc::clone(&remote.backend), endpoint_id)),
+                    Arc::new(RemoteFsTool::new(
+                        Arc::clone(&remote.backend),
+                        endpoint_id.clone(),
+                    )),
+                    &self.worker_agent.tools,
+                )));
+                // (ADR-125) a configured endpoint is a static pin: it
+                // declares no agents, so the surface is mounted and refuses
+                // at invocation time.
+                let mut agent_tool = kian_exec::RemoteAgentTool::static_pin(
+                    Arc::clone(&remote.backend),
+                    endpoint_id.clone(),
+                );
+                if let Some(jobs_factory) = &async_jobs_factory {
+                    agent_tool = agent_tool.with_jobs(jobs_factory(&endpoint_id));
+                }
+                worker_tools.push(Arc::new(FilteredTools::new(
+                    Arc::new(agent_tool),
                     &self.worker_agent.tools,
                 )));
             }
@@ -1810,6 +1836,9 @@ impl Plugin for SuperAgentPlugin {
             let side_session = Arc::clone(&self.router_binding);
             let side_version = self.worker_agent.version;
             let side_jobs_factory = async_jobs_factory.clone();
+            // (ADR-125) the configured endpoints are static pins even on a
+            // lazily-built side: they declare no agents.
+            let side_static_ids: Arc<Vec<String>> = Arc::new(worker_order.clone());
             // (R15-C5): the sides drive spawned children in
             // configured-endpoint deployments — they carry the same
             // delegation bounds as the primary worker side.
@@ -1837,6 +1866,24 @@ impl Plugin for SuperAgentPlugin {
                     tools.push(Arc::new(kian_exec::AsyncToolPair::new(jobs_factory(id)))
                         as Arc<dyn ToolProvider>);
                 }
+                // (ADR-125) the worker-delegated agent surface, one per
+                // side; the guard is invocation-time so the schema set is
+                // identical across sides and across membership changes.
+                let mut agent_tool = if side_static_ids.iter().any(|s| s == id) {
+                    kian_exec::RemoteAgentTool::static_pin(
+                        Arc::clone(&side_backend),
+                        id.to_string(),
+                    )
+                } else {
+                    kian_exec::RemoteAgentTool::new(Arc::clone(&side_backend), id.to_string())
+                };
+                if let Some(jobs_factory) = &side_jobs_factory {
+                    agent_tool = agent_tool.with_jobs(jobs_factory(id));
+                }
+                tools.push(Arc::new(FilteredTools::new(
+                    Arc::new(agent_tool),
+                    &side_agent.tools,
+                )));
                 if side_recall {
                     tools.push(Arc::new(side_recall_tools.clone()) as Arc<dyn ToolProvider>);
                 }
