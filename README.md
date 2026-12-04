@@ -109,10 +109,11 @@ Read more: [docs/overview.md](docs/overview.md) (the model in one page),
 
 ## Install
 
-Four ways in, fastest first. Each one ends at the same `kian.yaml`.
+Four ways to install the kernel `kian`/`kiand` binaries, fastest first. Each one ends at the same
+`kian.yaml`.
 
 ```bash
-# 1. cargo (Rust stable 1.85+; installs both binaries)
+# 1. cargo (Rust stable 1.85+; installs both kernel binaries)
 cargo install kian-bin kiand
 
 # 2. container (no toolchain; state lives in the volume)
@@ -135,7 +136,9 @@ source path leaves them in `target/release/`. Both the image and the four archiv
 
 The extension workspace is a separate checkout: `kian-ext-host` (the reference bundle and its
 operator verbs) builds from [kian-ext](https://github.com/flyer103/kian-ext); the kernel binaries
-above do not include it.
+above do not include it. A config that declares an extension channel (`imessage`, `wechat`, `lark`)
+must run that host binary as `kian`; the [Vultr runbook](docs/runbook-kian-vultr.md#deploy) has the
+two-checkout build and cross-compile commands.
 
 ## Quickstart
 

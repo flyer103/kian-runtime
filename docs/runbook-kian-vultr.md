@@ -148,14 +148,35 @@ suspect.
 
 ## Deploy
 
-Server (build on a Linux host with rustup, or on the box itself):
+Server: the binary is the *extension host* from the kian-ext checkout, not the kernel-only
+`kian-bin`. A config that declares an extension channel (`imessage`, `wechat`, `lark`) refuses to
+start on a kernel-only build with `the kernel binary claims no extension channel types`, so build
+`kian-ext-host` and install it as `kian`.
+
+Build both checkouts. On Linux with rustup, or cross-compile from macOS with `cargo-zigbuild`
+(a glibc-2.17 binary; no Docker needed):
 
 ```bash
-cd <source> && cargo build --release -p kian-bin -p kiand
-install -m 0755 target/release/kian /opt/kian/bin/kian.new
+# server: extension host (links kian-cli + kian-bundle + the extension crates)
+(cd <kian-ext> && cargo zigbuild --release --target x86_64-unknown-linux-gnu \
+  -p kian-ext-host --bin kian-ext-host)
+
+# worker
+(cd <kian-runtime> && cargo zigbuild --release --target x86_64-unknown-linux-gnu -p kiand)
+```
+
+Then install and restart:
+
+```bash
+install -m 0755 <kian-ext>/target/x86_64-unknown-linux-gnu/release/kian-ext-host /opt/kian/bin/kian.new
 mv /opt/kian/bin/kian.new /opt/kian/bin/kian     # keep a kian.bak-<ts> beside it
 systemctl restart kian && systemctl is-active kian
+curl -sS 127.0.0.1:7433/healthz                  # {"ok":true,"version":"0.5.0"}
+kian --version                                   # kian 0.5.0
 ```
+
+The installed binary keeps the name `kian` and reports the kernel version, so `--version` and
+`healthz` agree. Keep timestamped backups of both binaries; roll back by restoring them.
 
 Workers: replace `~/bin/kiand` and restart the worker — mac-mini runs launchd
 `local.kian.worker` (`launchctl kickstart -k gui/$(id -u)/local.kian.worker`), the vultr worker runs
