@@ -197,6 +197,11 @@ pub async fn run(
         }
         let _ = std::fs::remove_file(path);
     }
+    if kind == AgentKind::Kimi
+        && let Some(answer) = kimi_stream_text(&text)
+    {
+        text = answer;
+    }
     let text = text.trim().to_string();
     let (text, truncated_at_file) = truncate_text(text);
 
@@ -274,12 +279,38 @@ fn launch_argv(kind: AgentKind, cmd: &AgentCommand, answer_file: Option<&Path>) 
             // Kimi Code CLI 2.x: `-p/--prompt` takes the prompt as the next
             // argv element, prompt mode is already non-interactive, and both
             // `--yolo` and `--auto` are rejected in combination with it
-            // (verified against Kimi Code CLI 2.9.0; ADR-126).
+            // (verified against Kimi Code CLI 2.9.0; ADR-126). The
+            // stream-json format keeps the answer distinct from the CLI's
+            // prose stream and its text-mode UI bullet.
             argv.push("-p".into());
             argv.push(cmd.prompt.clone());
+            argv.push("--output-format".into());
+            argv.push("stream-json".into());
         }
     }
     argv
+}
+
+/// Kimi Code CLI 2.x prompt mode emits one JSON object per line when asked
+/// for stream-json: meta records and assistant messages. The last assistant
+/// content is the answer; the plain text format prefixes it with a bullet and
+/// can leave stdout empty when the answer is streamed instead.
+fn kimi_stream_text(raw: &str) -> Option<String> {
+    let mut answer = None;
+    for line in raw.lines() {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if value.get("role").and_then(|role| role.as_str()) != Some("assistant") {
+            continue;
+        }
+        if let Some(content) = value.get("content").and_then(|content| content.as_str())
+            && !content.trim().is_empty()
+        {
+            answer = Some(content.to_string());
+        }
+    }
+    answer
 }
 
 fn temp_answer_path() -> std::path::PathBuf {
@@ -418,7 +449,23 @@ mod tests {
         assert_eq!(hermes, vec!["--yolo", "-z", "summarize the diff"]);
 
         let kimi = launch_argv(AgentKind::Kimi, &command(AgentKind::Kimi, None), None);
-        assert_eq!(kimi, vec!["-p", "summarize the diff"]);
+        assert_eq!(
+            kimi,
+            vec!["-p", "summarize the diff", "--output-format", "stream-json"]
+        );
+    }
+
+    #[test]
+    fn kimi_stream_json_keeps_the_last_assistant_message() {
+        let raw = concat!(
+            "{\"role\":\"meta\",\"type\":\"system.version\",\"version\":\"2.9.0\"}\n",
+            "{\"role\":\"assistant\",\"content\":\"first\"}\n",
+            "{\"role\":\"tool\",\"content\":\"Command executed successfully.\"}\n",
+            "{\"role\":\"assistant\",\"content\":\"alpha\\nbeta\"}\n",
+            "{\"role\":\"meta\",\"type\":\"session.resume_hint\",\"content\":\"resume\"}\n",
+        );
+        assert_eq!(kimi_stream_text(raw).as_deref(), Some("alpha\nbeta"));
+        assert_eq!(kimi_stream_text("not json\n"), None);
     }
 
     #[test]
