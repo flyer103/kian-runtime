@@ -271,8 +271,11 @@ fn launch_argv(kind: AgentKind, cmd: &AgentCommand, answer_file: Option<&Path>) 
             argv.push(cmd.prompt.clone());
         }
         AgentKind::Kimi => {
-            argv.push("--print".into());
-            argv.push("--yolo".into());
+            // Kimi Code CLI 2.x: `-p/--prompt` takes the prompt as the next
+            // argv element, prompt mode is already non-interactive, and both
+            // `--yolo` and `--auto` are rejected in combination with it
+            // (verified against Kimi Code CLI 2.9.0; ADR-126).
+            argv.push("-p".into());
             argv.push(cmd.prompt.clone());
         }
     }
@@ -415,7 +418,7 @@ mod tests {
         assert_eq!(hermes, vec!["--yolo", "-z", "summarize the diff"]);
 
         let kimi = launch_argv(AgentKind::Kimi, &command(AgentKind::Kimi, None), None);
-        assert_eq!(kimi, vec!["--print", "--yolo", "summarize the diff"]);
+        assert_eq!(kimi, vec!["-p", "summarize the diff"]);
     }
 
     #[test]

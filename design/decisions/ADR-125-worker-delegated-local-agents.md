@@ -2,6 +2,9 @@
 
 - **Status**: accepted (owner gate, 2026-12-03)
 - **Date**: 2026-12-03
+- Amended by [ADR-126](ADR-126-kimi-adapter-targets-kimi-code-cli.md): the `kimi` row targets Kimi
+  Code CLI 2.x (`-p/--prompt`) after `kimi-cli` 1.x was retired; the D2 table's kimi row and its
+  "unverified" note are the state at acceptance.
 - **Context**: [WORKER-MODEL](../WORKER-MODEL.md) §4/§5/§6/§7, [API-CONTRACT](../API-CONTRACT.md) §8,
   [HARNESS-BRIDGE](../HARNESS-BRIDGE.md), [ADR-032](ADR-032-worker-declared-capabilities.md),
   [ADR-049](ADR-049-per-agent-harness-selection.md)
