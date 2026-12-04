@@ -63,7 +63,7 @@ jobs:
       # toolchain package alone mixes host headers into the target build.
 
       - name: Build
-        run: cargo build --release --locked --target ${{ matrix.target }} -p kian-cli -p kiand
+        run: cargo build --release --locked --target ${{ matrix.target }} -p kian-bin -p kiand
 
       - name: Package
         run: |

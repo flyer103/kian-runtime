@@ -20,8 +20,10 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 # the process-spawning suites (CARGO_BIN_EXE_kian) live beside the bin target
-# that defines the variable.
-kian-testkit.workspace = true
+# that defines the variable. A path-only dev-dependency is dropped when the
+# crate is packaged, so the unpublished fixture crate never blocks a registry
+# release.
+kian-testkit = { path = "../kian-testkit" }
 kian-core.workspace = true
 kian-store.workspace = true
 kian-superagent.workspace = true
