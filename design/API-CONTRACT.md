@@ -535,27 +535,31 @@ table). Delivery-id dedupe is downstream, keyed `chan:<channel>:<event_id>` (the
 additionally spans sessions, [ADR-081](decisions/ADR-081-channel-dedupe-across-session-incarnations.md))
 — the webhook route itself does not keep a delivery table.
 
-## 8. KiandProto v3 — BYOM endpoint protocol
+## 8. KiandProto v4 — BYOM endpoint protocol
 
 Transport: TCP, one JSON object per line (UTF-8, no framing header). One bidirectional stream carries
-the whole conversation. Since v1 there are **two dial directions** over the same framing (v3 keeps
-both; v2 added the filesystem command pair, [ADR-023](decisions/ADR-023-worker-fs-tools.md), and v3
-adds the optional worker capability declaration, [ADR-032](decisions/ADR-032-worker-declared-capabilities.md)):
+the whole conversation. Since v1 there are **two dial directions** over the same framing (v4 keeps
+both; v2 added the filesystem command pair, [ADR-023](decisions/ADR-023-worker-fs-tools.md), v3 added
+the optional worker capability declaration,
+[ADR-032](decisions/ADR-032-worker-declared-capabilities.md), and v4 adds the worker-declared local
+agent list and the agent command pair,
+[ADR-125](decisions/ADR-125-worker-delegated-local-agents.md)):
 
 | Path | Who dials | Handshake | Use |
 |---|---|---|---|
-| **worker-dial** (v3) | the worker (`kiand --register-to`) | worker → `register`; server → `welcome` or `rejected` | dynamic membership ([WORKER-MODEL](WORKER-MODEL.md) §2) |
+| **worker-dial** (v4) | the worker (`kiand --register-to`) | worker → `register`; server → `welcome` or `rejected` | dynamic membership ([WORKER-MODEL](WORKER-MODEL.md) §2) |
 | **server-dial** (legacy) | the server (`kian-exec`), per the `endpoints:` config | endpoint → `hello`; server → `welcome` | static pinned workers |
 
 After a successful handshake both paths carry the same steady-state frames
-(`command`/`result`, `fs_command`/`fs_result`, `ping`/`heartbeat`/`bye`) on that one connection; a
-worker-dial connection *is* the command route for that worker id.
+(`command`/`result`, `fs_command`/`fs_result`, `agent_command`/`agent_result`,
+`ping`/`heartbeat`/`bye`) on that one connection; a worker-dial connection *is* the command route
+for that worker id.
 
-`PROTOCOL_VERSION = 3`, declared independently by both halves (`kian-exec` and `kian-endpoint`) and
+`PROTOCOL_VERSION = 4`, declared independently by both halves (`kian-exec` and `kian-endpoint`) and
 pinned by their own golden tests. A wire change updates both crates' goldens and bumps
 `PROTOCOL_VERSION` in both, in the same commit.
 
-### 8.1 Handshake — worker-dial (register mode, v3)
+### 8.1 Handshake — worker-dial (register mode, v4)
 
 1. The server opens a **private** registration listener (`workers.listen` in `kian.yaml`;
    loopback/RFC1918/CGNAT/IPv6-ULA; a public or wildcard bind refuses startup unless
@@ -596,9 +600,16 @@ and never reaches a model). `capabilities` (v3, optional): each name is lowercas
 `[a-z0-9._-]`, 1–64 bytes; at most 16, unique. The worker validates its own list at startup and
 refuses to boot on an invalid entry; the server re-sanitizes (trim, drop invalid/duplicate/
 over-limit) **with one audit line and the registration still succeeds** — a bad declaration never
-fails the handshake and never grants authority. `max_concurrent == 0` clamps to 1 with a `warn`.
+fails the handshake and never grants authority. `agents` (v4, optional): an ordered array of
+`{"name":<string>,"version":<string>}` where `name` is one of the closed set
+`codex | claude | dsh | hermes | kimi` (≤16 bytes, unique) and `version` is the adapter's sanitized
+`--version` line (≤64 bytes); at most 8 entries; omitted when empty. The worker declares only
+adapters whose startup probe succeeded, so the list is evidence of a successful probe at registration
+time — never authority and never a live guarantee. The server re-sanitizes (trim, drop unknown names,
+duplicates, over-limit entries and malformed versions) **with one audit line**, and the registration
+still succeeds. `max_concurrent == 0` clamps to 1 with a `warn`.
 
-### 8.2 Handshake — server-dial (legacy static endpoints, `hello` at v3)
+### 8.2 Handshake — server-dial (legacy static endpoints, `hello` at v4)
 
 Unchanged shape: endpoint → `hello {v, endpoint_id, max_concurrent}`; server → `welcome`. The
 `hello`/`welcome` frames name the protocol revision `v`; the `register` frame names it `version` —
@@ -613,6 +624,7 @@ Server → worker/endpoint:
 | `welcome` | `v` (protocol version), `heartbeat_ms` (optional; serializes `null` when absent — no `skip_serializing_if`) |
 | `command` | `id` (command UUID), `cmd` (`ExecCommand`) |
 | `fs_command` (v2) | `id` (command UUID), `cmd` (`FsCommand`) |
+| `agent_command` (v4) | `id` (command UUID), `cmd` (`AgentCommand`) |
 | `ping` | — |
 | `bye` | — |
 | `rejected` (v2) | `reason`, `detail` (optional; omitted — not `null` — when absent) |
@@ -622,10 +634,11 @@ Endpoint/worker → server:
 | `type` | Fields |
 |---|---|
 | `hello` | `v`, `endpoint_id`, `max_concurrent` |
-| `register` (v3) | `endpoint_id`, `description` (optional; omitted when absent), `token`, `version`, `max_concurrent`, `capabilities` (optional; omitted when empty; ≤16 unique names) |
+| `register` (v4) | `endpoint_id`, `description` (optional; omitted when absent), `token`, `version`, `max_concurrent`, `capabilities` (optional; omitted when empty; ≤16 unique names), `agents` (optional; omitted when empty; ≤8 declared adapters) |
 | `heartbeat` | `endpoint_id`, `ts_ms`, `inflight` |
 | `result` | `id` (command UUID), plus exactly one of `result` (`ExecResult`) or `error` (`CommandError`) |
 | `fs_result` (v2) | `id` (command UUID), plus exactly one of `result` (`FsResult`) or `error` (`CommandError`) |
+| `agent_result` (v4) | `id` (command UUID), plus exactly one of `result` (`AgentResult`) or `error` (`CommandError`) |
 | `bye` (v2) | — |
 
 `ExecCommand`: `{"argv":[<string>...],"env":{<string>:<string>},"cwd":<string>|null,"timeout_ms":<u64>|null}`.
@@ -645,6 +658,21 @@ re-checks the rule. Read and write bodies are bounded at 1 MiB each; a larger bo
 `FsResult`: `{"kind":"fs_list","entries":[...]}`, `{"kind":"fs_read","content":"<string>"}` or
 `{"kind":"fs_write","written":true}` — the exact local built-in tool result shapes. The server maps
 a failure onto the same honest `{"error": …}` tool result the local tools produce.
+
+`AgentCommand` (v4, ADR-125):
+`{"agent":"codex"|"claude"|"dsh"|"hermes"|"kimi","prompt":"<string>","cwd":<string>|null,"timeout_ms":<u64>|null}`.
+`prompt` is bounded at 256 KiB and refused by the server before a queue row exists; `cwd` is
+non-empty and never contains `..` (the §WORKER-MODEL 6 rule: a lexical guard, not a sandbox);
+`timeout_ms` is the worker's kill bound, clamped to 1 000…21 600 000 with `agents.timeout_ms`
+(1 800 000) as the default. The frame carries **no** argv, environment or flag: launch policy is the
+worker's adapter table.
+
+`AgentResult` (v4):
+`{"text":"<string>","exit_code":<i32>|null,"timed_out":<bool>,"stderr_tail":<string>|null,"text_truncated":<bool>}`.
+`text` is the adapter's final answer, truncated at 1 MiB with `text_truncated: true`; `stderr_tail`
+keeps at most the last 4 KiB of the CLI's stderr; `exit_code` is `null` exactly when the process did
+not exit normally (kill bound reached, spawn failed after the frame was accepted). A run that failed
+to spawn answers `error{code:"spawn"}` instead of a result.
 
 **v2 reason set (closed — no fallback, no `#[serde(other)]`)**, with the worker-side reaction each
 refusal demands:
@@ -727,6 +755,29 @@ Window consequences:
 - Static endpoints have no capability declaration in v3 (`hello` is unchanged); a static pin's
   catalog row omits the field. This is recorded as a non-goal, not an accident.
 
+### 8.8 Upgrade v3 → v4 (worker-declared local agents)
+
+**Upgrade order: kian first, workers second.** v4 is additive on the wire: every v3 frame keeps its
+bytes; the additions are the optional `agents` key on `register` and the
+`agent_command`/`agent_result` pair, and the handshake revision moves 3 → 4. There is **no
+compatibility shim**: a v3 worker is refused `version_mismatch` and stays offline until upgraded; a
+v4 worker pointed at a v3 kian is refused and keeps its bounded backoff. Window consequences:
+
+- A v3 worker reads offline (typed terminal refusal at the listener) while the v4 kian runs; its
+  parked rows stay parked — no lost work, no cross-worker dispatch.
+- The registry cache migration v7 adds a nullable `agents` TEXT column. `exec_queue.kind` accepts
+  the new `agent` value without a queue migration (TEXT, no CHECK constraint); `async_jobs`
+  migration v8 adds a nullable `kind` TEXT column with `DEFAULT 'exec'`. Pre-v7 rows read as an
+  empty declaration; pre-v8 async rows decode as the exec family.
+- A registration that omits `agents` clears the cached list (the latest declaration is the fact).
+  `list_workers`/`kian workers` keep serving registry-only ids, and `declaration_stale` now covers
+  the cached agents as well.
+- Static endpoints declare no agents in v4 (`hello` is unchanged); `agent_list` reports
+  `source: "static_pin"` and every agent run is refused. This is recorded as a non-goal, not an
+  accident.
+- A downgrade to v3 is unsupported while `kind='agent'` queue rows exist: a v3 kian cannot decode
+  them (the same property the v2 filesystem rows have).
+
 ## 9. Versioning and freeze
 
 ### 9.1 Frozen surface
@@ -737,9 +788,9 @@ Window consequences:
 - `/metrics` top-level keys and their meaning (nested fields additive).
 - `/healthz` status (always `200`) and its `ok` field (every other key is additive).
 - Webhook required headers and the status matrix.
-- KiandProto frame `type` values and payload field names within a `PROTOCOL_VERSION`; the v3
-  register (including `capabilities`)/rejected/fs frames and the closed five-reason set, pinned by
-  both halves' goldens.
+- KiandProto frame `type` values and payload field names within a `PROTOCOL_VERSION`; the v4
+  register (including `capabilities` and `agents`)/rejected/fs/agent frames and the closed
+  five-reason set, pinned by both halves' goldens.
 
 ### 9.2 Change classes
 
@@ -756,7 +807,8 @@ Window consequences:
   recorded instance: [ADR-021](decisions/ADR-021-runtime-worker-membership.md), §8.5; the v1 → v2
   bump (worker filesystem commands) is [ADR-023](decisions/ADR-023-worker-fs-tools.md), §8.6; the
   v2 → v3 bump (worker-declared capabilities) is
-  [ADR-032](decisions/ADR-032-worker-declared-capabilities.md), §8.7.
+  [ADR-032](decisions/ADR-032-worker-declared-capabilities.md), §8.7; the v3 → v4 bump (worker-
+  declared local agents) is [ADR-125](decisions/ADR-125-worker-delegated-local-agents.md), §8.8.
 
 ### 9.3 Version numbers
 

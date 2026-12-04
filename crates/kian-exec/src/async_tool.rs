@@ -54,6 +54,7 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::async_jobs::{AsyncEnqueueOutcome, AsyncJob, AsyncJobStatus};
+use crate::store::{CommandOutcome, WorkerCommand};
 use crate::tool::command_id_for_tool_call;
 use crate::{ExecWaitError, ExpiredRow, RemoteExecBackend, WaitPolicy};
 
@@ -93,6 +94,31 @@ fn store_error(e: crate::QueueStoreError) -> ToolError {
     ToolError::Execution(format!("async job store: {e}"))
 }
 
+/// The completion value one settled command row carries, by family.
+/// The exec family keeps its historical four-field shape; the agent
+/// family exposes the adapter's own result (ADR-125).
+fn outcome_json(outcome: CommandOutcome) -> serde_json::Value {
+    match outcome {
+        CommandOutcome::Ok { result } => json!({
+            "exit_code": result.exit_code,
+            "stdout": result.stdout,
+            "stderr": result.stderr,
+            "timed_out": result.timed_out,
+        }),
+        CommandOutcome::Agent { result } => json!({
+            "text": result.text,
+            "exit_code": result.exit_code,
+            "timed_out": result.timed_out,
+            "stderr_tail": result.stderr_tail,
+            "text_truncated": result.text_truncated,
+        }),
+        CommandOutcome::Fs { result } => {
+            json!({"fs": serde_json::to_value(&result).unwrap_or(serde_json::Value::Null)})
+        }
+        CommandOutcome::Err { error } => json!({"error": error.message}),
+    }
+}
+
 impl AsyncJobs {
     /// Builds the engine over the shared remote-exec backend. All
     /// jobs route through `endpoint_id` (the same route the sync
@@ -116,6 +142,17 @@ impl AsyncJobs {
     /// make sure exactly one observer drives it, return immediately.
     pub async fn start(self: &Arc<Self>, call: ToolCall) -> Result<ToolResult, ToolError> {
         let cmd = crate::tool::parse_exec(&call.arguments)?;
+        self.start_command(call, WorkerCommand::Exec(cmd)).await
+    }
+
+    /// The family-agnostic admit half (`start` is the exec family): the
+    /// v4 agent-run tool admits through the same row, observer and
+    /// completion bridge (ADR-125).
+    pub async fn start_command(
+        self: &Arc<Self>,
+        call: ToolCall,
+        command: WorkerCommand,
+    ) -> Result<ToolResult, ToolError> {
         // The invoking session is derived from the committed
         // tool/call event — the row cannot be admitted without it
         // (an honest error, never a guess).
@@ -128,7 +165,7 @@ impl AsyncJobs {
         let outcome = self
             .backend
             .store()
-            .insert_async_job(job_id, session, &self.endpoint_id, &cmd, Some(&call.id))
+            .insert_async_job(job_id, session, &self.endpoint_id, command, Some(&call.id))
             .await
             .map_err(store_error)?;
         if let AsyncEnqueueOutcome::Existing(row) = &outcome {
@@ -325,7 +362,7 @@ impl AsyncJobs {
             self.finish(job_id);
             return;
         }
-        let cmd = row.cmd.clone();
+        let command = row.cmd.clone();
         let tool_call_ref = row.tool_call_ref.clone();
         let endpoint_id = self.endpoint_id.clone();
         let backend = Arc::clone(&self.backend);
@@ -333,23 +370,15 @@ impl AsyncJobs {
             // ADR-030: the observer is not a parked drain, so it takes the
             // execution wait as well — bounded by the command's own
             // worker-side kill bound, and never row-mutating on expiry.
-            result = backend.exec_tracked_watched(
+            result = backend.tracked_command(
                 job_id,
                 &endpoint_id,
-                cmd,
+                command,
                 tool_call_ref,
                 WaitPolicy::Job,
             ) => {
                 let (status, value) = match result {
-                    Ok(r) => (
-                        AsyncJobStatus::Done,
-                        json!({
-                            "exit_code": r.exit_code,
-                            "stdout": r.stdout,
-                            "stderr": r.stderr,
-                            "timed_out": r.timed_out,
-                        }),
-                    ),
+                    Ok(outcome) => (AsyncJobStatus::Done, outcome_json(outcome)),
                     // Two distinct honest bounds: nothing ever dispatched the
                     // row (dispatch wait), or a worker ran it past its own
                     // kill bound and stopped answering (execution wait). The

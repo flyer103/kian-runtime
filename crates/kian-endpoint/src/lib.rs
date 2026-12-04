@@ -17,6 +17,7 @@
 //!
 //! Security boundary (DESIGN §4.4) is a future stake: no auth, no
 //! data-egress tiering, no credential-less use here yet.
+pub mod agent;
 pub mod dedupe;
 pub mod endpoint;
 pub mod executor;
@@ -25,6 +26,7 @@ pub mod proto;
 pub mod register;
 pub mod tcp;
 
+pub use agent::{AgentSettings, DEFAULT_PROBE_TIMEOUT_MS, probe, run as run_agent};
 pub use dedupe::{CacheOptions, Claim, OwnerGuard, ResultCache};
 pub use endpoint::{Endpoint, EndpointError, HeartbeatInfo, HeartbeatTap, ServerPeer};
 pub use executor::LocalExecutor;
@@ -49,6 +51,7 @@ mod tests {
             ("src/executor.rs", include_str!("executor.rs")),
             ("src/tcp.rs", include_str!("tcp.rs")),
             ("src/register.rs", include_str!("register.rs")),
+            ("src/agent.rs", include_str!("agent.rs")),
         ];
         // Assembled at runtime so this file itself stays free of the
         // literals it scans for.

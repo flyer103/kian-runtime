@@ -268,12 +268,12 @@ mod tests {
             job_id: uuid::Uuid::nil(),
             session: kian_core::model::SessionId(uuid::Uuid::nil()),
             endpoint_id: "ep1".into(),
-            cmd: kian_core::seams::ExecCommand {
+            cmd: kian_exec::store::WorkerCommand::Exec(kian_core::seams::ExecCommand {
                 argv: vec!["echo".into()],
                 env: Default::default(),
                 cwd: None,
                 timeout_ms: None,
-            },
+            }),
             status,
             tool_call_ref: Some("call-1".into()),
             result: Some(serde_json::json!({"exit_code": 0})),

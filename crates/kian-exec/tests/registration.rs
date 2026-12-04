@@ -108,6 +108,7 @@ fn info(id: &str, token: &str) -> RegisterInfo {
         description: Some("linux builder".into()),
         token: RegisterToken::new(token.into()),
         capabilities: Vec::new(),
+        agents: Vec::new(),
     }
 }
 
@@ -434,7 +435,7 @@ async fn version_mismatch_refused_typed() {
     reader.read_line(&mut line).await.unwrap();
     assert_eq!(
         line.trim(),
-        "{\"type\":\"rejected\",\"reason\":\"version_mismatch\",\"detail\":\"server speaks KiandProto 3; worker announced 0\"}"
+        "{\"type\":\"rejected\",\"reason\":\"version_mismatch\",\"detail\":\"server speaks KiandProto 4; worker announced 0\"}"
     );
     // The connection is closed after the refusal — EOF follows.
     let mut trailing = String::new();
@@ -607,7 +608,7 @@ async fn rate_bound_closes_sixth_attempt_without_reading() {
         let mut stream = TcpStream::connect(addr).await.unwrap();
         stream
             .write_all(
-                b"{\"type\":\"register\",\"endpoint_id\":\"bad\",\"token\":\"wrong\",\"version\":3,\"max_concurrent\":1}\n",
+                b"{\"type\":\"register\",\"endpoint_id\":\"bad\",\"token\":\"wrong\",\"version\":4,\"max_concurrent\":1}\n",
             )
             .await
             .unwrap();
@@ -623,7 +624,7 @@ async fn rate_bound_closes_sixth_attempt_without_reading() {
     let mut stream = TcpStream::connect(addr).await.unwrap();
     stream
         .write_all(
-            b"{\"type\":\"register\",\"endpoint_id\":\"bad\",\"token\":\"wrong\",\"version\":3,\"max_concurrent\":1}\n",
+            b"{\"type\":\"register\",\"endpoint_id\":\"bad\",\"token\":\"wrong\",\"version\":4,\"max_concurrent\":1}\n",
         )
         .await
         .unwrap();
@@ -648,7 +649,7 @@ async fn rate_bound_closes_sixth_attempt_without_reading() {
     let mut stream = TcpStream::connect(addr).await.unwrap();
     stream
         .write_all(
-            b"{\"type\":\"register\",\"endpoint_id\":\"bad\",\"token\":\"wrong\",\"version\":3,\"max_concurrent\":1}\n",
+            b"{\"type\":\"register\",\"endpoint_id\":\"bad\",\"token\":\"wrong\",\"version\":4,\"max_concurrent\":1}\n",
         )
         .await
         .unwrap();
@@ -671,6 +672,7 @@ async fn invalid_description_dropped_registration_kept() {
         description: Some("ctrl\u{7}bad".into()),
         token: RegisterToken::new(TOKEN.into()),
         capabilities: Vec::new(),
+        agents: Vec::new(),
     };
     let conn = tokio::spawn(connect_registered(
         endpoint(),
@@ -741,7 +743,7 @@ async fn welcome_carries_directed_heartbeat_cadence() {
     let mut stream = TcpStream::connect(addr).await.unwrap();
     stream
         .write_all(
-            b"{\"type\":\"register\",\"endpoint_id\":\"cadence\",\"token\":\"t0ken-not-a-secret\",\"version\":3,\"max_concurrent\":1}\n",
+            b"{\"type\":\"register\",\"endpoint_id\":\"cadence\",\"token\":\"t0ken-not-a-secret\",\"version\":4,\"max_concurrent\":1}\n",
         )
         .await
         .unwrap();
@@ -752,6 +754,6 @@ async fn welcome_carries_directed_heartbeat_cadence() {
         .unwrap();
     assert_eq!(
         line.trim(),
-        "{\"type\":\"welcome\",\"v\":3,\"heartbeat_ms\":10000}"
+        "{\"type\":\"welcome\",\"v\":4,\"heartbeat_ms\":10000}"
     );
 }

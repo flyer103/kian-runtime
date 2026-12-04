@@ -80,6 +80,7 @@ fn online(id: &str, capabilities: &[&str]) -> MemberView {
         description: Some("test member".to_string()),
         version: Some(1),
         capabilities: capabilities.iter().map(|cap| (*cap).to_string()).collect(),
+        agents: Vec::new(),
         declaration_stale: false,
         state: MemberState::Online,
         last_seen_ms: 1_000_000,

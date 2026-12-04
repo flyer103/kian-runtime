@@ -3120,6 +3120,12 @@ impl RouterTools {
                     // prompt or a schema byte.
                     row["capabilities"] = json!(view.capabilities);
                 }
+                if !view.agents.is_empty() {
+                    // The worker-declared, sanitized adapter set (v4,
+                    // ADR-125): probe evidence, never installation
+                    // authority. Result-only; never a prompt or schema byte.
+                    row["agents"] = json!(view.agents);
+                }
                 if view.declaration_stale {
                     // ADR-025: the description/version are the durable
                     // last declaration, not this process's live facts.
@@ -6635,6 +6641,7 @@ mod tests {
                 description: None,
                 version: Some(1),
                 capabilities: Vec::new(),
+                agents: Vec::new(),
                 declaration_stale: false,
                 state,
                 last_seen_ms: 0,

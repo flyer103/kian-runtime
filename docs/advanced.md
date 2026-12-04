@@ -388,9 +388,9 @@ export KIAN_WORKER_TOKEN=...   # unset/blank refuses server startup (fail-closed
 # on the worker machine (reach the listener over an SSH tunnel or Tailscale):
 cargo run -p kiand -- --register-to 127.0.0.1:7400 --endpoint-id mac-mini \
   --description "local macOS dev machine" --workspace-root . \
-  --capability exec --capability fs          # registers over KiandProto v3; capabilities
-                                            # are cached for list_workers / kian workers
-kian workers                   # read-only operator view: id, state, capabilities, bound session
+  --capability exec --capability fs          # registers over KiandProto v4; capabilities
+                                            # and probed agents are cached for list_workers
+kian workers                   # read-only operator view: id, state, capabilities, agents, bound session
 ```
 
 Joining makes the worker spawnable immediately (`list_workers` shows it `online`); leaving —
@@ -408,6 +408,43 @@ a command-execution surface under the shared token (or an enrolled worker's own 
 the supported shape. A worker on the server itself is an ordinary static `endpoints:` pin (kian
 dials it, so it needs no token), and the local worker's `--description` is what the Router sees in
 `list_workers` when it picks a machine.
+
+#### Worker-delegated local agents (KiandProto v4)
+
+A worker can also run its **own** coding agents: `kiand` probes the adapters installed on its
+machine at startup and declares the ones whose `--version` answered. A bound worker session then
+calls `agent_run` (synchronous), `agent_start` (the async pair, with the existing `stop`) or
+`agent_list`; the wire carries a name, a prompt, a working directory and a kill bound — never argv,
+flags or a model, so launch policy stays on the worker
+([ADR-125](../design/decisions/ADR-125-worker-delegated-local-agents.md),
+[WORKER-MODEL.md](../design/WORKER-MODEL.md) §4.6).
+
+```yaml
+# kiand.yaml on the worker machine
+endpoint_id: mac-mini
+register_to: "127.0.0.1:7400"
+workspace_root: .
+agents:
+  bins:
+    codex: /opt/homebrew/bin/codex   # override the PATH lookup for one adapter
+  disabled: [kimi]                   # skip both the probe and dispatch for one adapter
+  timeout_ms: 1800000                # default run bound (the worker's kill bound)
+  probe_timeout_ms: 5000             # bound for one `--version` probe
+```
+
+```bash
+# the worker machine: probes each adapter once, then declares what answered
+cargo run -p kiand -- --config kiand.yaml
+# the server machine: the cached declaration
+kian workers --json | jq '.workers[] | {id, agents}'
+```
+
+The closed adapter set is `codex`, `claude`, `dsh`, `hermes`, `kimi`; a declaration is evidence
+of a successful probe, not authority, and an undeclared adapter is refused at call time with a hint
+to read `agent_list` (a static `endpoints:` pin declares none and refuses every run). Each run is
+one ordinary tool result — the worker's answer, its exit code, `timed_out` and at most the last
+4 KiB of stderr; there is no event mapping, no steering a live run and no agent-session resume
+([HARNESS-BRIDGE.md](../design/HARNESS-BRIDGE.md) §0).
 
 ## Postgres and multi-replica
 

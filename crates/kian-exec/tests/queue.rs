@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
+use kian_core::agent::AgentDeclaration;
 use kian_core::seams::{ExecBackend, ExecCommand, ExecError, ExecResult};
 use kian_endpoint::Endpoint;
 use kian_exec::proto::CommandId;
@@ -632,6 +633,10 @@ async fn registry_last_declaration_survives_reopen_and_heartbeat_keeps_it() {
             Some("linux builder"),
             2,
             &["exec".into(), "apple-calendar".into()],
+            &[AgentDeclaration {
+                name: "codex".into(),
+                version: "codex-cli 0.166.0".into(),
+            }],
         )
         .await
         .unwrap();
@@ -649,6 +654,9 @@ async fn registry_last_declaration_survives_reopen_and_heartbeat_keeps_it() {
     assert_eq!(row.description.as_deref(), Some("linux builder"));
     assert_eq!(row.protocol_version, Some(2));
     assert_eq!(row.capabilities, vec!["exec", "apple-calendar"]);
+    assert_eq!(row.agents.len(), 1);
+    assert_eq!(row.agents[0].name, "codex");
+    assert_eq!(row.agents[0].version, "codex-cli 0.166.0");
     store.close().await;
 
     let store = ExecStore::open(&db).await.unwrap();
@@ -662,6 +670,7 @@ async fn registry_last_declaration_survives_reopen_and_heartbeat_keeps_it() {
     assert_eq!(row.description.as_deref(), Some("linux builder"));
     assert_eq!(row.protocol_version, Some(2));
     assert_eq!(row.capabilities, vec!["exec", "apple-calendar"]);
+    assert_eq!(row.agents.len(), 1, "agents survive a reopen");
 
     store
         .upsert_endpoint_with_declaration(
@@ -671,6 +680,7 @@ async fn registry_last_declaration_survives_reopen_and_heartbeat_keeps_it() {
             "online",
             None,
             3,
+            &[],
             &[],
         )
         .await
@@ -685,6 +695,7 @@ async fn registry_last_declaration_survives_reopen_and_heartbeat_keeps_it() {
     assert_eq!(row.description, None);
     assert_eq!(row.protocol_version, Some(3));
     assert!(row.capabilities.is_empty(), "latest declaration clears");
+    assert!(row.agents.is_empty(), "latest declaration clears agents");
     store.close().await;
     let _ = std::fs::remove_file(&db);
 }

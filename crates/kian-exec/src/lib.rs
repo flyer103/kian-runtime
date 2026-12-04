@@ -37,6 +37,7 @@
 //! Command ids are correlation ids; the durable ones derive from the
 //! calling tool-call id (ADR-007).
 
+pub mod agent_tool;
 pub mod async_jobs;
 pub mod async_tool;
 pub mod backend;
@@ -54,6 +55,7 @@ pub mod watchdog;
 mod postgres;
 mod sqlite;
 
+pub use agent_tool::{AgentSurface, RemoteAgentTool};
 pub use async_jobs::{AsyncEnqueueOutcome, AsyncJob, AsyncJobStatus};
 pub use async_tool::{
     AsyncExecTool, AsyncJobs, AsyncResultSink, AsyncToolPair, SessionForCall, StopTool,

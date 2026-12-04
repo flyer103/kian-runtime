@@ -267,6 +267,7 @@ fn view(id: &str, state: MemberState) -> MemberView {
         description: Some(format!("the {id} QA worker")),
         version: Some(1),
         capabilities: Vec::new(),
+        agents: Vec::new(),
         declaration_stale: false,
         state,
         last_seen_ms: 10_000,

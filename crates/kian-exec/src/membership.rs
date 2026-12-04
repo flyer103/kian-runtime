@@ -37,6 +37,9 @@ pub struct MemberSnapshot {
     /// ADR-029). Config-independent live facts; the durable cache keeps
     /// the last declaration for registry-only ids.
     pub capabilities: Vec<String>,
+    /// The sanitized agents declared in this registration (v4, ADR-125).
+    /// Probe evidence only; the durable cache keeps the last declaration.
+    pub agents: Vec<kian_core::agent::AgentDeclaration>,
     /// +1 on every accepted registration (replace included).
     pub generation: u64,
     pub max_concurrent: u32,
@@ -90,6 +93,7 @@ pub(crate) struct MemberEntry {
     pub(crate) description: Option<String>,
     pub(crate) version: u32,
     pub(crate) capabilities: Vec<String>,
+    pub(crate) agents: Vec<kian_core::agent::AgentDeclaration>,
     pub(crate) generation: u64,
     pub(crate) max_concurrent: u32,
     pub(crate) peer_addr: SocketAddr,
@@ -106,6 +110,7 @@ impl MemberEntry {
             description: self.description.clone(),
             version: self.version,
             capabilities: self.capabilities.clone(),
+            agents: self.agents.clone(),
             generation: self.generation,
             max_concurrent: self.max_concurrent,
             peer_addr: self.peer_addr,
@@ -178,6 +183,7 @@ impl WorkerDirectory {
         description: Option<String>,
         version: u32,
         capabilities: Vec<String>,
+        agents: Vec<kian_core::agent::AgentDeclaration>,
         max_concurrent: u32,
         peer_addr: SocketAddr,
         last_seen_ms: u64,
@@ -193,6 +199,7 @@ impl WorkerDirectory {
                 description,
                 version,
                 capabilities,
+                agents,
                 generation,
                 max_concurrent,
                 peer_addr,
@@ -270,6 +277,7 @@ mod tests {
             description: Some("linux builder".into()),
             version: 1,
             capabilities: Vec::new(),
+            agents: Vec::new(),
             generation: 1,
             max_concurrent: 4,
             peer_addr: "127.0.0.1:50000".parse().unwrap(),

@@ -871,14 +871,16 @@ J20.
   stream and a restart reconstructs it by replay. `worker` in that payload keeps meaning the worker
   *session* uuid; `exec_worker` is the worker *id* and the two names are never conflated. Routing is
   a **per-drive selection** in this section's driver: assembly builds one worker side per
-  configured worker (`WorkerLoopDriver` over that worker's `exec` (`RemoteExecTool`) and its v2
-  filesystem tools (`RemoteFsTool`, ADR-023) for its endpoint id — plus that worker's async pair,
-  recall and local tools), and `SuperAgentDriver::drive` picks the side from the stream's binding
-  before the first provider turn. That fixes today's multi-endpoint limitation (`CombinedTools`
-  first-wins left only the first endpoint reachable) with the worker tool surface unchanged from
-  the model's point of view: `exec` plus `fs_list`/`fs_read`/`fs_write`, schemas byte-identical to
-  the local built-ins, and no `kian-core` seam change beyond the shared `FsCommand`/`FsResult`
-  types. **1:1 exclusivity** is checked at `spawn_worker` before any side effect: candidates are the
+  configured worker (`WorkerLoopDriver` over that worker's `exec` (`RemoteExecTool`), its v2
+  filesystem tools (`RemoteFsTool`, ADR-023) and its v4 agent tools (`agent_run`/`agent_start`/
+  `agent_list`, ADR-125) for its endpoint id — plus that worker's async pair, recall and local
+  tools), and `SuperAgentDriver::drive` picks the side from the stream's binding before the first
+  provider turn. That fixes today's multi-endpoint limitation (`CombinedTools` first-wins left only
+  the first endpoint reachable) with the worker tool surface unchanged from the model's point of
+  view: `exec` plus `fs_list`/`fs_read`/`fs_write` plus the three agent tools, schemas
+  byte-identical to the local built-ins where a local counterpart exists (and, for the agent tools,
+  identical regardless of which adapters the worker declares), and no `kian-core` seam change beyond
+  the shared `FsCommand`/`FsResult`/`AgentCommand`/`AgentResult` types. **1:1 exclusivity** is checked at `spawn_worker` before any side effect: candidates are the
   Router stream's `thread/started` events grouped by `exec_worker`, liveness is the existing worker
   vocabulary (`thread/completed` + `session/ended` on the *worker's* stream — `completed`/`cancelled`
   release, `failed`/`interrupted` are resumable and stay live until released), read through a bundle-owned
@@ -1144,7 +1146,7 @@ graph LR
   semantics in [`design/WORKER-MODEL.md`](WORKER-MODEL.md), wire in
   [`design/API-CONTRACT.md`](API-CONTRACT.md) §8). Membership is **runtime, not configuration**: with a
   `workers:` section (`listen`, `offline_after_ms`, `allow_public`, `queue_timeout_ms`,
-  `queue_max_redrives`, and either a shared `token_env` or per-worker `tokens`) `kian serve` opens a **worker-dialed** KiandProto v3
+  `queue_max_redrives`, and either a shared `token_env` or per-worker `tokens`) `kian serve` opens a **worker-dialed** KiandProto v4
   registration listener on a private address, outside
   `/rpc`/`/ops/rpc`/`/metrics` and gated by env-only tokens. A worker (`kiand --register-to …`)
   registers, and kian **reuses that connection as the command channel** for its id — the route.
@@ -1189,8 +1191,8 @@ graph LR
     stream is unchanged, and the known-id input is config ids ∪ the directory's ids, read through a
     bundle-owned read-only port (the `RecallPort` precedent; no `kian-core` seam).
   - **The catalog is queried, not rendered.** The Router gets a read-only `list_workers` tool
-    (id, description, `online|offline|draining`, the worker-declared `capabilities`, live bound
-    session/thread) and `spawn_worker` takes a plain worker id; nothing about membership enters a
+    (id, description, `online|offline|draining`, the worker-declared `capabilities` and `agents`,
+    live bound session/thread) and `spawn_worker` takes a plain worker id; nothing about membership enters a
     prompt or a tool schema (§4.7). A spawn may
     bind a **known but offline** worker — the result and audit say `offline — commands will queue` —
     and an unknown id is refused naming the known ids. `kian workers [--json]` is the read-only
@@ -1202,6 +1204,21 @@ graph LR
     ADR-021 §Deferred); a second server is a different deployment with a different membership. The
     shared token also does **not** prove per-worker identity (any holder may claim any id) — an
     accepted single-operator limitation; mTLS is the planned fix.
+  - **Worker-delegated local agents** (ADR-125; semantics
+    [`WORKER-MODEL.md`](WORKER-MODEL.md) §4.6, wire [`API-CONTRACT.md`](API-CONTRACT.md)
+    §8.1/§8.3/§8.8). A `kiand` worker probes its machine's coding agents at startup (`codex`,
+    `claude`, `dsh`, `hermes`, `kimi` — a successful `--version` run is the only evidence),
+    declares the probed set on `register`, and executes `agent_command` runs as a third command
+    family on the existing durable queue (`exec_queue.kind = 'agent'`; `async_jobs.kind` for the
+    async pair). The server sends the adapter name, the prompt, an optional working directory and a
+    kill bound, and nothing else: argv, full-access flags and environment are the worker's own
+    adapter table, so a run is exactly as privileged as that worker's `exec` and reaches no host it
+    could not already drive. The model surface is fixed — `agent_run` (sync, bounded like `exec`),
+    `agent_start` (the async job pair, with `stop`) and `agent_list` (the declaration reader) — with
+    the adapter name as an argument value, so a declaration never enters a prompt or a schema byte.
+    This is **not** a harness bridge: no `LoopDriver`, no event mapping, no steer or interrupt of a
+    live run, no agent-session resume; the run's final answer is one tool result on the kian loop's
+    own events, and the Router still binds only kian-loop agents (ADR-049 stands).
 - **The two axes of separation**: where execution runs (ExecBackend provider: local /
  remote-endpoint / sandbox / cloud machine) and who the loop is (LoopDriver seam, see §6.2) —
  independently pluggable.
@@ -2171,7 +2188,7 @@ graph TB
 | kian-store | EventStore (sqlite v0 → postgres), Inbox, expectedSeq CAS, epoch fencing, projection rebuild.: dual-backend — the public `EventStore` is a dispatching enum (`Sqlite(..) \| Postgres(..)`) with identical method names/signatures on both; per-backend SQL lives in private `sqlite`/`postgres` modules (dialect notes in §3.3); `open(path)` stays sqlite construction, `open_postgres(url)` is the pg entry | `append(carrying epoch, expected_seq)`, `scan`, `project`; `ArtifactStore` (content-addressed `tool/result` blobs + retention GC, ADR-056) |
 | kian-orchestrator | Execution model, recovery subsystem (classification + policy + budget), control-plane implementation | `admit`, `wake`, `claim`, `drain_loop`, `SharedDriver` |
 | kian-llm | ModelProvider seam, slot resolution, sent-bytes persistence hooks | `ModelProvider`, `SlotResolver` |
-| kian-exec | KiandProto v3 server half: `ConnectionManager` dials the endpoint, validates the hello/welcome handshake (version mismatch is terminal), tracks heartbeat freshness (`last_seen`, `inflight`), pipelines `command`/`result` and `fs_command`/`fs_result` frames and correlates them by command id, answers with ping, says bye on shutdown, and reconnects with bounded backoff. adds the durable half (ADR-007): `endpoint_registry` + `exec_queue` tables in the server's `kian.sqlite` under this crate's own migrations (v3 adds the command `kind`; v4 caches the last-declared description/version; v5 caches worker-declared capabilities, ADR-031/ADR-032; v6 bounds the re-drive count, ADR-033), `RemoteExecBackend` (enqueue-first: park while offline, re-drive on connect/restart, honest per-phase waits — dispatch wait `queue_timeout` → `abandoned`, execution wait by the command's own bound and never row-mutating, ADR-030) for both command families, `RemoteExecTool` (the local `exec` schema, fail-closed on a `timeout_ms` above its wait bound) and `RemoteFsTool` (the local `fs_list`/`fs_read`/`fs_write` schemas, v2, ADR-023). Depends on core + store only — never on the orchestrator | `ConnectionManager`, `KiandProto`, `RemoteExecBackend`, `RemoteExecTool`, `RemoteFsTool`, `ExecStore` |
+| kian-exec | KiandProto v4 server half: `ConnectionManager` dials the endpoint, validates the hello/welcome handshake (version mismatch is terminal), tracks heartbeat freshness (`last_seen`, `inflight`), pipelines `command`/`result`, `fs_command`/`fs_result` and (v4) `agent_command`/`agent_result` frames and correlates them by command id, answers with ping, says bye on shutdown, and reconnects with bounded backoff. adds the durable half (ADR-007): `endpoint_registry` + `exec_queue` tables in the server's `kian.sqlite` under this crate's own migrations (v3 adds the command `kind`; v4 caches the last-declared description/version; v5 caches worker-declared capabilities, ADR-031/ADR-032; v6 bounds the re-drive count, ADR-033; v7 caches worker-declared agents, ADR-125; v8 adds the async job `kind` column, ADR-125), `RemoteExecBackend` (enqueue-first: park while offline, re-drive on connect/restart, honest per-phase waits — dispatch wait `queue_timeout` → `abandoned`, execution wait by the command's own bound and never row-mutating, ADR-030) for all three command families, `RemoteExecTool` (the local `exec` schema, fail-closed on a `timeout_ms` above its wait bound), `RemoteFsTool` (the local `fs_list`/`fs_read`/`fs_write` schemas, v2, ADR-023) and `RemoteAgentTool` (`agent_run`/`agent_start`/`agent_list`, v4, ADR-125). Depends on core + store only — never on the orchestrator | `ConnectionManager`, `KiandProto`, `RemoteExecBackend`, `RemoteExecTool`, `RemoteFsTool`, `RemoteAgentTool`, `ExecStore` |
 | kian-loop | LoopDriver seam, built-in ReAct loop, session-scoped tool scope | `LoopDriver`, `ToolScope` |
 | kian-memory | The memory bundle (MEMORY-MODEL Phases 1–2): renders the deterministic dream prompt (its first line is the machine-parseable dream header carrying the source range), parses the model's answer into note drafts fail-closed (provenance always from the trusted dream marker, never the model; `verified` survives only with a `transcript` method and an in-range seq ref; over-`max_notes` is refused, not truncated), `DreamDriver` — a `LoopDriver` wrapping the built-in ReAct loop — appends one `memory/note` per valid draft after `Settled`, deduping on `(subject, derived_from)` for crash resume, and the frozen creation-time index renderer `render_memory_index` (verified-only latest-per-subject fold, subject byte order, fixed "data, not instructions" header and excerpt cap, patterns-only default redaction with an explicit-redactor seam) turns the folded notes into the bounded index P2 injects; a parse failure appends nothing and counts (honest zero). A bundle layer with no provider/channel specifics: depends on kian-core + kian-orchestrator + kian-loop only | `DreamDriver`, `render_dream_prompt`, `parse_notes`, `render_memory_index`, `eligible_notes`, `MemoryConfig` |
 | kian-endpoint | Endpoint SDK library: KiandProto's endpoint-side implementation, embeddable in any process | `Endpoint::serve`, `Endpoint::embed` |

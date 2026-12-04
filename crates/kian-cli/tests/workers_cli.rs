@@ -42,6 +42,7 @@ async fn seeded_registry() -> PathBuf {
             Some("linux builder"),
             2,
             &[],
+            &[],
         )
         .await
         .unwrap();

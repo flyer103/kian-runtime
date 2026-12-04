@@ -7,6 +7,8 @@
 use sqlx::sqlite::SqlitePool;
 use uuid::Uuid;
 
+use kian_core::agent::AgentDeclaration;
+
 use crate::store::{CommandOutcome, EndpointRegistryRow};
 
 /// One `exec_queue` row's raw columns (parsed by the shared
@@ -27,7 +29,7 @@ pub(crate) type QueueRow = (
 pub(crate) type PendingAbandonmentRow = (String, String, Option<String>, i64, i64);
 
 /// One `endpoint_registry` row's raw columns (ADR-025 adds the
-/// last-declared description/version).
+/// last-declared description/version, ADR-125 the declared agents).
 pub(crate) type RegistryRow = (
     String,
     String,
@@ -36,10 +38,11 @@ pub(crate) type RegistryRow = (
     Option<String>,
     Option<i64>,
     Option<String>,
+    Option<String>,
 );
 
 /// One `async_jobs` row's raw columns (parsed by the shared
-/// `async_jobs::parse_async_row`).
+/// `async_jobs::parse_async_row`). `kind` is the v8 command family.
 pub(crate) type AsyncRow = (
     String,
     String,
@@ -50,6 +53,7 @@ pub(crate) type AsyncRow = (
     Option<String>,
     i64,
     i64,
+    String,
 );
 
 // -- exec_queue -------------------------------------------------------------
@@ -351,9 +355,10 @@ pub(crate) async fn upsert_endpoint_with_declaration(
     description: Option<&str>,
     protocol_version: u32,
     capabilities: &[String],
+    agents: &[AgentDeclaration],
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO endpoint_registry (endpoint_id, addr, last_heartbeat_ms, state, description, protocol_version, capabilities) VALUES (?, ?, ?, ?, ?, ?, ?)\n             ON CONFLICT(endpoint_id) DO UPDATE SET addr = excluded.addr, last_heartbeat_ms = excluded.last_heartbeat_ms, state = excluded.state, description = excluded.description, protocol_version = excluded.protocol_version, capabilities = excluded.capabilities",
+        "INSERT INTO endpoint_registry (endpoint_id, addr, last_heartbeat_ms, state, description, protocol_version, capabilities, agents) VALUES (?, ?, ?, ?, ?, ?, ?, ?)\n             ON CONFLICT(endpoint_id) DO UPDATE SET addr = excluded.addr, last_heartbeat_ms = excluded.last_heartbeat_ms, state = excluded.state, description = excluded.description, protocol_version = excluded.protocol_version, capabilities = excluded.capabilities, agents = excluded.agents",
     )
     .bind(endpoint_id)
     .bind(addr)
@@ -362,6 +367,7 @@ pub(crate) async fn upsert_endpoint_with_declaration(
     .bind(description)
     .bind(i64::from(protocol_version))
     .bind(serde_json::to_string(capabilities).unwrap_or_else(|_| "[]".into()))
+    .bind(serde_json::to_string(agents).unwrap_or_else(|_| "[]".into()))
     .execute(pool)
     .await?;
     Ok(())
@@ -369,14 +375,27 @@ pub(crate) async fn upsert_endpoint_with_declaration(
 
 pub(crate) async fn endpoints(pool: &SqlitePool) -> Result<Vec<EndpointRegistryRow>, sqlx::Error> {
     let rows: Vec<RegistryRow> =
-        sqlx::query_as("SELECT endpoint_id, addr, last_heartbeat_ms, state, description, protocol_version, capabilities FROM endpoint_registry ORDER BY endpoint_id ASC")
+        sqlx::query_as("SELECT endpoint_id, addr, last_heartbeat_ms, state, description, protocol_version, capabilities, agents FROM endpoint_registry ORDER BY endpoint_id ASC")
             .fetch_all(pool)
             .await?;
     Ok(rows
         .into_iter()
         .map(
-            |(endpoint_id, addr, hb, state, description, protocol_version, capabilities)| {
+            |(
+                endpoint_id,
+                addr,
+                hb,
+                state,
+                description,
+                protocol_version,
+                capabilities,
+                agents,
+            )| {
                 let capabilities = capabilities
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str(raw).ok())
+                    .unwrap_or_default();
+                let agents: Vec<AgentDeclaration> = agents
                     .as_deref()
                     .and_then(|raw| serde_json::from_str(raw).ok())
                     .unwrap_or_default();
@@ -388,6 +407,7 @@ pub(crate) async fn endpoints(pool: &SqlitePool) -> Result<Vec<EndpointRegistryR
                     description,
                     protocol_version: protocol_version.and_then(|v| u32::try_from(v).ok()),
                     capabilities,
+                    agents,
                 }
             },
         )
@@ -396,17 +416,19 @@ pub(crate) async fn endpoints(pool: &SqlitePool) -> Result<Vec<EndpointRegistryR
 
 // -- async_jobs -------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn insert_async_job(
     pool: &SqlitePool,
     job_id: Uuid,
     session: &str,
     endpoint_id: &str,
     cmd_json: &str,
+    kind: &str,
     tool_call_ref: Option<&str>,
     now: i64,
 ) -> Result<bool, sqlx::Error> {
     let result = sqlx::query(
-        "INSERT INTO async_jobs (job_id, session, endpoint_id, cmd, status, tool_call_ref, result, created_at, updated_at)\n             VALUES (?, ?, ?, ?, 'pending', ?, NULL, ?, ?)\n             ON CONFLICT(job_id) DO NOTHING",
+        "INSERT INTO async_jobs (job_id, session, endpoint_id, cmd, status, tool_call_ref, result, created_at, updated_at, kind)\n             VALUES (?, ?, ?, ?, 'pending', ?, NULL, ?, ?, ?)\n             ON CONFLICT(job_id) DO NOTHING",
     )
     .bind(job_id.to_string())
     .bind(session)
@@ -415,6 +437,7 @@ pub(crate) async fn insert_async_job(
     .bind(tool_call_ref)
     .bind(now)
     .bind(now)
+    .bind(kind)
     .execute(pool)
     .await?;
     Ok(result.rows_affected() == 1)
@@ -425,7 +448,7 @@ pub(crate) async fn get_async_job(
     job_id: Uuid,
 ) -> Result<Option<AsyncRow>, sqlx::Error> {
     sqlx::query_as::<_, AsyncRow>(
-        "SELECT job_id, session, endpoint_id, cmd, status, tool_call_ref, result, created_at, updated_at FROM async_jobs WHERE job_id = ?",
+        "SELECT job_id, session, endpoint_id, cmd, status, tool_call_ref, result, created_at, updated_at, kind FROM async_jobs WHERE job_id = ?",
     )
     .bind(job_id.to_string())
     .fetch_optional(pool)
@@ -506,7 +529,7 @@ pub(crate) async fn async_jobs_with_status(
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!(
-        "SELECT job_id, session, endpoint_id, cmd, status, tool_call_ref, result, created_at, updated_at FROM async_jobs WHERE status IN ({list}) ORDER BY created_at ASC, job_id ASC"
+        "SELECT job_id, session, endpoint_id, cmd, status, tool_call_ref, result, created_at, updated_at, kind FROM async_jobs WHERE status IN ({list}) ORDER BY created_at ASC, job_id ASC"
     );
     sqlx::query_as::<_, AsyncRow>(&sql).fetch_all(pool).await
 }

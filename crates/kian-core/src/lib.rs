@@ -25,6 +25,7 @@
 //! - [`invariants`] — the six semantic invariants + NoHalfTerminated as assertion predicates
 //! - [`seams`] — seam trait definitions (DESIGN §6.2); impl crates re-export
 
+pub mod agent;
 pub mod budget;
 pub mod confirmation;
 pub mod context;

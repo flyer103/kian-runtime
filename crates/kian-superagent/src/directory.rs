@@ -72,6 +72,11 @@ pub struct MemberView {
     /// registry-only id. Empty when the latest declaration omitted it
     /// (or for a static pin, which has no declaration in v3).
     pub capabilities: Vec<String>,
+    /// The worker-declared, sanitized agent adapters (v4, ADR-125):
+    /// probe evidence for a launchable local adapter, never installation
+    /// authority. Live for a connected member, the last-declared cache
+    /// for a registry-only id, empty for a static pin.
+    pub agents: Vec<kian_core::agent::AgentDeclaration>,
     /// `true` when `description`/`version` come from the durable
     /// last-declared cache (the worker is not connected this process
     /// lifetime) — ADR-025. Live directory facts are always `false`.

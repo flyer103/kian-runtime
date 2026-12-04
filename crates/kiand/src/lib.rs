@@ -43,6 +43,8 @@ configuration precedence: flags > environment (KIAND_ENDPOINT_ID, KIAND_LISTEN,
 KIAND_MAX_CONCURRENT, KIAND_HEARTBEAT_MS, KIAND_EXEC_TIMEOUT_MS, KIAND_DEDUPE,
 KIAND_DEDUPE_DIR) > optional
 ./kiand.yaml > defaults; malformed configuration refuses to start
+the kiand.yaml `agents:` block overrides adapter binaries, disables adapters
+and bounds the run/probe timeouts (ADR-125); the adapter set itself is fixed
 ";
 
 pub fn run_argv(args: Vec<String>) -> ExitCode {
@@ -214,12 +216,26 @@ async fn run_worker(config: Config) -> ExitCode {
         }
     };
 
+    // ADR-125: probe the adapters once per process. Only a binary that
+    // answers `--version` with a zero exit is declared; the declaration
+    // is evidence of a launchable adapter, not of installation authority.
+    let agents = kian_endpoint::probe(&config.agents).await;
+    tracing::info!(
+        endpoint = %config.endpoint_id,
+        declared = agents.len(),
+        "agent adapters probed"
+    );
+    for agent in &agents {
+        tracing::info!(agent = %agent.name, version = %agent.version, "agent adapter available");
+    }
+
     let (executor, _inflight) = DaemonExecutor::new(config.exec_timeout_ms);
     let endpoint = Arc::new(with_result_cache(
         Endpoint::new(config.endpoint_id.clone(), executor)
             .with_max_concurrent(config.max_concurrent)
             .with_workspace_root(config.workspace_root.clone())
-            .with_heartbeat(Duration::from_millis(config.heartbeat_ms)),
+            .with_heartbeat(Duration::from_millis(config.heartbeat_ms))
+            .with_agents(config.agents.clone()),
         &config,
     ));
     let info = RegisterInfo {
@@ -227,6 +243,7 @@ async fn run_worker(config: Config) -> ExitCode {
         description: config.description.clone(),
         token,
         capabilities: config.capabilities.clone(),
+        agents,
     };
     tracing::info!(
         endpoint = %config.endpoint_id,
@@ -333,7 +350,8 @@ async fn run_server(config: Config) -> ExitCode {
             .with_max_concurrent(config.max_concurrent)
             .with_workspace_root(config.workspace_root.clone())
             .with_heartbeat(Duration::from_millis(config.heartbeat_ms))
-            .with_heartbeat_tap(tap),
+            .with_heartbeat_tap(tap)
+            .with_agents(config.agents.clone()),
         &config,
     ));
     let serve = tokio::spawn(endpoint.clone().serve(listener));
