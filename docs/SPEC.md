@@ -195,6 +195,9 @@ is recorded in [overview.md](overview.md) §5.
 - Liveness: `GET /healthz` answers `200` from process state alone (no store read, no projection,
   no token) — the probe a supervisor points at, distinct from the derived `/metrics` route
   (ADR-076).
+- Live worker board: `GET /workers` answers the serving process's live membership snapshot — per-id
+  state, last-seen and accepted declaration — and is a display overlay with no authority
+  (API-CONTRACT §5.6, ADR-134). The `kian workers` CLI stays the durable view.
 - Metrics: session state-machine transition counts, drain depth/duration, pendingWake depth,
   cache hit rate / invalidation causes (A3), recovery action counts and budget consumption (A5),
   evidence-gate verdicts (A6).

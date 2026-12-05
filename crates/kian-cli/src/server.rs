@@ -33,7 +33,7 @@ use crate::api::{
     BudgetWireOutcome, ConfirmWireOutcome, ControlError, ControlPlane, EventStreamMetrics,
     JobStatusError, PendingView,
 };
-use crate::bundle::BundleRuntime;
+use crate::bundle::{BundleRuntime, WorkerBoardError};
 use crate::config::ServeConfig;
 use crate::host::HostChannels;
 use crate::memory::{MemoryAssembly, MemoryLoopDriver, render_transcript};
@@ -1049,7 +1049,7 @@ impl Server {
         // github` channel exists; assembly already refused to start
         // without the env-only secret). The wire surface, the ops
         // plane and the metrics route are untouched.
-        match self.webhook_secret.clone() {
+        let router = match self.webhook_secret.clone() {
             Some(secret) => {
                 let webhook: Arc<dyn WebhookPlane> = self.clone();
                 router.merge(crate::webhook::router(
@@ -1059,7 +1059,14 @@ impl Server {
                 ))
             }
             None => router,
-        }
+        };
+        // the fifth surface — the read-only live worker board
+        // [WORKER-MODEL §2.1, API-CONTRACT §5.6, ADR-134]. The route is
+        // always present so its absence answer is a *code* an operator can
+        // read, not a mistyped-path 404: a kernel-only server (no
+        // capability bundle) has no honest board and says
+        // `worker_board_unavailable` rather than a believable empty one.
+        router.merge(workers_router(self.clone()))
     }
 
     /// Arms the child inactivity maintenance ticker (MULTIAGENT-MODEL
@@ -2615,6 +2622,81 @@ fn metrics_router(server: Arc<Server>) -> axum::Router {
         .with_state(server)
 }
 
+// ---------------------------------------------------------------------------
+// GET /workers — the live worker board (WORKER-MODEL §2.1, ADR-134)
+// ---------------------------------------------------------------------------
+
+fn workers_router(server: Arc<Server>) -> axum::Router {
+    axum::Router::new()
+        .route("/workers", axum::routing::get(worker_board_handler))
+        .with_state(server)
+}
+
+/// A display overlay over the serving process's live membership directory,
+/// sampled once per request. It carries no authority: admission, routing,
+/// busy selection and release keep reading the directory directly. The
+/// kernel only frames and serializes; the bundle answers the facts, so a
+/// server without the bundle has no honest answer and says 404.
+async fn worker_board_handler(
+    axum::extract::State(server): axum::extract::State<Arc<Server>>,
+) -> axum::response::Response {
+    let Some(bundle) = server.bundle_runtime().map(Arc::clone) else {
+        return worker_board_error(
+            axum::http::StatusCode::NOT_FOUND,
+            "worker_board_unavailable",
+            "this server mounts no capability bundle, so it has no worker board",
+        );
+    };
+    worker_board_reply(bundle.worker_board().await)
+}
+
+/// The three honest outcomes of a board sample, split from the handler so the
+/// status/code mapping is unit-testable without assembling a bundle:
+/// 200 with the body, 503 when no worker surface is configured (an empty
+/// board would read as a real zero), 500 when the durable registry read
+/// failed (the live directory alone would be a partial union).
+fn worker_board_reply(
+    board: Result<serde_json::Value, WorkerBoardError>,
+) -> axum::response::Response {
+    match board {
+        Ok(board) => {
+            use axum::response::IntoResponse;
+            axum::Json(board).into_response()
+        }
+        Err(error) => {
+            let (status, code) = match error {
+                WorkerBoardError::Unconfigured => (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    "worker_board_unconfigured",
+                ),
+                WorkerBoardError::Registry(_) => (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    "worker_board_unreadable",
+                ),
+            };
+            worker_board_error(status, code, &error.to_string())
+        }
+    }
+}
+
+fn worker_board_error(
+    status: axum::http::StatusCode,
+    code: &str,
+    message: &str,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    (
+        status,
+        axum::Json(serde_json::json!({
+            "error": {
+                "code": code,
+                "message": message,
+            },
+        })),
+    )
+        .into_response()
+}
+
 /// Read-only observability: engine counters plus the
 /// cache-byte stability report derived from the event stream —
 /// a pure projection, so it is as durable as the log itself. With the
@@ -2715,4 +2797,49 @@ async fn metrics_handler(
         })),
     )
         .into_response()
+}
+#[cfg(test)]
+mod worker_board_tests {
+    use super::*;
+
+    async fn read(response: axum::response::Response) -> (u16, serde_json::Value) {
+        let status = response.status().as_u16();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("body");
+        (status, serde_json::from_slice(&bytes).expect("json"))
+    }
+
+    #[tokio::test]
+    async fn a_sampled_board_answers_200_with_the_payload() {
+        let board = serde_json::json!({"view": "live", "now_ms": 5, "offline_after_ms": 30_000, "workers": []});
+        let (status, body) = read(worker_board_reply(Ok(board))).await;
+        assert_eq!(status, 200);
+        assert_eq!(body["view"], "live");
+        assert_eq!(body["workers"], serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn an_unconfigured_board_answers_503_never_an_empty_board() {
+        let (status, body) = read(worker_board_reply(Err(WorkerBoardError::Unconfigured))).await;
+        assert_eq!(status, 503);
+        assert_eq!(body["error"]["code"], "worker_board_unconfigured");
+        assert!(body.get("workers").is_none());
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_registry_answers_500_with_the_code() {
+        let (status, body) = read(worker_board_reply(Err(WorkerBoardError::Registry(
+            "db locked".into(),
+        ))))
+        .await;
+        assert_eq!(status, 500);
+        assert_eq!(body["error"]["code"], "worker_board_unreadable");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .expect("message")
+                .contains("db locked")
+        );
+    }
 }

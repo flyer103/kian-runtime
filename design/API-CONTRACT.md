@@ -29,6 +29,7 @@
 | Job status stream | `GET /jobs/{run}/events` (SSE, §5.5) | always | none (v0; see §2.4) |
 | Event stream | `GET /sessions/{id}/events` (SSE) | always | none |
 | Fan-in event stream | `GET /events` (SSE, §5.4) | `api.event_stream.enabled` (default true); otherwise the path 404s | none |
+| Live worker board | `GET /workers` (JSON, §5.6) | only when a `superagent:` section assembled the bundle; otherwise the path 404s | none (v0; see §2.4) |
 | Operational plane | `POST /ops/rpc` (JSON-RPC 2.0) | always | none |
 | Metrics | `GET /metrics` (JSON) | always | none |
 | Liveness | `GET /healthz` (JSON, §1.1) | always | none |
@@ -122,7 +123,7 @@ budget plane likewise adds no code: its non-normal answers are `outcome` values
 
 ### 2.4 Trust boundary (v0)
 
-- `/rpc`, `/ops/rpc` and `/metrics` have **no authentication or authorization** in v0. The
+- `/rpc`, `/ops/rpc`, `/metrics` and `/workers` have **no authentication or authorization** in v0. The
   deployment is the boundary: bind a private address, or put an authenticating reverse proxy in
   front.
 - The GitHub webhook is the only surface intended for internet traffic; it is HMAC-authenticated and
@@ -449,6 +450,53 @@ It emits no `event: kian`, does not poll, does not inspect process liveness or w
 does not accept `Last-Event-ID`. A request refusal emits one `event: error` whose data is
 `{"code":<integer>,"message":<string>}` using the GET mappings above, then closes. A reconnect is a
 fresh read.
+
+### 5.6 Live worker board — `GET /workers` (WORKER-MODEL §2.1, landed)
+
+> Change class: **additive** (§9.2) — one new path and one new `BundleRuntime` method; no existing
+> surface changes. Decision: [ADR-134](decisions/ADR-134-worker-live-read-surface.md).
+
+Read-only snapshot of the serving process's live worker membership. The route is always present
+so its absence answer is readable: without an assembled capability bundle (`superagent:`) it
+answers 404 `worker_board_unavailable` rather than a mistyped-path 404. It reads no event stream,
+writes no inbox row, event, wake or execution fact, and adds no metrics key.
+
+| Status | Code | Meaning |
+|---|---|---|
+| 200 | — | The sampled board (body below) |
+| 404 | `worker_board_unavailable` | This server mounts no capability bundle, so it has no board |
+| 503 | `worker_board_unconfigured` | The bundle assembled but configures neither `endpoints:` nor `workers:` — an empty board would read as a real zero |
+| 500 | `worker_board_unreadable` | The durable registry read failed; the live directory alone would be a partial union |
+
+Response (HTTP 200, `application/json`):
+
+```json
+{"view":"live","now_ms":1796473571310,"offline_after_ms":90000,
+ "workers":[{"id":"mac-mini","state":"online","last_seen_ms":1796473571290,
+   "protocol_version":7,"description":"macOS worker","capabilities":["exec"],
+   "agents":[{"name":"dsh"}],"declaration_stale":false}]}
+```
+
+- `workers` has one row per known id: the union of the durable registry rows and the live
+  directory, deduplicated by id. `now_ms` is the server clock at the sample; `offline_after_ms`
+  is `workers.offline_after_ms` (30 000 when the bundle carries no `workers:` section, matching
+  the CLI fallback).
+- `state` is the membership predicate of WORKER-MODEL §2 evaluated at `now_ms`
+  (`online | draining | offline`). A registry-only id is `offline`; after a serve restart every
+  id is `offline` until it re-registers.
+- `last_seen_ms`, `protocol_version`, `description`, `capabilities` and `agents` come from the
+  live accepted declaration when a member exists and from the durable registry display cache
+  otherwise; `declaration_stale` is `true` for the latter. `protocol_version` and `description`
+  are `null` until a worker declares them (a static pin never does).
+- The row shape is the `kian workers --json` row shape **minus** `bound_session`/`bound_thread`:
+  those need a store projection per request and stay CLI/`list_workers` only.
+- The body is additive-only (§9.2) and `view` names the shape; a client must not fail on an extra
+  key.
+- This is a display overlay, never authority: admission, routing, busy checks and release
+  eligibility read the live directory in-process and never this response.
+- Cost per request is one indexed `endpoint_registry` read (O(members), the same read
+  `list_workers` does) plus O(members) over process memory; no event-stream read, no cache, so a
+  10 s panel poll is the intended rate.
 
 ## 6. Metrics — `GET /metrics`
 
@@ -955,6 +1003,7 @@ pin the current bytes. KiandProto carries its own `PROTOCOL_VERSION`. There is n
 | Webhook verification order and status matrix | `kian-cli/tests/webhook_receiver.rs` |
 | Liveness response (always 200, `ok` stable) | `kian-cli/tests/e2e_serve.rs` |
 | Ops error mapping | `kian-cli/tests/ops_commands.rs` |
+| Live worker board (bundle gate 404/code, row shape, live-vs-cache fields) | `kian-cli/src/server.rs` mapping unit tests, `kian-cli/src/superagent.rs` row test, `kian-cli/tests/worker_board.rs`; the populated board against the real bundle is an out-of-tree run (ADR-123) |
 | Iron rule (no execution symbols in handler modules) | `kian-cli/tests/iron_rule.rs` |
 | KiandProto frames | `kian-exec` and `kian-endpoint` golden tests (dual, same commit) |
 
