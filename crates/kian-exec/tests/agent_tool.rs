@@ -380,7 +380,7 @@ fn fake_adapter(dir: &Path) -> PathBuf {
     let path = dir.join("fake-hermes");
     std::fs::write(
         &path,
-        "#!/bin/sh\ncase \"$1\" in\n  --version) printf 'fake-agent 1.2.3\\n' ;;\n  *) printf 'answer:%s\\n' \"$3\" ;;\nesac\n",
+        "#!/bin/sh\ncase \"$1\" in\n  --version) printf 'fake-agent 1.2.3\\n' ;;\n  *) p=''; while [ $# -gt 1 ]; do if [ \"$1\" = '-z' ]; then p=\"$2\"; fi; shift; done; printf 'answer:%s\\n' \"$p\" ;;\nesac\n",
     )
     .expect("write fake adapter");
     let mut perms = std::fs::metadata(&path).unwrap().permissions();
@@ -606,6 +606,55 @@ async fn agent_run_returns_the_workers_answer() {
     rig.shutdown().await;
 }
 
+/// L1: `agent_status` is typed for ids it cannot find and for rows that
+/// are not agent runs (the job table is shared with exec and fs).
+#[tokio::test]
+async fn agent_status_refuses_unknown_and_non_agent_jobs() {
+    let db = temp_db();
+    let backend = l1_backend(&db, 20_000).await;
+    let tool = RemoteAgentTool::new(Arc::clone(&backend), "builder-1");
+
+    let unknown = tool
+        .invoke(call(
+            "call-missing",
+            "agent_status",
+            serde_json::json!({"job_id": Uuid::new_v4().to_string()}),
+        ))
+        .await
+        .expect_err("unknown job");
+    assert!(unknown.to_string().contains("unknown async job"));
+
+    let exec_job = Uuid::new_v4();
+    backend
+        .store()
+        .insert_async_job(
+            exec_job,
+            kian_core::model::SessionId(Uuid::new_v4()),
+            "builder-1",
+            kian_core::seams::ExecCommand {
+                argv: vec!["true".into()],
+                env: Default::default(),
+                cwd: None,
+                timeout_ms: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let not_agent = tool
+        .invoke(call(
+            "call-exec",
+            "agent_status",
+            serde_json::json!({"job_id": exec_job.to_string()}),
+        ))
+        .await
+        .expect_err("exec job");
+    assert!(not_agent.to_string().contains("not an agent run"));
+
+    backend.shutdown().await;
+    let _ = std::fs::remove_file(&db);
+}
+
 /// L2 async: `agent_start` admits a durable job row and returns at once;
 /// the adapter's answer settles the row and is delivered once through the
 /// completion sink.
@@ -646,5 +695,34 @@ async fn agent_start_settles_and_delivers_the_answer() {
     assert_eq!(delivered.len(), 1);
     assert_eq!(delivered[0].job_id, job_id);
 
+    // v5: the worker's progress frames reached the durable row (best-effort,
+    // so wait rather than race the spawned write).
+    let progress = wait_for_progress(rig.backend.store(), job_id).await;
+    assert_eq!(progress["phase"], serde_json::json!("end"));
+
+    // agent_status reads that same row back without a wire round trip.
+    let status = tool
+        .invoke(call(
+            "call-status",
+            "agent_status",
+            serde_json::json!({"job_id": job_id.to_string()}),
+        ))
+        .await
+        .unwrap();
+    assert!(!status.is_error, "was: {status:?}");
+    assert_eq!(status.output["status"], serde_json::json!("done"));
+    assert_eq!(status.output["progress"]["phase"], serde_json::json!("end"));
+
     rig.shutdown().await;
+}
+
+async fn wait_for_progress(store: &kian_exec::ExecStore, job_id: Uuid) -> serde_json::Value {
+    for _ in 0..200 {
+        let row = store.get_async_job(job_id).await.unwrap().unwrap();
+        if let Some(progress) = row.progress {
+            return progress;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("timed out waiting for a progress frame on {job_id}");
 }

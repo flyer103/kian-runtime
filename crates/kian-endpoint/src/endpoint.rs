@@ -606,6 +606,9 @@ impl Endpoint {
                                 kind.as_str()
                             )),
                             text_truncated: false,
+                            session_id: None,
+                            usage: None,
+                            partial: false,
                         },
                     );
                     if let Some((cache, mut guard)) = owner {
@@ -632,13 +635,34 @@ impl Endpoint {
         let settings = Arc::clone(&self.agent_settings);
         let outbound = outbound.clone();
         let inflight = inflight.clone();
+        let progress_outbound = outbound.clone();
+        let (progress_tx, mut progress_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::agent::ProgressEvent>();
+        tokio::spawn(async move {
+            while let Some(event) = progress_rx.recv().await {
+                let frame =
+                    EndpointFrame::agent_progress(id, event.seq, event.phase, event.text, now_ms());
+                if progress_outbound.send(frame).await.is_err() {
+                    break;
+                }
+            }
+        });
         inflight.fetch_add(1, Ordering::SeqCst);
         tokio::spawn(async move {
             let frame = match kind {
-                Some(kind) => match crate::agent::run(kind, &cmd, &settings).await {
-                    Ok(result) => EndpointFrame::agent_ok(id, result),
-                    Err(error) => EndpointFrame::agent_failed(id, error.into()),
-                },
+                Some(kind) => {
+                    match crate::agent::run_with_progress(
+                        kind,
+                        &cmd,
+                        &settings,
+                        Some(progress_tx.clone()),
+                    )
+                    .await
+                    {
+                        Ok(result) => EndpointFrame::agent_ok(id, result),
+                        Err(error) => EndpointFrame::agent_failed(id, error.into()),
+                    }
+                }
                 None => EndpointFrame::agent_failed(
                     id,
                     CommandError {

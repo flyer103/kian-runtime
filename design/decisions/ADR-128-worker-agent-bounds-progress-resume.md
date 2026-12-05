@@ -80,7 +80,7 @@ there is no shim (WORKER-MODEL §7).
 `session_id` is opaque to the server: at most 128 bytes, no control characters,
 echoed back from a previous `AgentResult`. The worker maps it to the adapter's
 own resume flag (claude `--resume`, codex `exec resume`, dsh
-`--session-id`, hermes `--resume`, kimi's `--resume`); a null value starts
+`--session-id`, hermes `--resume`, kimi's `-S/--session`); a null value starts
 a fresh CLI session. The server never interprets or validates the value beyond
 its byte bound, and never uses it to route.
 
@@ -163,11 +163,11 @@ usage/progress extraction columns:
 
 | Agent | Resume | Model | Usage / progress source |
 |---|---|---|---|
-| `claude` | `--resume <id>` | `--model <m>` | JSON `session_id`, `usage`, `total_cost_usd`; `--output-format stream-json` for progress |
-| `codex` | `codex exec resume <id>` | `-m <m>` | `--json` `thread.started.thread_id`, `turn.completed.usage`; NDJSON progress |
-| `dsh` | first run without `--session-id`, then `--session-id <id>` | `-m <m>` | `--json` `session.sessionId`, `status.step_end.usage`; NDJSON progress |
-| `hermes` | `--resume <id>` | `-m <m>` | `--usage-file <path>` (input/output/cache/reasoning/total, `session_id`, `estimated_cost_usd`, `model`, `provider`); **no progress stream** |
-| `kimi` | `--resume <id>` (as verified) | `-m <m>` | `stream-json` `session.resume_hint`; **no usage**; `assistant`/`tool` events for progress |
+| `claude` | `--resume <id>` | `--model <m>` | `--output-format stream-json --verbose`: `result.result` answer, `session_id`, `usage` (snake_case), `total_cost_usd`; `assistant`/`tool_use` events for progress |
+| `codex` | `codex exec resume <id>` (the resume subcommand takes no `-C`; a resumed session keeps its recorded cwd) | `-m <m>` | `--json`: `thread.started.thread_id`, `item.completed.agent_message.text`, `turn.completed.usage`; NDJSON progress |
+| `dsh` | first run without `--session-id`, then `--session-id <id>` | `-m <m>` | `--json`: `session.sessionId`, `final.text`, `status.step_end.usage` (camelCase); NDJSON progress |
+| `hermes` | `--resume <id>` | `-m <m>` | `--usage-file <path>` (tokens, `session_id`, `estimated_cost_usd`, `model`, `provider`); **no progress stream**; the session handle comes from that file |
+| `kimi` | `-S/--session <id>` | `-m <m>` | `stream-json`: `session.resume_hint.session_id`, `assistant`/`tool` events for progress; **no usage** |
 
 A missing resume flag in an installed CLI version is not a startup failure: the
 adapter returns the run honestly and omits `session_id`, exactly as a missing
@@ -276,9 +276,20 @@ out of scope (the earlier evaluation stands).
 
 ## Verification at implementation time
 
-The existing live run is the baseline: codex 0.174.0 and hermes 0.23.6 return a
-clean answer; claude 2.1.336 and dsh 0.2.2-rc.5 return a clean answer once their
-environment is supplied; kimi 2.9.0 returns a clean answer through the
-stream-json reader. T2 must re-run that suite with a resume turn and a usage
-assertion per adapter, and record the negative case for hermes progress and kimi
-usage rather than omitting it.
+The v4 baseline (codex 0.174.0 and hermes 0.23.6 clean; claude 2.1.336 and dsh
+0.2.2-rc.5 clean once their environment is supplied; kimi 2.9.0 clean through the
+stream-json reader) was re-run with a resume turn and usage assertions. On the
+owner machine every adapter answered, every adapter reported a session handle,
+every adapter accepted that handle back, and four of five reported usage:
+
+| Adapter | Answer | `session_id` | Resume turn | `usage` |
+|---|---|---|---|---|
+| `codex` 0.174.0 | OK | `thread_id` | OK (no `-C` on resume) | input/output/cache/reasoning |
+| `claude` 2.1.336 | OK | `session_id` | OK | input/output/cache + `cost_usd` |
+| `dsh` 0.2.2-rc.5 | OK | `sessionId` | OK | input/output/cache/total |
+| `hermes` 0.23.6 | OK | from the usage file | OK | full usage + model/provider |
+| `kimi` 2.9.0 | OK | `resume_hint` | OK | none (not reported) |
+
+The negative cases are recorded, not omitted: hermes has no progress stream and
+kimi reports no usage. Progress for the other four is asserted at L2 through the
+durable job row rather than treated as model-visible content.

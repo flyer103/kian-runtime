@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 
-use kian_core::agent::{AgentCommand, AgentResult};
+use kian_core::agent::{AgentCommand, AgentPhase, AgentResult};
 use kian_core::fs::{FsCommand, FsResult};
 use kian_core::seams::{ExecCommand, ExecResult};
 
@@ -34,6 +34,22 @@ use crate::registration::RegisteredWorker;
 use crate::store::now_ms;
 
 use crate::dispatch::{DispatchOutcome, DispatchReply};
+
+/// One accepted progress frame (ADR-128 T2), already deduplicated by
+/// sequence inside the pump. Best-effort observation only: never a result,
+/// never a session event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisteredProgress {
+    pub endpoint_id: String,
+    pub command_id: CommandId,
+    pub seq: u64,
+    pub phase: AgentPhase,
+    pub text: String,
+    pub at_ms: u64,
+}
+
+/// Where accepted progress frames go (installed at attach time).
+type ProgressSink = Arc<dyn Fn(RegisteredProgress) + Send + Sync>;
 
 /// The transport one queue route dispatches over.
 pub enum RouteTransport {
@@ -167,6 +183,14 @@ impl RouteTransport {
             }
         }
     }
+
+    /// Route accepted progress frames to `sink` (ADR-128 T2). The managed
+    /// path has no agent family, so it accepts the hook and never calls it.
+    pub fn set_progress_sink(&self, sink: ProgressSink) {
+        if let Self::Registered(registered) = self {
+            registered.set_progress_sink(sink);
+        }
+    }
 }
 
 /// The server-side half of one registered worker connection: the
@@ -189,6 +213,12 @@ pub struct RegisteredTransport {
     status: watch::Sender<EndpointStatus>,
     pending: Mutex<HashMap<CommandId, oneshot::Sender<DispatchOutcome>>>,
     permits: Arc<Semaphore>,
+    /// Where accepted progress frames go (installed by the backend at
+    /// attach time; absent sinks drop the frame).
+    progress_sink: Mutex<Option<ProgressSink>>,
+    /// The highest progress sequence seen per command, so reordered or
+    /// duplicated frames never move the stored tail backwards.
+    progress_seq: Mutex<HashMap<CommandId, u64>>,
 }
 
 impl RegisteredTransport {
@@ -224,6 +254,8 @@ impl RegisteredTransport {
             status,
             pending: Mutex::new(HashMap::new()),
             permits: Arc::new(Semaphore::new(max_concurrent.max(1) as usize)),
+            progress_sink: Mutex::new(None),
+            progress_seq: Mutex::new(HashMap::new()),
         });
         let pump = Arc::clone(&this);
         tokio::spawn(async move {
@@ -287,7 +319,50 @@ impl RegisteredTransport {
                             ),
                         }
                     }
+                    EndpointFrame::AgentProgress {
+                        id,
+                        seq,
+                        phase,
+                        text,
+                        at_ms,
+                    } => {
+                        let accepted = {
+                            let mut seen = pump.progress_seq.lock().unwrap();
+                            match seen.get_mut(&id) {
+                                Some(last) if seq <= *last => false,
+                                Some(last) => {
+                                    *last = seq;
+                                    true
+                                }
+                                None => {
+                                    seen.insert(id, seq);
+                                    true
+                                }
+                            }
+                        };
+                        if !accepted {
+                            tracing::debug!(
+                                endpoint = %pump.id,
+                                command_id = %id,
+                                seq,
+                                "stale or duplicate progress frame; dropping"
+                            );
+                            continue;
+                        }
+                        let sink = pump.progress_sink.lock().unwrap().clone();
+                        if let Some(sink) = sink {
+                            sink(RegisteredProgress {
+                                endpoint_id: pump.id.clone(),
+                                command_id: id,
+                                seq,
+                                phase,
+                                text,
+                                at_ms,
+                            });
+                        }
+                    }
                     EndpointFrame::AgentResultFrame { id, result, error } => {
+                        pump.progress_seq.lock().unwrap().remove(&id);
                         let outcome = match (result, error) {
                             (Some(result), None) => Ok(DispatchReply::Agent(Ok(result))),
                             (None, Some(error)) => Ok(DispatchReply::Agent(Err(error))),
@@ -343,6 +418,11 @@ impl RegisteredTransport {
     /// The observed peer address.
     pub fn peer_addr(&self) -> SocketAddr {
         self.peer_addr
+    }
+
+    /// Installs the progress sink (idempotent; the last install wins).
+    pub fn set_progress_sink(&self, sink: ProgressSink) {
+        *self.progress_sink.lock().unwrap() = Some(sink);
     }
 
     /// Current status projection.

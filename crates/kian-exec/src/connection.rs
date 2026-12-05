@@ -679,6 +679,11 @@ async fn run_connection(shared: &Arc<Shared>) -> Result<(), ConnectionError> {
                 }
                 // v1 (P12): a peer bye is a graceful transport end — the
                 // same path as loss, just distinguishable in the log.
+                // v5 progress is a registered-worker observation; a static
+                // pin never runs agents, so there is nothing to record here.
+                Some(EndpointFrame::AgentProgress { .. }) => {
+                    tracing::debug!(endpoint = %endpoint_id, "progress on a static connection; ignoring");
+                }
                 Some(EndpointFrame::Bye) => {
                     tracing::info!(endpoint = %endpoint_id, "endpoint said bye");
                     break Err(ConnectionError::TransportClosed);

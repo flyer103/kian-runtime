@@ -56,13 +56,20 @@ mod tests {
         // Assembled at runtime so this file itself stays free of the
         // literals it scans for.
         let core_session_type = ["S", "ession", "Id"].concat();
-        let session_field = ["session", "_id"].concat();
+        // The opaque `session_id` string on an agent command/result is the
+        // adapter's resume handle (ADR-128 T2), not a core session: the
+        // endpoint never stores or keys anything by a kian session. The
+        // wire and adapter files are the only places that name it.
         let session_access = [".", "session"].concat();
         for (name, src) in sources {
-            for needle in [&core_session_type, &session_field, &session_access] {
+            assert!(
+                !src.contains(core_session_type.as_str()),
+                "{name} must not reference the core session identifier type"
+            );
+            if !matches!(name, "src/proto.rs" | "src/agent.rs") {
                 assert!(
-                    !src.contains(needle.as_str()),
-                    "{name} must not reference session identifiers (found `{needle}`)"
+                    !src.contains(session_access.as_str()),
+                    "{name} must not touch session state"
                 );
             }
         }

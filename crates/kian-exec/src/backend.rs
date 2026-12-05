@@ -37,7 +37,7 @@ use crate::connection::ConnectionManager;
 use crate::error::ConnectionError;
 use crate::membership::WorkerDirectory;
 use crate::proto::CommandId;
-use crate::route::RouteTransport;
+use crate::route::{RegisteredProgress, RouteTransport};
 use crate::store::{
     CommandOutcome, EnqueueOutcome, ExecStore, QueueStatus, QueueStoreError, QueuedCommand,
     WorkerCommand, now_ms,
@@ -522,6 +522,41 @@ impl RemoteExecBackend {
         };
         if let Err(e) = registry {
             tracing::warn!(error = %e, endpoint = %id, "registry upsert on attach failed");
+        }
+        // Progress frames are observations, never results (ADR-128 T2):
+        // install the sink before the driver can dispatch, redact the text
+        // on arrival, and let the write stay best-effort — a settled row
+        // ignores it and a failed write only loses a tail frame.
+        {
+            // One sequential writer per route: progress frames must land in
+            // seq order, so the sink never spawns a write per frame.
+            let store = self.core.store.clone();
+            let redactor = self.core.redactor.clone();
+            let (progress_tx, mut progress_rx) =
+                tokio::sync::mpsc::unbounded_channel::<RegisteredProgress>();
+            tokio::spawn(async move {
+                while let Some(progress) = progress_rx.recv().await {
+                    let payload = serde_json::json!({
+                        "seq": progress.seq,
+                        "phase": progress.phase,
+                        "text": redactor.redact(&progress.text),
+                        "at_ms": progress.at_ms,
+                    });
+                    if let Err(e) = store
+                        .mark_async_progress(progress.command_id, &payload)
+                        .await
+                    {
+                        tracing::debug!(
+                            error = %e,
+                            command_id = %progress.command_id,
+                            "progress write failed"
+                        );
+                    }
+                }
+            });
+            transport.set_progress_sink(Arc::new(move |progress: RegisteredProgress| {
+                let _ = progress_tx.send(progress);
+            }));
         }
         // Replace: stop any incumbent driver for this id first (the map
         // lock is never held across the await).

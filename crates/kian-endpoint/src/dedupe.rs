@@ -65,6 +65,9 @@ impl Default for CacheOptions {
 }
 
 /// What a dispatch of `command_id` should do.
+// The cached frame is a transient wire value, not long-lived state: boxing
+// it would add an allocation to every replay for no benefit.
+#[allow(clippy::large_enum_variant)]
 pub enum Claim {
     /// The endpoint already produced this result: answer with it, do not
     /// execute.

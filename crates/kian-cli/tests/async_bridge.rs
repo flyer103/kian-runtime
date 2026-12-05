@@ -122,6 +122,7 @@ fn settled_job(session: SessionId, status: AsyncJobStatus) -> AsyncJob {
         status,
         tool_call_ref: Some("call-1".into()),
         result: Some(json!({"exit_code": 0, "stdout": "hi\n"})),
+        progress: None,
         created_at: 1,
         updated_at: 2,
     }

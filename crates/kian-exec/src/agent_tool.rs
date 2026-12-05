@@ -1,7 +1,7 @@
 //! RemoteAgentTool -- worker-delegated local agents as model-visible tools
-//! (KiandProto v4, ADR-125).
+//! (KiandProto v5, ADR-125 + ADR-128).
 //!
-//! One provider per worker endpoint carries the three tools the ADR fixes:
+//! One provider per worker endpoint carries the tools the ADRs fix:
 //!
 //! - agent_run: the synchronous family, exactly like exec: it derives a
 //!   durable command id from the tool-call id, enqueues an agent row and
@@ -9,7 +9,9 @@
 //!   that bound is refused before a row exists.
 //! - agent_start: the same command through the async job row, lease and
 //!   observer (mounted only when the deployment enabled async tools; the
-//!   stop tool is reused unchanged).
+//!   stop tool is reused unchanged). It alone accepts a queue priority.
+//! - agent_status: the progress tail of one async agent job, read from the
+//!   job row -- no wire round trip (mounted with the async half).
 //! - agent_list: a local read of the server's registry projection, no wire
 //!   round trip.
 //!
@@ -24,7 +26,10 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use serde_json::json;
 
-use kian_core::agent::{AgentCommand, AgentDeclaration, AgentKind, validate_agent_command};
+use kian_core::agent::{
+    AGENT_PRIORITY_MAX, AGENT_PRIORITY_MIN, AgentCommand, AgentDeclaration, AgentKind,
+    validate_agent_command,
+};
 use kian_core::seams::{ToolCall, ToolError, ToolProvider, ToolResult, ToolSchema};
 
 use crate::async_tool::AsyncJobs;
@@ -108,7 +113,11 @@ impl RemoteAgentTool {
                     },
                     "prompt": {"type": "string"},
                     "cwd": {"type": "string"},
-                    "timeout_ms": {"type": "integer"}
+                    "timeout_ms": {"type": "integer"},
+                    "session_id": {
+                        "type": "string",
+                        "description": "resume handle from a previous run; omit to start a new session"
+                    }
                 },
                 "required": ["agent", "prompt"]
             }),
@@ -130,9 +139,31 @@ impl RemoteAgentTool {
                             "description": "the declared agent adapter (see agent_list)"
                         },
                         "prompt": {"type": "string"},
-                        "cwd": {"type": "string"}
+                        "cwd": {"type": "string"},
+                        "session_id": {
+                            "type": "string",
+                            "description": "resume handle from a previous run; omit to start a new session"
+                        },
+                        "priority": {
+                            "type": "integer",
+                            "description": "queue order within this worker, -100..100 (default 0)"
+                        }
                     },
                     "required": ["agent", "prompt"]
+                }),
+            });
+            schemas.push(ToolSchema {
+                name: "agent_status".into(),
+                description: "Read the latest progress tail of an async agent job (agent_start) \
+                    from its durable job row. Returns the job status, the last phase/text, and \
+                    the session handle and usage once the job settled. No wire round trip."
+                    .into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "job_id": {"type": "string", "description": "the id agent_start returned"}
+                    },
+                    "required": ["job_id"]
                 }),
             });
         }
@@ -219,7 +250,10 @@ impl RemoteAgentTool {
     }
 
     async fn run(&self, call: ToolCall) -> Result<ToolResult, ToolError> {
-        let cmd = parse_agent_command(&call.arguments)?;
+        let mut cmd = parse_agent_command(&call.arguments, false)?;
+        // agent_run has no priority: the queue order knob belongs to the
+        // async half only (ADR-128 D1).
+        cmd.priority = 0;
         let (declared, source) = self.declaration().await?;
         if let Some(refusal) = self.gate(&cmd.agent, &declared, source, &call.id) {
             return Ok(refusal);
@@ -267,6 +301,9 @@ impl RemoteAgentTool {
                         "timed_out": result.timed_out,
                         "stderr_tail": result.stderr_tail,
                         "text_truncated": result.text_truncated,
+                        "partial": result.partial,
+                        "session_id": result.session_id,
+                        "usage": result.usage,
                     }),
                     result.timed_out || result.exit_code != Some(0),
                 ),
@@ -313,12 +350,60 @@ impl RemoteAgentTool {
                 redactions: Vec::new(),
             });
         };
-        let cmd = parse_agent_command(&call.arguments)?;
+        let cmd = parse_agent_command(&call.arguments, true)?;
         let (declared, source) = self.declaration().await?;
         if let Some(refusal) = self.gate(&cmd.agent, &declared, source, &call.id) {
             return Ok(refusal);
         }
         jobs.start_command(call, WorkerCommand::Agent(cmd)).await
+    }
+
+    async fn status(&self, call: ToolCall) -> Result<ToolResult, ToolError> {
+        let job_id = call
+            .arguments
+            .get("job_id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| ToolError::InvalidCall("'job_id' must be a non-empty string".into()))?;
+        let id = uuid::Uuid::parse_str(job_id)
+            .map_err(|_| ToolError::InvalidCall(format!("job_id {job_id:?} is not an id")))?;
+        let row = self
+            .backend
+            .store()
+            .get_async_job(id)
+            .await
+            .map_err(|e| ToolError::Execution(format!("async job row: {e}")))?
+            .ok_or_else(|| ToolError::Execution(format!("unknown async job {job_id}")))?;
+        if !matches!(row.cmd, WorkerCommand::Agent(_)) {
+            return Err(ToolError::InvalidCall(format!(
+                "async job {job_id} is not an agent run"
+            )));
+        }
+        let mut output = json!({
+            "job_id": job_id,
+            "status": row.status.as_str(),
+        });
+        if let Some(progress) = row.progress {
+            output["progress"] = progress;
+        }
+        if let Some(result) = row.result {
+            if let Some(session_id) = result.get("session_id").cloned()
+                && !session_id.is_null()
+            {
+                output["session_id"] = session_id;
+            }
+            if let Some(usage) = result.get("usage").cloned()
+                && !usage.is_null()
+            {
+                output["usage"] = usage;
+            }
+        }
+        Ok(ToolResult {
+            call_id: call.id,
+            output,
+            is_error: false,
+            redactions: Vec::new(),
+        })
     }
 
     async fn list(&self, call: ToolCall) -> Result<ToolResult, ToolError> {
@@ -347,6 +432,7 @@ impl ToolProvider for RemoteAgentTool {
             match call.name.as_str() {
                 "agent_run" => this.run(call).await,
                 "agent_start" => this.start(call).await,
+                "agent_status" => this.status(call).await,
                 "agent_list" => this.list(call).await,
                 other => Err(ToolError::InvalidCall(format!("unknown tool {other:?}"))),
             }
@@ -357,7 +443,10 @@ impl ToolProvider for RemoteAgentTool {
 /// The argument contract both running tools share. The vocabulary is
 /// validated here (the closed set), and the core validator owns the prompt
 /// and cwd bounds.
-fn parse_agent_command(args: &serde_json::Value) -> Result<AgentCommand, ToolError> {
+fn parse_agent_command(
+    args: &serde_json::Value,
+    allow_priority: bool,
+) -> Result<AgentCommand, ToolError> {
     let agent = args
         .get("agent")
         .and_then(serde_json::Value::as_str)
@@ -372,6 +461,30 @@ fn parse_agent_command(args: &serde_json::Value) -> Result<AgentCommand, ToolErr
         .get("prompt")
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| ToolError::InvalidCall("'prompt' must be a string".into()))?;
+    let session_id = match args.get("session_id") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| {
+                    ToolError::InvalidCall("'session_id' must be a non-empty string".into())
+                })?
+                .to_string(),
+        ),
+    };
+    let priority = if allow_priority {
+        args.get("priority")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    if !(i64::from(AGENT_PRIORITY_MIN)..=i64::from(AGENT_PRIORITY_MAX)).contains(&priority) {
+        return Err(ToolError::InvalidCall(format!(
+            "priority {priority} is outside {AGENT_PRIORITY_MIN}..={AGENT_PRIORITY_MAX}"
+        )));
+    }
     let cmd = AgentCommand {
         agent: agent.to_string(),
         prompt: prompt.to_string(),
@@ -380,6 +493,8 @@ fn parse_agent_command(args: &serde_json::Value) -> Result<AgentCommand, ToolErr
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned),
         timeout_ms: args.get("timeout_ms").and_then(serde_json::Value::as_u64),
+        session_id,
+        priority: i32::try_from(priority).unwrap_or(0),
     };
     if let Err(e) = validate_agent_command(&cmd) {
         return Err(ToolError::InvalidCall(e));
@@ -396,7 +511,7 @@ mod tests {
         let schemas = RemoteAgentTool::agent_schemas(true);
         assert_eq!(
             schemas.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
-            vec!["agent_run", "agent_start", "agent_list"]
+            vec!["agent_run", "agent_start", "agent_status", "agent_list"]
         );
         let text = serde_json::to_string(&schemas).expect("schemas serialize");
         for name in ["codex", "claude", "dsh", "hermes", "kimi"] {
@@ -408,7 +523,7 @@ mod tests {
     }
 
     #[test]
-    fn async_off_drops_only_the_start_tool() {
+    fn async_off_drops_the_async_half() {
         let schemas = RemoteAgentTool::agent_schemas(false);
         assert_eq!(
             schemas.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
@@ -418,22 +533,43 @@ mod tests {
 
     #[test]
     fn parse_rejects_unknown_agents() {
-        let err = parse_agent_command(&json!({"agent": "gemini", "prompt": "hi"}))
+        let err = parse_agent_command(&json!({"agent": "gemini", "prompt": "hi"}), false)
             .expect_err("unknown adapter");
         assert!(err.to_string().contains("unknown agent"));
     }
 
     #[test]
     fn parse_keeps_the_optional_fields() {
-        let cmd = parse_agent_command(&json!({
-            "agent": "codex",
-            "prompt": "hello",
-            "cwd": "sub",
-            "timeout_ms": 5000
-        }))
+        let cmd = parse_agent_command(
+            &json!({
+                "agent": "codex",
+                "prompt": "hello",
+                "cwd": "sub",
+                "timeout_ms": 5000,
+                "session_id": "s-1",
+                "priority": 7
+            }),
+            true,
+        )
         .expect("valid command");
         assert_eq!(cmd.agent, "codex");
         assert_eq!(cmd.cwd.as_deref(), Some("sub"));
         assert_eq!(cmd.timeout_ms, Some(5000));
+        assert_eq!(cmd.session_id.as_deref(), Some("s-1"));
+        assert_eq!(cmd.priority, 7);
+
+        let sync = parse_agent_command(
+            &json!({"agent": "codex", "prompt": "hello", "priority": 7}),
+            false,
+        )
+        .expect("valid sync command");
+        assert_eq!(sync.priority, 0, "agent_run cannot smuggle a priority");
+
+        let out_of_band = parse_agent_command(
+            &json!({"agent": "codex", "prompt": "hi", "priority": 101}),
+            true,
+        )
+        .expect_err("priority is bounded");
+        assert!(out_of_band.to_string().contains("priority"));
     }
 }

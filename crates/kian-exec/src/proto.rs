@@ -18,16 +18,16 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt as _};
 use uuid::Uuid;
 
-use kian_core::agent::{AgentCommand, AgentDeclaration, AgentResult};
+use kian_core::agent::{AgentCommand, AgentDeclaration, AgentPhase, AgentResult};
 use kian_core::fs::{FsCommand, FsResult};
 use kian_core::seams::{ExecCommand, ExecResult};
 
 /// Version of the KiandProto wire protocol implemented by this crate.
 /// Must equal `kian_endpoint::proto::PROTOCOL_VERSION` — asserted by the
 /// integration pairing tests.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
-/// Largest accepted frame line. Every legal v4 frame fits; a longer line
+/// Largest accepted frame line. Every legal v5 frame fits; a longer line
 /// is a transport error and closes the connection (ADR-128 T1).
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
@@ -269,6 +269,16 @@ pub enum EndpointFrame {
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<CommandError>,
     },
+    /// Best-effort progress for one in-flight agent run (v5, ADR-128 D3).
+    /// Never cached and never settles the row; a lost line is lost.
+    #[serde(rename = "agent_progress")]
+    AgentProgress {
+        id: CommandId,
+        seq: u64,
+        phase: AgentPhase,
+        text: String,
+        at_ms: u64,
+    },
     /// Graceful leave (v1): same bytes as the server's `bye`.
     Bye,
 }
@@ -334,6 +344,37 @@ impl EndpointFrame {
             Self::CommandResult { id, .. }
             | Self::FsCommandResult { id, .. }
             | Self::AgentResultFrame { id, .. } => Some(*id),
+            _ => None,
+        }
+    }
+
+    /// Build one progress line (v5).
+    pub fn agent_progress(
+        id: CommandId,
+        seq: u64,
+        phase: AgentPhase,
+        text: String,
+        at_ms: u64,
+    ) -> Self {
+        Self::AgentProgress {
+            id,
+            seq,
+            phase,
+            text,
+            at_ms,
+        }
+    }
+
+    /// Split a progress line into its parts (v5).
+    pub fn progress_parts(&self) -> Option<(CommandId, u64, AgentPhase, String, u64)> {
+        match self {
+            Self::AgentProgress {
+                id,
+                seq,
+                phase,
+                text,
+                at_ms,
+            } => Some((*id, *seq, *phase, text.clone(), *at_ms)),
             _ => None,
         }
     }
@@ -462,12 +503,12 @@ mod tests {
         }
     }
 
-    /// v4 golden: a register frame carries an optional capability list
+    /// v5 golden: a register frame carries an optional capability list
     /// (v3) and an optional agent declaration (v4); each field is
     /// omitted (not `null`) when empty, keeping older registers
     /// byte-identical.
     #[test]
-    fn v4_golden_register_with_capabilities_and_agents() {
+    fn v5_golden_register_with_capabilities_and_agents() {
         let frame = EndpointFrame::Register {
             endpoint_id: "iphone".into(),
             description: Some("iPhone worker".into()),
@@ -487,7 +528,7 @@ mod tests {
                 "endpoint_id": "iphone",
                 "description": "iPhone worker",
                 "token": "t0ken-not-a-secret",
-                "version": 4,
+                "version": 5,
                 "max_concurrent": 1,
                 "capabilities": ["exec", "apple-calendar"],
                 "agents": [{"name": "codex", "version": "codex-cli 0.166.0"}]
@@ -691,6 +732,64 @@ mod tests {
                 "error": {"code": "timeout", "message": "execution timed out"}
             })
         );
+
+        // v5: an agent result carries the resume handle, usage and the
+        // partial flag; omitted members stay absent, never null.
+        let agent = EndpointFrame::agent_ok(
+            id,
+            AgentResult {
+                text: "ok".into(),
+                exit_code: Some(0),
+                timed_out: false,
+                stderr_tail: None,
+                text_truncated: false,
+                session_id: Some("sess-1".into()),
+                usage: Some(kian_core::agent::AgentUsage {
+                    input_tokens: Some(3),
+                    output_tokens: Some(2),
+                    ..Default::default()
+                }),
+                partial: false,
+            },
+        );
+        assert_eq!(
+            serde_json::to_value(&agent).unwrap(),
+            json!({
+                "type": "agent_result",
+                "id": "00000000-0000-0000-0000-000000000000",
+                "result": {
+                    "text": "ok",
+                    "exit_code": 0,
+                    "timed_out": false,
+                    "stderr_tail": null,
+                    "text_truncated": false,
+                    "session_id": "sess-1",
+                    "usage": {"input_tokens": 3, "output_tokens": 2},
+                    "partial": false
+                }
+            })
+        );
+
+        let progress = EndpointFrame::agent_progress(
+            id,
+            3,
+            kian_core::agent::AgentPhase::Output,
+            "working".into(),
+            7,
+        );
+        assert_eq!(
+            serde_json::to_value(&progress).unwrap(),
+            json!({
+                "type": "agent_progress",
+                "id": "00000000-0000-0000-0000-000000000000",
+                "seq": 3,
+                "phase": "output",
+                "text": "working",
+                "at_ms": 7
+            })
+        );
+        assert_eq!(progress.command_id(), None);
+        assert!(progress.progress_parts().is_some());
     }
 
     /// Round-trips through the line codec in both directions.
