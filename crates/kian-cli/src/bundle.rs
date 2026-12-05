@@ -65,9 +65,31 @@ pub trait BundleRuntime: Send + Sync + 'static {
         body: &serde_json::Value,
     ) -> Result<usize, String>;
 
+    /// The live worker board [WORKER-MODEL §2.1, API-CONTRACT §5.6,
+    /// ADR-134]: one read-only snapshot of the serving process's live
+    /// membership directory plus the durable registry display cache. The
+    /// kernel serializes it and names no execution symbol; the bundle owns
+    /// every membership fact.
+    fn worker_board<'a>(&'a self) -> BoxFuture<'a, Result<serde_json::Value, WorkerBoardError>>;
+
     /// Recover the concrete runtime type. The kernel itself never names
     /// it; an embedder or e2e test that assembled the bundle owns it.
     fn as_any(&self) -> &dyn Any;
+}
+
+/// Why the live worker board could not be produced (the honest "cannot
+/// answer" spellings of [`GET /workers`](crate::server::Server::router)).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum WorkerBoardError {
+    /// The bundle assembled but carries no worker surface (neither an
+    /// `endpoints:` nor a `workers:` section): there are no members to
+    /// sample, and an empty board would read as a real "zero".
+    #[error("no worker surface is configured (no `endpoints:` or `workers:` section)")]
+    Unconfigured,
+    /// The durable registry read failed. The live directory alone would
+    /// be a partial union, so the board refuses instead of guessing.
+    #[error("worker registry read: {0}")]
+    Registry(String),
 }
 
 /// Kernel-owned factory for the resident re-arm walk (ADR-112).
