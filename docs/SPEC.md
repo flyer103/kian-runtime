@@ -1291,7 +1291,7 @@ chain that breaks exits 2 naming the link. The landing shape is a merge commit, 
 a rebase drops the artifact commit from history
 ([design/SELF-EVOLUTION-MODEL.md](../design/SELF-EVOLUTION-MODEL.md) §18).
 
-### Local coding tasks (designed)
+### Local coding tasks
 
 Scope: a worker session can hand an implementation task to a local coding agent on the `kian serve`
 host without turning the run into a job or a bridge. `code_task` creates one isolated git worktree
@@ -1310,11 +1310,11 @@ KiandProto frame; the kernel only owns the `code:` configuration section.**
 
 | Slice | Contents | Status |
 |-------|----------|--------|
-| S1 identity | `code_task{task, agent?, base?, mode?, paths?}`; `task_id` derived from session and tool call; worktree `<repo>/.agents/worktrees/code-<task_id>`, branch `kian/code/<task_id>`, receipt `<repo>/.agents/code/<task_id>.json`; one advisory lock; `code:` validation | designed |
-| S2 staging | accept exactly one agent commit and a clean worktree, or stage tracked changes with `git add -u` and untracked files only inside `paths` and outside the build/log exclusions; refuse `agent_left_history`, `scope_violation`, `artifact_present`; commit with a bounded message | designed |
-| S3 gate and delivery | run `code.gate` in the worktree with a bounded tail; diff mode caps `git diff --binary` at `code.diff_max_bytes` (2 MiB) and writes a patch; pr mode pushes once and opens one pull request carrying `Kian-Code: <task_id>`; no merge | designed |
-| S4 reconcile | `kian code reconcile [--once] [--json]` observes only; cleanup requires `state: MERGED`, matching head/base, a non-fork head, a clean worktree and a branch tip equal to the receipt commit; a closed or dirty task becomes `needs_operator`; idempotent and lock-serialized | designed |
-| S5 surface | `code:` config (repo, base, remote, gate, target_dir, author, token_env, diff cap, timeouts, concurrency, default agent); the `kian code reconcile` verb; no kernel protocol change | designed |
+| S1 identity | `code_task{task, agent?, base?, mode?, paths?}`; `task_id` derived from session and tool call; worktree `<repo>/.agents/worktrees/code-<task_id>`, branch `kian/code/<task_id>`, receipt `<repo>/.agents/code/<task_id>.json`; one advisory lock; `code:` validation | landed |
+| S2 staging | accept exactly one agent commit and a clean worktree, or stage tracked changes with `git add -u` and untracked files only inside `paths` and outside the build/log exclusions; refuse `agent_left_history`, `scope_violation`, `artifact_present`; commit with a bounded message | landed |
+| S3 gate and delivery | run `code.gate` in the worktree with a bounded tail; diff mode caps `git diff --binary` at `code.diff_max_bytes` (2 MiB) and writes a patch; pr mode pushes once and opens one pull request carrying `Kian-Code: <task_id>`; no merge | landed |
+| S4 reconcile | `kian code reconcile [--once] [--json]` observes only; cleanup requires `state: MERGED`, matching head/base, a non-fork head, a clean worktree and a branch tip equal to the receipt commit; a closed or dirty task becomes `needs_operator`; idempotent and lock-serialized | landed |
+| S5 surface | `code:` config (repo, base, remote, gate, target_dir, author, token_env, diff cap, timeouts, concurrency, default agent); the `kian code reconcile` verb; no kernel protocol change | landed |
 
 Non-goals recorded with the design: no merge, auto-merge, force push or admin merge; no server-side
 agent harness or `LoopDriver`; no worker-side code task; no sandbox beyond the agent's own full
