@@ -378,9 +378,13 @@ fn fake_adapter(dir: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
 
     let path = dir.join("fake-hermes");
+    let gate = dir.join("gate");
     std::fs::write(
         &path,
-        "#!/bin/sh\ncase \"$1\" in\n  --version) printf 'fake-agent 1.2.3\\n' ;;\n  *) p=''; while [ $# -gt 1 ]; do if [ \"$1\" = '-z' ]; then p=\"$2\"; fi; shift; done; printf 'answer:%s\\n' \"$p\" ;;\nesac\n",
+        format!(
+            "#!/bin/sh\ncase \"$1\" in\n  --version) printf 'fake-agent 1.2.3\\n' ;;\n  *) p=''; while [ $# -gt 1 ]; do if [ \"$1\" = '-z' ]; then p=\"$2\"; fi; shift; done; if [ \"$p\" = 'hello gated' ]; then while [ ! -f '{}' ]; do sleep 0.02; done; fi; printf 'answer:%s\\n' \"$p\" ;;\nesac\n",
+            gate.display()
+        ),
     )
     .expect("write fake adapter");
     let mut perms = std::fs::metadata(&path).unwrap().permissions();
@@ -663,12 +667,15 @@ async fn agent_start_settles_and_delivers_the_answer() {
     let rig = spawn_rig().await;
     let tool = RemoteAgentTool::new(Arc::clone(&rig.backend), "agent-box")
         .with_jobs(Arc::clone(&rig.jobs));
+    // The adapter holds its answer until this file exists, so the progress
+    // observation below happens strictly while the row is still inflight.
+    let gate = rig.dir.join("gate");
 
     let started = tool
         .invoke(call(
             "call-async",
             "agent_start",
-            serde_json::json!({"agent": "hermes", "prompt": "hello async"}),
+            serde_json::json!({"agent": "hermes", "prompt": "hello gated"}),
         ))
         .await
         .unwrap();
@@ -680,25 +687,19 @@ async fn agent_start_settles_and_delivers_the_answer() {
         kian_exec::tool::command_id_for_tool_call("call-async")
     );
 
-    let row = wait_for_job(rig.backend.store(), job_id, |r| r.status.is_terminal()).await;
-    assert_eq!(row.status, AsyncJobStatus::Done);
-    assert_eq!(
-        row.result.as_ref().unwrap()["text"],
-        serde_json::json!("answer:hello async")
-    );
-    assert_eq!(
-        row.result.as_ref().unwrap()["exit_code"],
-        serde_json::json!(0)
-    );
-
-    let delivered = wait_for_deliveries(&rig.sink, 1).await;
-    assert_eq!(delivered.len(), 1);
-    assert_eq!(delivered[0].job_id, job_id);
-
-    // v5: the worker's progress frames reached the durable row (best-effort,
-    // so wait rather than race the spawned write).
+    // v5: a frame is stored only while the row is live, and a frame that
+    // races the settle may be lost (ADR-128 T2) — so observe the start
+    // frame while the gated adapter keeps the run inflight.
     let progress = wait_for_progress(rig.backend.store(), job_id).await;
-    assert_eq!(progress["phase"], serde_json::json!("end"));
+    assert_eq!(progress["phase"], serde_json::json!("start"));
+    let inflight = rig
+        .backend
+        .store()
+        .get_async_job(job_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(inflight.status, AsyncJobStatus::Inflight);
 
     // agent_status reads that same row back without a wire round trip.
     let status = tool
@@ -710,8 +711,28 @@ async fn agent_start_settles_and_delivers_the_answer() {
         .await
         .unwrap();
     assert!(!status.is_error, "was: {status:?}");
-    assert_eq!(status.output["status"], serde_json::json!("done"));
-    assert_eq!(status.output["progress"]["phase"], serde_json::json!("end"));
+    assert_eq!(status.output["status"], serde_json::json!("inflight"));
+    assert_eq!(
+        status.output["progress"]["phase"],
+        serde_json::json!("start")
+    );
+
+    std::fs::write(&gate, b"go").expect("release the adapter");
+
+    let row = wait_for_job(rig.backend.store(), job_id, |r| r.status.is_terminal()).await;
+    assert_eq!(row.status, AsyncJobStatus::Done);
+    assert_eq!(
+        row.result.as_ref().unwrap()["text"],
+        serde_json::json!("answer:hello gated")
+    );
+    assert_eq!(
+        row.result.as_ref().unwrap()["exit_code"],
+        serde_json::json!(0)
+    );
+
+    let delivered = wait_for_deliveries(&rig.sink, 1).await;
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].job_id, job_id);
 
     rig.shutdown().await;
 }
