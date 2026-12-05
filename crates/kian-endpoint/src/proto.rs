@@ -9,6 +9,7 @@
 //! wire-format churn is expected when bundle lands `kian-exec`.
 
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt as _};
 use uuid::Uuid;
 
 use kian_core::agent::{AgentCommand, AgentDeclaration, AgentResult};
@@ -17,6 +18,68 @@ use kian_core::seams::{ExecCommand, ExecResult};
 
 /// Version of the KiandProto wire protocol implemented by this crate.
 pub const PROTOCOL_VERSION: u32 = 4;
+
+/// Largest accepted frame line. Every legal v4 frame fits; a longer line
+/// is a transport error and closes the connection (ADR-128 T1).
+pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
+
+/// Read one newline-delimited frame without letting a hostile or buggy
+/// peer grow the buffer past [`MAX_FRAME_BYTES`]. The final line may end
+/// at EOF without a newline.
+pub async fn read_frame<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> std::io::Result<Option<String>> {
+    read_frame_with_limit(reader, MAX_FRAME_BYTES).await
+}
+
+async fn read_frame_with_limit<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    limit: usize,
+) -> std::io::Result<Option<String>> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut oversized = false;
+    let mut any = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if !any {
+                return Ok(None);
+            }
+            break;
+        }
+        any = true;
+        let newline = available.iter().position(|byte| *byte == 10);
+        let consume = newline.map_or(available.len(), |pos| pos + 1);
+        let mut chunk = &available[..consume];
+        if newline.is_some() {
+            chunk = &chunk[..chunk.len() - 1];
+        }
+        if !oversized {
+            if out.len() + chunk.len() > limit {
+                oversized = true;
+                out.clear();
+            } else {
+                out.extend_from_slice(chunk);
+            }
+        }
+        reader.consume(consume);
+        if newline.is_some() {
+            break;
+        }
+    }
+    if oversized {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("KiandProto frame exceeds {limit} bytes"),
+        ));
+    }
+    String::from_utf8(out).map(Some).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "KiandProto frame is not UTF-8",
+        )
+    })
+}
 
 /// The closed register-refusal reason set (v1) — this crate's own
 /// independent declaration of the server half's contract (the mirror
@@ -835,5 +898,26 @@ mod tests {
                 frame
             );
         }
+    }
+
+    #[tokio::test]
+    async fn frame_reader_refuses_an_oversized_line() {
+        let mut small = tokio::io::BufReader::new(&b"1234567890\n"[..]);
+        assert!(read_frame_with_limit(&mut small, 4).await.is_err());
+
+        let mut exact = tokio::io::BufReader::new(&b"1234\n"[..]);
+        assert_eq!(
+            read_frame_with_limit(&mut exact, 4)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("1234")
+        );
+
+        let mut eof = tokio::io::BufReader::new(&b"tail"[..]);
+        assert_eq!(
+            read_frame_with_limit(&mut eof, 4).await.unwrap().as_deref(),
+            Some("tail")
+        );
     }
 }

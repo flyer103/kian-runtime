@@ -427,6 +427,7 @@ stays on the worker
 endpoint_id: mac-mini
 register_to: "127.0.0.1:7400"
 workspace_root: .
+dedupe_max_entry_bytes: 8388608      # cached-result bound; never below one KiandProto frame
 agents:
   bins:
     codex: /opt/homebrew/bin/codex   # override the PATH lookup for one adapter

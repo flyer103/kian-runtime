@@ -11,9 +11,10 @@
 //! (bundle, `kian-exec`) — the endpoint drops undeliverable results with
 //! a warning.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, mpsc};
@@ -106,6 +107,9 @@ pub struct Endpoint {
     result_cache: Option<Arc<ResultCache>>,
     /// Worker-local agent adapter policy (v4, ADR-125).
     agent_settings: Arc<AgentSettings>,
+    /// One semaphore per adapter (ADR-128 T1): a run waits for its own
+    /// adapter slot, so a slow adapter cannot hold a global slot.
+    agent_gates: HashMap<AgentKind, Arc<Semaphore>>,
 }
 
 impl Endpoint {
@@ -122,6 +126,7 @@ impl Endpoint {
             semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT)),
             result_cache: None,
             agent_settings: Arc::new(AgentSettings::default()),
+            agent_gates: HashMap::new(),
         }
     }
 
@@ -130,7 +135,15 @@ impl Endpoint {
     /// bound. The policy never adds an adapter.
     #[must_use]
     pub fn with_agents(mut self, settings: AgentSettings) -> Self {
+        let mut gates = HashMap::new();
+        for kind in AgentKind::ALL {
+            gates.insert(
+                kind,
+                Arc::new(Semaphore::new(settings.max_concurrent(kind))),
+            );
+        }
         self.agent_settings = Arc::new(settings);
+        self.agent_gates = gates;
         self
     }
 
@@ -569,16 +582,59 @@ impl Endpoint {
             },
             None => None,
         };
+        let kind = AgentKind::parse(&cmd.agent);
+        let timeout_ms =
+            kian_core::agent::clamp_timeout_ms(cmd.timeout_ms, self.agent_settings.timeout_ms);
+        let started = Instant::now();
+        let mut adapter_permit = None;
+        if let Some(kind) = kind
+            && let Some(gate) = self.agent_gates.get(&kind).cloned()
+        {
+            match tokio::time::timeout(Duration::from_millis(timeout_ms), gate.acquire_owned())
+                .await
+            {
+                Ok(Ok(permit)) => adapter_permit = Some(permit),
+                _ => {
+                    let frame = EndpointFrame::agent_ok(
+                        id,
+                        kian_core::agent::AgentResult {
+                            text: String::new(),
+                            exit_code: None,
+                            timed_out: true,
+                            stderr_tail: Some(format!(
+                                "timed out waiting for an {} adapter slot",
+                                kind.as_str()
+                            )),
+                            text_truncated: false,
+                        },
+                    );
+                    if let Some((cache, mut guard)) = owner {
+                        cache.record(id, frame.clone()).await;
+                        guard.disarm();
+                    }
+                    if outbound.send(frame).await.is_err() {
+                        tracing::warn!(command_id = %id, "agent result dropped: connection closed");
+                    }
+                    return;
+                }
+            }
+        }
         let permit = match self.semaphore.clone().acquire_owned().await {
             Ok(permit) => permit,
             Err(_) => return,
         };
+        let mut cmd = cmd;
+        cmd.timeout_ms = Some(
+            timeout_ms
+                .saturating_sub(started.elapsed().as_millis() as u64)
+                .max(1),
+        );
         let settings = Arc::clone(&self.agent_settings);
         let outbound = outbound.clone();
         let inflight = inflight.clone();
         inflight.fetch_add(1, Ordering::SeqCst);
         tokio::spawn(async move {
-            let frame = match AgentKind::parse(&cmd.agent) {
+            let frame = match kind {
                 Some(kind) => match crate::agent::run(kind, &cmd, &settings).await {
                     Ok(result) => EndpointFrame::agent_ok(id, result),
                     Err(error) => EndpointFrame::agent_failed(id, error.into()),
@@ -594,6 +650,7 @@ impl Endpoint {
                     },
                 ),
             };
+            drop(adapter_permit);
             if let Some((cache, mut guard)) = owner {
                 cache.record(id, frame.clone()).await;
                 guard.disarm();

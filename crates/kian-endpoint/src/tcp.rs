@@ -8,7 +8,7 @@
 
 use std::net::SocketAddr;
 
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::io::{AsyncWriteExt as _, BufReader};
 use tokio::net::TcpStream;
 use tokio::net::tcp::OwnedReadHalf;
 use tokio::sync::mpsc;
@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 use crate::endpoint::ServerPeer;
 use crate::proto::{
     EndpointFrame, ServerFrame, decode_endpoint_frame, decode_server_frame, encode_endpoint_frame,
-    encode_server_frame,
+    encode_server_frame, read_frame,
 };
 
 /// Wire a accepted TCP stream to the endpoint-side channel ends: a read
@@ -44,8 +44,16 @@ pub fn attach(
 }
 
 async fn read_pump(reader: OwnedReadHalf, inbound_tx: mpsc::Sender<ServerFrame>) {
-    let mut lines = BufReader::new(reader).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
+    let mut lines = BufReader::new(reader);
+    loop {
+        let line = match read_frame(&mut lines).await {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(error) => {
+                tracing::warn!(%error, "closing the connection: unreadable KiandProto frame");
+                break;
+            }
+        };
         match decode_server_frame(&line) {
             Ok(frame) => {
                 if inbound_tx.send(frame).await.is_err() {
@@ -69,8 +77,16 @@ pub async fn connect(addr: SocketAddr) -> std::io::Result<ServerPeer> {
 
     let (reader, mut writer) = stream.into_split();
     tokio::spawn(async move {
-        let mut lines = BufReader::new(reader).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
+        let mut lines = BufReader::new(reader);
+        loop {
+            let line = match read_frame(&mut lines).await {
+                Ok(Some(line)) => line,
+                Ok(None) => break,
+                Err(error) => {
+                    tracing::warn!(%error, "closing the connection: unreadable KiandProto frame");
+                    break;
+                }
+            };
             match decode_endpoint_frame(&line) {
                 Ok(frame) => {
                     if to_peer.send(frame).await.is_err() {

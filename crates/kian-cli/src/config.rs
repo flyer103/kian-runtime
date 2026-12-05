@@ -6530,7 +6530,13 @@ mod tests {
 
         let mut unknown = code.clone();
         unknown.agent = "not-an-agent".into();
-        assert!(unknown.validate().unwrap_err().to_string().contains("not-an-agent"));
+        assert!(
+            unknown
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("not-an-agent")
+        );
 
         let mut blank_gate = code.clone();
         blank_gate.gate = "  ".into();

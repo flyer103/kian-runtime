@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::io::{AsyncWriteExt as _, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -33,7 +33,7 @@ use kian_core::seams::{ExecCommand, ExecResult};
 use crate::error::ConnectionError;
 use crate::proto::{
     CommandError, CommandId, EndpointFrame, PROTOCOL_VERSION, ServerFrame, decode_endpoint_frame,
-    encode_server_frame,
+    encode_server_frame, read_frame,
 };
 
 /// Frame channel capacity between the pumps and the connection loop
@@ -712,8 +712,16 @@ fn spawn_pumps(
 ) {
     let (reader, mut writer) = stream.into_split();
     tokio::spawn(async move {
-        let mut lines = BufReader::new(reader).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
+        let mut lines = BufReader::new(reader);
+        loop {
+            let line = match read_frame(&mut lines).await {
+                Ok(Some(line)) => line,
+                Ok(None) => break,
+                Err(error) => {
+                    tracing::warn!(%error, "closing the connection: unreadable KiandProto frame");
+                    break;
+                }
+            };
             match decode_endpoint_frame(&line) {
                 Ok(frame) => {
                     if frames_tx.send(frame).await.is_err() {

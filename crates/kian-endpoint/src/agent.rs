@@ -40,6 +40,15 @@ pub struct AgentSettings {
     pub timeout_ms: u64,
     /// Bound on one probe.
     pub probe_timeout_ms: u64,
+    /// Environment variable names an adapter keeps when this list is
+    /// non-empty. Empty means the child inherits the daemon environment
+    /// (ADR-125 behavior); non-empty means env_clear plus PATH, HOME,
+    /// TMPDIR, LANG and exactly these names.
+    pub env_passthrough: Vec<String>,
+    /// Optional model per adapter, passed with the adapter own flag.
+    pub models: BTreeMap<String, String>,
+    /// Per-adapter run concurrency, default 1.
+    pub max_concurrent: BTreeMap<String, usize>,
 }
 
 impl Default for AgentSettings {
@@ -49,6 +58,9 @@ impl Default for AgentSettings {
             disabled: Vec::new(),
             timeout_ms: AGENT_TIMEOUT_DEFAULT_MS,
             probe_timeout_ms: DEFAULT_PROBE_TIMEOUT_MS,
+            env_passthrough: Vec::new(),
+            models: BTreeMap::new(),
+            max_concurrent: BTreeMap::new(),
         }
     }
 }
@@ -68,6 +80,22 @@ impl AgentSettings {
     #[must_use]
     pub fn disabled(&self, kind: AgentKind) -> bool {
         self.disabled.iter().any(|name| name == kind.as_str())
+    }
+
+    /// The configured model for one adapter, if any.
+    #[must_use]
+    pub fn model(&self, kind: AgentKind) -> Option<&str> {
+        self.models.get(kind.as_str()).map(String::as_str)
+    }
+
+    /// The configured per-adapter concurrency, never zero.
+    #[must_use]
+    pub fn max_concurrent(&self, kind: AgentKind) -> usize {
+        self.max_concurrent
+            .get(kind.as_str())
+            .copied()
+            .unwrap_or(1)
+            .max(1)
     }
 }
 
@@ -142,7 +170,7 @@ pub async fn run(
     }
     let timeout_ms = clamp_timeout_ms(cmd.timeout_ms, settings.timeout_ms);
     let answer_file = (kind == AgentKind::Codex).then(temp_answer_path);
-    let argv = launch_argv(kind, cmd, answer_file.as_deref());
+    let argv = launch_argv(kind, cmd, answer_file.as_deref(), settings.model(kind));
 
     let mut command = tokio::process::Command::new(settings.binary(kind));
     command
@@ -151,6 +179,7 @@ pub async fn run(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    apply_env_policy(&mut command, settings);
     #[cfg(unix)]
     command.process_group(0);
     if let Some(cwd) = &cmd.cwd {
@@ -236,7 +265,12 @@ fn truncate_text(text: String) -> (String, bool) {
 
 /// The fixed argv template per adapter (ADR-125 D2). The prompt is always
 /// one element, never spliced into a shell string.
-fn launch_argv(kind: AgentKind, cmd: &AgentCommand, answer_file: Option<&Path>) -> Vec<String> {
+fn launch_argv(
+    kind: AgentKind,
+    cmd: &AgentCommand,
+    answer_file: Option<&Path>,
+    model: Option<&str>,
+) -> Vec<String> {
     let mut argv: Vec<String> = Vec::new();
     match kind {
         AgentKind::Claude => {
@@ -244,6 +278,10 @@ fn launch_argv(kind: AgentKind, cmd: &AgentCommand, answer_file: Option<&Path>) 
             argv.push("--dangerously-skip-permissions".into());
             argv.push("--permission-mode".into());
             argv.push("bypassPermissions".into());
+            if let Some(model) = model {
+                argv.push("--model".into());
+                argv.push(model.to_string());
+            }
             argv.push(cmd.prompt.clone());
         }
         AgentKind::Codex => {
@@ -258,6 +296,10 @@ fn launch_argv(kind: AgentKind, cmd: &AgentCommand, answer_file: Option<&Path>) 
                 argv.push("-C".into());
                 argv.push(cwd.clone());
             }
+            if let Some(model) = model {
+                argv.push("-m".into());
+                argv.push(model.to_string());
+            }
             argv.push(cmd.prompt.clone());
         }
         AgentKind::Dsh => {
@@ -266,12 +308,20 @@ fn launch_argv(kind: AgentKind, cmd: &AgentCommand, answer_file: Option<&Path>) 
             argv.push("danger-full-access".into());
             argv.push("--approval-policy".into());
             argv.push("never".into());
+            if let Some(model) = model {
+                argv.push("-m".into());
+                argv.push(model.to_string());
+            }
             argv.push(cmd.prompt.clone());
         }
         AgentKind::Hermes => {
             // `-z` takes its prompt as the next argv element, so the flag
             // must precede it (verified against hermes-agent v0.23.6).
             argv.push("--yolo".into());
+            if let Some(model) = model {
+                argv.push("-m".into());
+                argv.push(model.to_string());
+            }
             argv.push("-z".into());
             argv.push(cmd.prompt.clone());
         }
@@ -282,6 +332,10 @@ fn launch_argv(kind: AgentKind, cmd: &AgentCommand, answer_file: Option<&Path>) 
             // (verified against Kimi Code CLI 2.9.0; ADR-126). The
             // stream-json format keeps the answer distinct from the CLI's
             // prose stream and its text-mode UI bullet.
+            if let Some(model) = model {
+                argv.push("-m".into());
+                argv.push(model.to_string());
+            }
             argv.push("-p".into());
             argv.push(cmd.prompt.clone());
             argv.push("--output-format".into());
@@ -289,6 +343,23 @@ fn launch_argv(kind: AgentKind, cmd: &AgentCommand, answer_file: Option<&Path>) 
         }
     }
     argv
+}
+
+fn apply_env_policy(command: &mut tokio::process::Command, settings: &AgentSettings) {
+    if settings.env_passthrough.is_empty() {
+        return;
+    }
+    command.env_clear();
+    for name in ["PATH", "HOME", "TMPDIR", "LANG"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    for name in &settings.env_passthrough {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
 }
 
 /// Kimi Code CLI 2.x prompt mode emits one JSON object per line when asked
@@ -418,8 +489,31 @@ mod tests {
     }
 
     #[test]
+    fn every_adapter_accepts_an_explicit_model() {
+        for (kind, flag) in [
+            (AgentKind::Claude, "--model"),
+            (AgentKind::Codex, "-m"),
+            (AgentKind::Dsh, "-m"),
+            (AgentKind::Hermes, "-m"),
+            (AgentKind::Kimi, "-m"),
+        ] {
+            let argv = launch_argv(kind, &command(kind, None), None, Some("model-x"));
+            assert!(
+                argv.windows(2).any(|pair| pair == [flag, "model-x"]),
+                "{}: {argv:?}",
+                kind.as_str()
+            );
+        }
+    }
+
+    #[test]
     fn every_adapter_has_a_full_access_template() {
-        let claude = launch_argv(AgentKind::Claude, &command(AgentKind::Claude, None), None);
+        let claude = launch_argv(
+            AgentKind::Claude,
+            &command(AgentKind::Claude, None),
+            None,
+            None,
+        );
         assert_eq!(claude[0], "-p");
         assert!(claude.contains(&"--dangerously-skip-permissions".to_string()));
         assert_eq!(claude.last().unwrap(), "summarize the diff");
@@ -428,13 +522,14 @@ mod tests {
             AgentKind::Codex,
             &command(AgentKind::Codex, Some("w")),
             None,
+            None,
         );
         assert_eq!(codex[0], "exec");
         assert!(codex.contains(&"--dangerously-bypass-approvals-and-sandbox".to_string()));
         assert!(codex.contains(&"--skip-git-repo-check".to_string()));
         assert!(codex.windows(2).any(|pair| pair == ["-C", "w"]));
 
-        let dsh = launch_argv(AgentKind::Dsh, &command(AgentKind::Dsh, None), None);
+        let dsh = launch_argv(AgentKind::Dsh, &command(AgentKind::Dsh, None), None, None);
         assert_eq!(dsh[0], "headless");
         assert!(
             dsh.windows(2)
@@ -445,10 +540,15 @@ mod tests {
                 .any(|pair| pair == ["--approval-policy", "never"])
         );
 
-        let hermes = launch_argv(AgentKind::Hermes, &command(AgentKind::Hermes, None), None);
+        let hermes = launch_argv(
+            AgentKind::Hermes,
+            &command(AgentKind::Hermes, None),
+            None,
+            None,
+        );
         assert_eq!(hermes, vec!["--yolo", "-z", "summarize the diff"]);
 
-        let kimi = launch_argv(AgentKind::Kimi, &command(AgentKind::Kimi, None), None);
+        let kimi = launch_argv(AgentKind::Kimi, &command(AgentKind::Kimi, None), None, None);
         assert_eq!(
             kimi,
             vec!["-p", "summarize the diff", "--output-format", "stream-json"]
@@ -475,6 +575,7 @@ mod tests {
             AgentKind::Codex,
             &command(AgentKind::Codex, None),
             Some(path),
+            None,
         );
         assert!(
             argv.windows(2)
@@ -494,6 +595,40 @@ mod tests {
             matches!(error, ExecError::Spawn(ref message) if message.contains("..")),
             "was: {error:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn env_passthrough_clears_and_lists_names() {
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("kian-env-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let binary = dir.join("fake-hermes");
+        let mut file = std::fs::File::create(&binary).unwrap();
+        writeln!(
+            file,
+            "#!/bin/sh\nprintf 'secret=%s home=%s\\n' \"${{KIAND_T1_SECRET:-missing}}\" \"${{HOME:+set}}\""
+        )
+        .unwrap();
+        drop(file);
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        unsafe { std::env::set_var("KIAND_T1_SECRET", "leaked") };
+
+        let mut settings = AgentSettings::default();
+        settings
+            .bins
+            .insert("hermes".into(), binary.display().to_string());
+        let cmd = command(AgentKind::Hermes, None);
+        let inherited = run(AgentKind::Hermes, &cmd, &settings).await.unwrap();
+        assert_eq!(inherited.text, "secret=leaked home=set");
+
+        settings.env_passthrough = vec!["PATH".into()];
+        let restricted = run(AgentKind::Hermes, &cmd, &settings).await.unwrap();
+        assert_eq!(restricted.text, "secret=missing home=set");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

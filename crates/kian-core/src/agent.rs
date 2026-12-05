@@ -48,7 +48,7 @@ pub const AGENT_TIMEOUT_DEFAULT_MS: u64 = 1_800_000;
 
 /// The closed adapter vocabulary at v4. A name outside this set is
 /// dropped from a declaration and refused at invocation time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AgentKind {
     Codex,

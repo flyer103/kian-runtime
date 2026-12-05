@@ -510,7 +510,9 @@ to another worker.
   (empty inherits the whole environment; non-empty clears it and passes `PATH`, `HOME`, `TMPDIR`,
   `LANG` plus the listed names), `agents.models.<adapter>` (a configured `--model` value), and
   `agents.max_concurrent.<adapter>` (default 1) — with `timeout_ms` overridable per run by the
-  command's `timeout_ms`, and takes no `workers.*` key.
+  command's `timeout_ms`. The dedupe record's entry bound is `dedupe_max_entry_bytes` (default
+  8 MiB, never below one maximum KiandProto frame: an uncached agent answer would re-run a
+  non-idempotent command on replay). The worker takes no `workers.*` key.
 
 ## 10. Change protocol
 
