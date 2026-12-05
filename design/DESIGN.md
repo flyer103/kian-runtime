@@ -1693,18 +1693,21 @@ capability; full ADR record in [ADR-014](decisions/ADR-014-durable-interrupt-int
 - **Declarative job plans** — `superagent.jobs` declares a job as dependency-aware steps with
   capability requirements, declared artifacts and evidence. A trigger starts an ordinary session
   whose only driver is a stateless conductor that parks between episodes. Config, CLI inline and
-  Router `run_job` admission share one primitive for closed decoding, validation V1–V38, secret
+  Router `run_job` admission share one primitive for closed decoding, validation V1–V39, secret
   scanning, canonicalization, provenance, digest and inbox identity
   ([ADR-090](decisions/ADR-090-inline-and-router-authored-plan-admission.md), accepted).
 
-  Each attempt is a child session placed once by capability. A read agent step may fan out up to
-  the frozen `max_parallel` ceiling of 32; writes and deliveries remain exclusive and every
-  committed reservation, live child and delivery intent occupies one work slot
-  ([ADR-095](decisions/ADR-095-parallel-step-execution.md), accepted). The parent conductor alone
-  settles a timeout: it commits the attempt verdict, then durably admits the child's terminal
-  cancellation intent, then retries or settles ([ADR-091](decisions/ADR-091-enforced-step-timeout-and-child-cancellation.md),
-  accepted). Text artifacts reference exact producer event bytes; structured output uses the
-  roster schema vocabulary and preserves the final UTF-8 bytes; binary artifacts require a frozen
+  Each attempt is a child session placed once by capability: `requires` filters eligibility,
+  while `prefer` and `prefer_capabilities` only order the surviving candidates
+  ([ADR-131](decisions/ADR-131-capability-aware-placement-preference.md), accepted). A read
+  agent step may fan out up to the frozen `max_parallel` ceiling of 32; writes and deliveries
+  remain exclusive and every committed reservation, live child and delivery intent occupies one
+  work slot ([ADR-095](decisions/ADR-095-parallel-step-execution.md), accepted). The parent
+  conductor alone settles a timeout: it commits the attempt verdict, then durably admits the
+  child's terminal cancellation intent, then retries or settles
+  ([ADR-091](decisions/ADR-091-enforced-step-timeout-and-child-cancellation.md), accepted). Text
+  artifacts reference exact producer event bytes; structured output uses the roster schema
+  vocabulary and preserves the final UTF-8 bytes; binary artifacts require a frozen
   producer selector and reference a disposable content-addressed blob
   ([ADR-086](decisions/ADR-086-structured-output-validation.md),
   [ADR-092](decisions/ADR-092-binary-artifacts.md), accepted; landed).

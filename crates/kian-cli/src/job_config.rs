@@ -394,6 +394,7 @@ pub fn alert_plan(alert: &ResolvedAlert, facts: &AlertFacts<'_>) -> JobPlan {
         pin: None,
         allow_offline: false,
         prefer: Vec::new(),
+        prefer_capabilities: Vec::new(),
         depends_on: Vec::new(),
         depends_on_runs: Vec::new(),
         inputs: Vec::new(),

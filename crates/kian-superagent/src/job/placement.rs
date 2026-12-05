@@ -30,16 +30,22 @@ pub struct Candidate {
     /// Its index in the step's (or job's) `prefer` list; `usize::MAX` when
     /// unpreferred.
     pub declared_rank: usize,
+    /// Its index in the step's (or job's) `prefer_capabilities` list, keyed
+    /// by the earliest entry it declares (ADR-131); `usize::MAX` when it
+    /// declares none of them.
+    pub capability_rank: usize,
 }
 
 impl Candidate {
-    /// §9.3's sort key: state, tried rank, preference, then id.
+    /// §9.3's sort key: state, tried rank, worker preference, capability
+    /// preference, then id.
     #[must_use]
-    pub fn sort_key(&self) -> (u8, u8, usize, &str) {
+    pub fn sort_key(&self) -> (u8, u8, usize, usize, &str) {
         (
             state_rank(self.state),
             u8::from(self.tried),
             self.declared_rank,
+            self.capability_rank,
             self.id.as_str(),
         )
     }
@@ -154,6 +160,7 @@ pub fn select(
     facts: &PlacementFacts<'_>,
 ) -> Result<Placement, PlacementRefusal> {
     let prefer = preferred(step, limits);
+    let prefer_capabilities = preferred_capabilities(step, limits);
 
     let eligible: Vec<&MemberView> = match &step.pin {
         Some(pin) => {
@@ -221,6 +228,15 @@ pub fn select(
                 .iter()
                 .position(|worker| worker == &member.id)
                 .unwrap_or(usize::MAX),
+            capability_rank: prefer_capabilities
+                .iter()
+                .position(|capability| {
+                    member
+                        .capabilities
+                        .iter()
+                        .any(|declared| declared == capability)
+                })
+                .unwrap_or(usize::MAX),
         })
         .collect();
     candidates.sort_by(|left, right| left.sort_key().cmp(&right.sort_key()));
@@ -242,6 +258,14 @@ fn preferred<'a>(step: &'a StepPlan, limits: &'a JobLimits) -> &'a [String] {
         &limits.prefer
     } else {
         &step.prefer
+    }
+}
+
+fn preferred_capabilities<'a>(step: &'a StepPlan, limits: &'a JobLimits) -> &'a [String] {
+    if step.prefer_capabilities.is_empty() {
+        &limits.prefer_capabilities
+    } else {
+        &step.prefer_capabilities
     }
 }
 
@@ -421,6 +445,128 @@ mod tests {
                                       "verify": [{"check": "final_message_present"}]}));
         let placement = select(&step_prefer, &limits(&["vultr"]), &facts).expect("placed");
         assert_eq!(placement.worker, "mac", "a step's own preference wins");
+    }
+
+    #[test]
+    fn a_preferred_capability_ranks_without_excluding() {
+        let members = vec![
+            member("alpha", MemberState::Online, &["net.unrestricted"]),
+            member(
+                "beta",
+                MemberState::Online,
+                &["net.unrestricted", "gpu.a100"],
+            ),
+        ];
+        let facts = PlacementFacts {
+            members: &members,
+            ..PlacementFacts::default()
+        };
+        let gpu = step(json!({"id": "train", "action": "agent", "prompt": "a",
+                              "prefer_capabilities": ["gpu.a100"],
+                              "verify": [{"check": "final_message_present"}]}));
+        let placement = select(&gpu, &limits(&[]), &facts).expect("placed");
+        assert_eq!(placement.worker, "beta", "the declaring worker ranks first");
+        assert_eq!(placement.candidates[0].capability_rank, 0);
+        assert_eq!(placement.candidates[1].capability_rank, usize::MAX);
+        assert_eq!(
+            placement.candidates.len(),
+            2,
+            "preference never removes a candidate"
+        );
+    }
+
+    #[test]
+    fn a_named_worker_outranks_a_preferred_capability() {
+        let members = vec![
+            member("alpha", MemberState::Online, &["gpu.a100"]),
+            member("beta", MemberState::Online, &[]),
+        ];
+        let facts = PlacementFacts {
+            members: &members,
+            ..PlacementFacts::default()
+        };
+        let step = step(json!({"id": "train", "action": "agent", "prompt": "a",
+                               "prefer": ["beta"], "prefer_capabilities": ["gpu.a100"],
+                               "verify": [{"check": "final_message_present"}]}));
+        assert_eq!(
+            select(&step, &limits(&[]), &facts).expect("placed").worker,
+            "beta",
+            "naming a worker is a stronger statement than describing one"
+        );
+    }
+
+    #[test]
+    fn an_undeclared_preferred_capability_ranks_nothing() {
+        let members = vec![
+            member("alpha", MemberState::Online, &[]),
+            member("beta", MemberState::Online, &[]),
+        ];
+        let facts = PlacementFacts {
+            members: &members,
+            ..PlacementFacts::default()
+        };
+        let typo = step(json!({"id": "train", "action": "agent", "prompt": "a",
+                               "prefer_capabilities": ["gpu.h100"],
+                               "verify": [{"check": "final_message_present"}]}));
+        let placement = select(&typo, &limits(&[]), &facts).expect("still placed");
+        assert_eq!(
+            placement.worker, "alpha",
+            "id order, exactly as without the list"
+        );
+    }
+
+    #[test]
+    fn a_step_capability_list_wins_over_the_job_default() {
+        let members = vec![
+            member("alpha", MemberState::Online, &["gpu.a100"]),
+            member("beta", MemberState::Online, &["apple.silicon"]),
+        ];
+        let facts = PlacementFacts {
+            members: &members,
+            ..PlacementFacts::default()
+        };
+        let mut job_limits = limits(&[]);
+        job_limits.prefer_capabilities = vec!["gpu.a100".to_string()];
+        let preferred = step(json!({"id": "train", "action": "agent", "prompt": "a",
+                                    "prefer_capabilities": ["apple.silicon"],
+                                    "verify": [{"check": "final_message_present"}]}));
+        assert_eq!(
+            select(&preferred, &job_limits, &facts)
+                .expect("placed")
+                .worker,
+            "beta"
+        );
+        let plain_step = step(json!({"id": "train", "action": "agent", "prompt": "a",
+                                     "verify": [{"check": "final_message_present"}]}));
+        assert_eq!(
+            select(&plain_step, &job_limits, &facts)
+                .expect("placed")
+                .worker,
+            "alpha",
+            "an empty step list inherits the job default"
+        );
+    }
+
+    #[test]
+    fn a_preferred_capability_does_not_override_the_busy_exclusion() {
+        let members = vec![
+            member("alpha", MemberState::Online, &["gpu.a100"]),
+            member("beta", MemberState::Online, &[]),
+        ];
+        let busy = vec!["alpha".to_string()];
+        let facts = PlacementFacts {
+            members: &members,
+            busy: &busy,
+            ..PlacementFacts::default()
+        };
+        let step = step(json!({"id": "train", "action": "agent", "prompt": "a",
+                               "prefer_capabilities": ["gpu.a100"],
+                               "verify": [{"check": "final_message_present"}]}));
+        assert_eq!(
+            select(&step, &limits(&[]), &facts).expect("placed").worker,
+            "beta",
+            "the free worker wins; preference is not a reservation"
+        );
     }
 
     #[test]
