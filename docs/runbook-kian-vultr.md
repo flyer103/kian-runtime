@@ -171,8 +171,8 @@ Then install and restart:
 install -m 0755 <kian-ext>/target/x86_64-unknown-linux-gnu/release/kian-ext-host /opt/kian/bin/kian.new
 mv /opt/kian/bin/kian.new /opt/kian/bin/kian     # keep a kian.bak-<ts> beside it
 systemctl restart kian && systemctl is-active kian
-curl -sS 127.0.0.1:7433/healthz                  # {"ok":true,"version":"0.5.0"}
-kian --version                                   # kian 0.5.0
+curl -sS 127.0.0.1:7433/healthz                  # {"ok":true,"version":"<version>"}
+kian --version                                   # kian <version>
 ```
 
 The installed binary keeps the name `kian` and reports the kernel version, so `--version` and
@@ -187,6 +187,41 @@ together when the protocol version is unchanged).
 Deploying a build with [ADR-037](../design/decisions/ADR-037-endpoint-result-dedupe.md) turns on the
 endpoint result record by default (`<home>/.kian/kiand/results.jsonl`, `--no-dedupe` opts out); the
 startup log line `result record enabled` is the evidence it is active.
+
+### Local coding tasks
+
+`code_task` and `kian code reconcile` are the reference bundle's
+([ADR-129](../design/decisions/ADR-129-local-coding-tasks-worktree-pr-reconcile.md)). Enabling them
+needs a checkout, `gh`, a coding CLI and a token on the **serve** host, all owned by the `kian`
+user; no worker machine is involved.
+
+```yaml
+# /srv/kian/kian.yaml — edit as kian, never via a root-side atomic replace
+code:
+  repo: /srv/kian/code/kian-runtime
+  base: main
+  remote: origin
+  gate: cargo test --workspace
+  token_env: GH_TOKEN
+```
+
+The token lives only in the service environment (a `0600` `EnvironmentFile=` in the unit), never in
+`kian.yaml`. The bundle hands it to `git push` and `gh` only; the coding agent and the gate run
+without it. `gh auth status` as `kian` is the pre-flight check, and `code.repo` must be a clean git
+work tree the same user can write.
+
+Reconcile is idempotent and observes only (it never creates a task, pushes or merges). Run it from
+cron; five minutes is the supported cadence:
+
+```bash
+sudo -u kian crontab -e
+*/5 * * * * /opt/kian/bin/kian code reconcile --config /srv/kian/kian.yaml --once --json >> /var/log/kian-code.log 2>&1
+```
+
+Open PRs stay untouched, merged PRs are cleaned up (worktree, branch, remote branch, then a
+`--ff-only` pull when the checkout is the base branch and clean), and closed-unmerged or failed
+tasks stay as evidence for the operator. A task that needs attention shows up as
+`needs_operator` in the JSON output.
 
 ## Memory guard
 

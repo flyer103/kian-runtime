@@ -535,31 +535,38 @@ table). Delivery-id dedupe is downstream, keyed `chan:<channel>:<event_id>` (the
 additionally spans sessions, [ADR-081](decisions/ADR-081-channel-dedupe-across-session-incarnations.md))
 — the webhook route itself does not keep a delivery table.
 
-## 8. KiandProto v4 — BYOM endpoint protocol
+## 8. KiandProto v5 — BYOM endpoint protocol
 
 Transport: TCP, one JSON object per line (UTF-8, no framing header). One bidirectional stream carries
-the whole conversation. Since v1 there are **two dial directions** over the same framing (v4 keeps
+the whole conversation. Since v1 there are **two dial directions** over the same framing (v5 keeps
 both; v2 added the filesystem command pair, [ADR-023](decisions/ADR-023-worker-fs-tools.md), v3 added
 the optional worker capability declaration,
-[ADR-032](decisions/ADR-032-worker-declared-capabilities.md), and v4 adds the worker-declared local
+[ADR-032](decisions/ADR-032-worker-declared-capabilities.md), v4 added the worker-declared local
 agent list and the agent command pair,
-[ADR-125](decisions/ADR-125-worker-delegated-local-agents.md)):
+[ADR-125](decisions/ADR-125-worker-delegated-local-agents.md), and v5 adds the agent resume handle,
+queue priority, incremental progress and usage reporting,
+[ADR-128](decisions/ADR-128-worker-agent-bounds-progress-resume.md)):
 
 | Path | Who dials | Handshake | Use |
 |---|---|---|---|
-| **worker-dial** (v4) | the worker (`kiand --register-to`) | worker → `register`; server → `welcome` or `rejected` | dynamic membership ([WORKER-MODEL](WORKER-MODEL.md) §2) |
+| **worker-dial** (v5) | the worker (`kiand --register-to`) | worker → `register`; server → `welcome` or `rejected` | dynamic membership ([WORKER-MODEL](WORKER-MODEL.md) §2) |
 | **server-dial** (legacy) | the server (`kian-exec`), per the `endpoints:` config | endpoint → `hello`; server → `welcome` | static pinned workers |
 
 After a successful handshake both paths carry the same steady-state frames
 (`command`/`result`, `fs_command`/`fs_result`, `agent_command`/`agent_result`,
-`ping`/`heartbeat`/`bye`) on that one connection; a worker-dial connection *is* the command route
-for that worker id.
+`agent_progress`, `ping`/`heartbeat`/`bye`) on that one connection; a worker-dial connection
+*is* the command route for that worker id.
 
-`PROTOCOL_VERSION = 4`, declared independently by both halves (`kian-exec` and `kian-endpoint`) and
+Every frame is one line of at most `MAX_FRAME_BYTES = 8 MiB`; a longer line is refused before
+decode on both halves and closes the connection with one audit line, so a legal 1 MiB agent answer
+fits with headroom and an oversized or hostile line cannot grow memory
+([ADR-128](decisions/ADR-128-worker-agent-bounds-progress-resume.md), T1).
+
+`PROTOCOL_VERSION = 5`, declared independently by both halves (`kian-exec` and `kian-endpoint`) and
 pinned by their own golden tests. A wire change updates both crates' goldens and bumps
 `PROTOCOL_VERSION` in both, in the same commit.
 
-### 8.1 Handshake — worker-dial (register mode, v4)
+### 8.1 Handshake — worker-dial (register mode, v5)
 
 1. The server opens a **private** registration listener (`workers.listen` in `kian.yaml`;
    loopback/RFC1918/CGNAT/IPv6-ULA; a public or wildcard bind refuses startup unless
@@ -609,7 +616,7 @@ time — never authority and never a live guarantee. The server re-sanitizes (tr
 duplicates, over-limit entries and malformed versions) **with one audit line**, and the registration
 still succeeds. `max_concurrent == 0` clamps to 1 with a `warn`.
 
-### 8.2 Handshake — server-dial (legacy static endpoints, `hello` at v4)
+### 8.2 Handshake — server-dial (legacy static endpoints, `hello` at v5)
 
 Unchanged shape: endpoint → `hello {v, endpoint_id, max_concurrent}`; server → `welcome`. The
 `hello`/`welcome` frames name the protocol revision `v`; the `register` frame names it `version` —
@@ -624,7 +631,7 @@ Server → worker/endpoint:
 | `welcome` | `v` (protocol version), `heartbeat_ms` (optional; serializes `null` when absent — no `skip_serializing_if`) |
 | `command` | `id` (command UUID), `cmd` (`ExecCommand`) |
 | `fs_command` (v2) | `id` (command UUID), `cmd` (`FsCommand`) |
-| `agent_command` (v4) | `id` (command UUID), `cmd` (`AgentCommand`) |
+| `agent_command` (v4, widened v5) | `id` (command UUID), `cmd` (`AgentCommand`) |
 | `ping` | — |
 | `bye` | — |
 | `rejected` (v2) | `reason`, `detail` (optional; omitted — not `null` — when absent) |
@@ -636,9 +643,10 @@ Endpoint/worker → server:
 | `hello` | `v`, `endpoint_id`, `max_concurrent` |
 | `register` (v4) | `endpoint_id`, `description` (optional; omitted when absent), `token`, `version`, `max_concurrent`, `capabilities` (optional; omitted when empty; ≤16 unique names), `agents` (optional; omitted when empty; ≤8 declared adapters) |
 | `heartbeat` | `endpoint_id`, `ts_ms`, `inflight` |
+| `agent_progress` (v5) | `id` (command UUID), `seq` (strictly increasing per command), `phase` (`start`/`output`/`tool`/`end`), `text` (at most 4 KiB after truncation), `at_ms` |
 | `result` | `id` (command UUID), plus exactly one of `result` (`ExecResult`) or `error` (`CommandError`) |
 | `fs_result` (v2) | `id` (command UUID), plus exactly one of `result` (`FsResult`) or `error` (`CommandError`) |
-| `agent_result` (v4) | `id` (command UUID), plus exactly one of `result` (`AgentResult`) or `error` (`CommandError`) |
+| `agent_result` (v4, widened v5) | `id` (command UUID), plus exactly one of `result` (`AgentResult`) or `error` (`CommandError`) |
 | `bye` (v2) | — |
 
 `ExecCommand`: `{"argv":[<string>...],"env":{<string>:<string>},"cwd":<string>|null,"timeout_ms":<u64>|null}`.
@@ -659,20 +667,39 @@ re-checks the rule. Read and write bodies are bounded at 1 MiB each; a larger bo
 `{"kind":"fs_write","written":true}` — the exact local built-in tool result shapes. The server maps
 a failure onto the same honest `{"error": …}` tool result the local tools produce.
 
-`AgentCommand` (v4, ADR-125):
-`{"agent":"codex"|"claude"|"dsh"|"hermes"|"kimi","prompt":"<string>","cwd":<string>|null,"timeout_ms":<u64>|null}`.
+`AgentCommand` (v4, widened at v5 by [ADR-128](decisions/ADR-128-worker-agent-bounds-progress-resume.md)):
+`{"agent":"codex"|"claude"|"dsh"|"hermes"|"kimi","prompt":"<string>","cwd":<string>|null,"timeout_ms":<u64>|null}`, plus the optional `"session_id":<string>` and `"priority":<integer>` members.
 `prompt` is bounded at 256 KiB and refused by the server before a queue row exists; `cwd` is
 non-empty and never contains `..` (the §WORKER-MODEL 6 rule: a lexical guard, not a sandbox);
 `timeout_ms` is the worker's kill bound, clamped to 1 000…21 600 000 with `agents.timeout_ms`
-(1 800 000) as the default. The frame carries **no** argv, environment or flag: launch policy is the
-worker's adapter table.
+(1 800 000) as the default. `session_id` is an opaque worker-owned resume handle of at most 128
+bytes with no control characters; it is omitted (a null is read as absent) for a fresh CLI session, and the server
+never interprets it beyond that byte bound and never routes by it. `priority` is an optional integer
+in `[-100, 100]`, omitted at 0; only `agent_start` sets it, it orders the durable queue row and
+never preempts a running command or changes a lease. The frame carries **no** argv, environment,
+model or flag: launch policy is the worker's adapter table.
 
-`AgentResult` (v4):
-`{"text":"<string>","exit_code":<i32>|null,"timed_out":<bool>,"stderr_tail":<string>|null,"text_truncated":<bool>}`.
+`AgentResult` (v4, widened at v5):
+`{"text":"<string>","exit_code":<i32>|null,"timed_out":<bool>,"stderr_tail":<string>|null,"text_truncated":<bool>,"partial":<bool>}`, plus the optional `"session_id":<string>` and `"usage":<Usage>` members.
 `text` is the adapter's final answer, truncated at 1 MiB with `text_truncated: true`; `stderr_tail`
 keeps at most the last 4 KiB of the CLI's stderr; `exit_code` is `null` exactly when the process did
-not exit normally (kill bound reached, spawn failed after the frame was accepted). A run that failed
-to spawn answers `error{code:"spawn"}` instead of a result.
+not exit normally (kill bound reached, spawn failed after the frame was accepted). `session_id` is
+the adapter's own resume handle, present iff the CLI emitted one; a resumed run is a new command on
+the same worker, never a session migration. `partial` is true iff the run was killed at its bound and
+`text` is what had arrived; a timed-out run with no text reports `partial: false`. `usage` is omitted
+when the CLI reports none (kimi), and a null usage is not a zero. A run that failed to spawn answers
+`error{code:"spawn"}` instead of a result.
+
+`Usage` (v5, every member optional):
+`{"input_tokens":<u64>,"output_tokens":<u64>,"cache_read_tokens":<u64>,"cache_write_tokens":<u64>,"reasoning_tokens":<u64>,"total_tokens":<u64>,"cost_usd":<number>,"model":"<string>","provider":"<string>"}`.
+A present usage object carries at least one member; absent fields mean "not observed", never zero.
+
+`agent_progress` (v5, ADR-128) is best-effort operational telemetry: `seq` is strictly increasing
+per command, `text` is truncated at 4 KiB, and the frame is never replayed, never recorded in the
+endpoint result cache, and never settles a row — the final `agent_result` is the only settlement. It
+is not a session event and never becomes model-visible context. The server stores the last accepted
+object per async job (redacted with the assembled `SecretRedactor`) and serves it through
+`agent_status`.
 
 **v2 reason set (closed — no fallback, no `#[serde(other)]`)**, with the worker-side reaction each
 refusal demands:
@@ -695,7 +722,7 @@ in-flight commands, send `bye`, exit 0. Audit lines carry the id and peer addres
 ### 8.4 Delivery semantics
 
 The queue is server-side and durable; delivery is at-least-once with command-id correlation/dedupe
-([ADR-007](decisions/ADR-007-kiand-delivery-semantics.md)). Since v1 (unchanged at v3) dispatch is **queue-first by
+([ADR-007](decisions/ADR-007-kiand-delivery-semantics.md)). Since v1 (unchanged through v4) dispatch is **queue-first by
 worker id**: a command enqueues durably even with no live route (a registered worker's route appears
 and disappears at runtime) and parks `pending` until a route appears or the `queue_timeout` abandons
 it honestly; there is no cross-worker dispatch. At-least-once re-drive is **bounded** (ADR-033):
@@ -706,8 +733,12 @@ never replayed forever. A re-dispatch is additionally postponed by
 `workers.queue_redrive_grace_ms` when the row was dispatched more recently than the grace, and the
 endpoint answers a repeated command id from its recorded result instead of executing it again
 ([ADR-037](decisions/ADR-037-endpoint-result-dedupe.md)) — the frames are unchanged, so a cached
-answer is byte-identical to a fresh one. That semantics lives in [WORKER-MODEL](WORKER-MODEL.md) §4
-and DESIGN §4.3; this section fixes only the frames.
+answer is byte-identical to a fresh one. An `agent_start` row may carry a priority: claims take
+higher priority first, then `created_at`, and priority never preempts a running command, changes a
+lease, or escapes the row's other bounds. `agent_progress` frames are best-effort telemetry outside
+that machinery: losing them never changes a result or forces a re-drive, and a result alone settles
+the row. That semantics lives in [WORKER-MODEL](WORKER-MODEL.md) §4 and DESIGN §4.3; this section
+fixes only the frames.
 
 ### 8.5 Upgrade v0 → v1
 
@@ -778,6 +809,29 @@ v4 worker pointed at a v3 kian is refused and keeps its bounded backoff. Window 
 - A downgrade to v3 is unsupported while `kind='agent'` queue rows exist: a v3 kian cannot decode
   them (the same property the v2 filesystem rows have).
 
+### 8.9 Upgrade v4 → v5 (agent priority, progress, resume, usage)
+
+**Upgrade order: kian first, workers second.** v5 is additive on the wire: every v4 frame keeps its
+bytes, the two agent frames gain optional fields (`session_id`/`priority` on the command,
+`session_id`/`partial`/`usage` on the result), there is one new worker frame
+(`agent_progress`), and the handshake revision moves 4 → 5. There is **no compatibility shim**: a v4
+worker is refused `version_mismatch` and stays offline until upgraded; a v5 worker pointed at a v4
+kian is refused and keeps its bounded backoff. Window consequences:
+
+- A v4 worker reads offline (typed terminal refusal at the listener) while the v5 kian runs; its
+  parked rows stay parked — no lost work, no cross-worker dispatch.
+- Queue migration **v9** adds `exec_queue.priority INTEGER NOT NULL DEFAULT 0`; pre-v9 rows read as
+  priority 0 and claim order becomes `priority DESC, created_at ASC`.
+- Async-job migration **v10** adds `async_jobs.progress TEXT`. Pre-v10 rows and jobs that reported
+  no progress serve an empty `progress`; the job itself still settles exactly once.
+- A `session_id` the installed CLI rejects is an honest non-zero run, never a silent fresh session;
+  an adapter that cannot resume omits the field instead of failing startup.
+- A downgrade to v4 is unsupported while v5 workers exist: v4 cannot decode the widened agent
+  frames' new fields and would lose `agent_progress`. The stored rows remain decodable, but a
+  downgraded server must not be used to drive a v5 worker.
+- The T1 bounds — `MAX_FRAME_BYTES = 8 MiB` and the raised endpoint result-cache entry cap — are
+  local hardening, not wire changes; they ship independently and do not change any frame.
+
 ## 9. Versioning and freeze
 
 ### 9.1 Frozen surface
@@ -788,9 +842,9 @@ v4 worker pointed at a v3 kian is refused and keeps its bounded backoff. Window 
 - `/metrics` top-level keys and their meaning (nested fields additive).
 - `/healthz` status (always `200`) and its `ok` field (every other key is additive).
 - Webhook required headers and the status matrix.
-- KiandProto frame `type` values and payload field names within a `PROTOCOL_VERSION`; the v4
-  register (including `capabilities` and `agents`)/rejected/fs/agent frames and the closed
-  five-reason set, pinned by both halves' goldens.
+- KiandProto frame `type` values and payload field names within a `PROTOCOL_VERSION`; the v5
+  register (including `capabilities` and `agents`)/rejected/fs/agent/agent_progress frames and the
+  closed five-reason set, pinned by both halves' goldens.
 
 ### 9.2 Change classes
 
@@ -808,7 +862,9 @@ v4 worker pointed at a v3 kian is refused and keeps its bounded backoff. Window 
   bump (worker filesystem commands) is [ADR-023](decisions/ADR-023-worker-fs-tools.md), §8.6; the
   v2 → v3 bump (worker-declared capabilities) is
   [ADR-032](decisions/ADR-032-worker-declared-capabilities.md), §8.7; the v3 → v4 bump (worker-
-  declared local agents) is [ADR-125](decisions/ADR-125-worker-delegated-local-agents.md), §8.8.
+  declared local agents) is [ADR-125](decisions/ADR-125-worker-delegated-local-agents.md), §8.8;
+  the v4 → v5 bump (agent priority, progress, resume and usage) is
+  [ADR-128](decisions/ADR-128-worker-agent-bounds-progress-resume.md), §8.9.
 
 ### 9.3 Version numbers
 

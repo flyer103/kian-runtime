@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::io::{AsyncWriteExt as _, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -31,7 +31,7 @@ use tokio::task::JoinHandle;
 use crate::membership::{MemberSnapshot, WorkerDirectory, valid_description, valid_worker_id};
 use crate::proto::{
     EndpointFrame, PROTOCOL_VERSION, RefusalReason, ServerFrame, decode_endpoint_frame,
-    encode_server_frame,
+    encode_server_frame, read_frame,
 };
 use crate::watchdog::Clock;
 
@@ -890,16 +890,18 @@ async fn next_frame(
     lines: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
 ) -> Option<EndpointFrame> {
     loop {
-        let mut line = String::new();
-        match lines.read_line(&mut line).await {
-            Ok(0) => return None,
-            Ok(_) => match decode_endpoint_frame(line.trim_end()) {
+        match read_frame(lines).await {
+            Ok(Some(line)) => match decode_endpoint_frame(&line) {
                 Ok(frame) => return Some(frame),
                 Err(error) => {
                     tracing::warn!(%error, "skipping malformed KiandProto line");
                 }
             },
-            Err(_) => return None,
+            Ok(None) => return None,
+            Err(error) => {
+                tracing::warn!(%error, "closing the connection: unreadable KiandProto frame");
+                return None;
+            }
         }
     }
 }

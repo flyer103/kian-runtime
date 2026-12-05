@@ -9,14 +9,77 @@
 //! wire-format churn is expected when bundle lands `kian-exec`.
 
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt as _};
 use uuid::Uuid;
 
-use kian_core::agent::{AgentCommand, AgentDeclaration, AgentResult};
+use kian_core::agent::{AgentCommand, AgentDeclaration, AgentPhase, AgentResult};
 use kian_core::fs::{FsCommand, FsResult};
 use kian_core::seams::{ExecCommand, ExecResult};
 
 /// Version of the KiandProto wire protocol implemented by this crate.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
+
+/// Largest accepted frame line. Every legal v5 frame fits; a longer line
+/// is a transport error and closes the connection (ADR-128 T1).
+pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
+
+/// Read one newline-delimited frame without letting a hostile or buggy
+/// peer grow the buffer past [`MAX_FRAME_BYTES`]. The final line may end
+/// at EOF without a newline.
+pub async fn read_frame<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> std::io::Result<Option<String>> {
+    read_frame_with_limit(reader, MAX_FRAME_BYTES).await
+}
+
+async fn read_frame_with_limit<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    limit: usize,
+) -> std::io::Result<Option<String>> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut oversized = false;
+    let mut any = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if !any {
+                return Ok(None);
+            }
+            break;
+        }
+        any = true;
+        let newline = available.iter().position(|byte| *byte == 10);
+        let consume = newline.map_or(available.len(), |pos| pos + 1);
+        let mut chunk = &available[..consume];
+        if newline.is_some() {
+            chunk = &chunk[..chunk.len() - 1];
+        }
+        if !oversized {
+            if out.len() + chunk.len() > limit {
+                oversized = true;
+                out.clear();
+            } else {
+                out.extend_from_slice(chunk);
+            }
+        }
+        reader.consume(consume);
+        if newline.is_some() {
+            break;
+        }
+    }
+    if oversized {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("KiandProto frame exceeds {limit} bytes"),
+        ));
+    }
+    String::from_utf8(out).map(Some).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "KiandProto frame is not UTF-8",
+        )
+    })
+}
 
 /// The closed register-refusal reason set (v1) — this crate's own
 /// independent declaration of the server half's contract (the mirror
@@ -206,6 +269,16 @@ pub enum EndpointFrame {
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<CommandError>,
     },
+    /// Best-effort progress for one in-flight agent run (v5, ADR-128 D3).
+    /// Never cached and never settles the row; a lost line is lost.
+    #[serde(rename = "agent_progress")]
+    AgentProgress {
+        id: CommandId,
+        seq: u64,
+        phase: AgentPhase,
+        text: String,
+        at_ms: u64,
+    },
     /// Graceful leave (v1): same bytes as the server's `bye`.
     Bye,
 }
@@ -272,6 +345,37 @@ impl EndpointFrame {
             id,
             result: None,
             error: Some(error),
+        }
+    }
+
+    /// Build one progress line (v5).
+    pub fn agent_progress(
+        id: CommandId,
+        seq: u64,
+        phase: AgentPhase,
+        text: String,
+        at_ms: u64,
+    ) -> Self {
+        Self::AgentProgress {
+            id,
+            seq,
+            phase,
+            text,
+            at_ms,
+        }
+    }
+
+    /// Split a progress line into its parts (v5).
+    pub fn progress_parts(&self) -> Option<(CommandId, u64, AgentPhase, String, u64)> {
+        match self {
+            Self::AgentProgress {
+                id,
+                seq,
+                phase,
+                text,
+                at_ms,
+            } => Some((*id, *seq, *phase, text.clone(), *at_ms)),
+            _ => None,
         }
     }
 
@@ -418,12 +522,12 @@ mod tests {
         assert!(value.get("description").is_none());
     }
 
-    /// v4 golden: the register frame carries the optional capability list
+    /// v5 golden: the register frame carries the optional capability list
     /// and the optional declared-agent list; both are omitted when empty,
     /// never `null`. A v4 worker and a v3 worker share this frame shape —
     /// only `version` and the additive keys differ.
     #[test]
-    fn v4_golden_register_with_capabilities_and_agents() {
+    fn v5_golden_register_with_capabilities_and_agents() {
         let frame = EndpointFrame::Register {
             endpoint_id: "iphone".into(),
             description: Some("iPhone worker".into()),
@@ -440,7 +544,7 @@ mod tests {
                 "endpoint_id": "iphone",
                 "description": "iPhone worker",
                 "token": "t0ken-not-a-secret",
-                "version": 4,
+                "version": 5,
                 "max_concurrent": 1,
                 "capabilities": ["exec", "apple-calendar"]
             })
@@ -470,7 +574,7 @@ mod tests {
                 "type": "register",
                 "endpoint_id": "mac-mini",
                 "token": "t0ken-not-a-secret",
-                "version": 4,
+                "version": 5,
                 "max_concurrent": 2,
                 "agents": [
                     {"name": "codex", "version": "codex-cli 0.166.0"},
@@ -724,6 +828,64 @@ mod tests {
             })
         );
 
+        // v5: an agent result carries the resume handle, usage and the
+        // partial flag; omitted members stay absent, never null.
+        let agent = EndpointFrame::agent_ok(
+            id,
+            AgentResult {
+                text: "ok".into(),
+                exit_code: Some(0),
+                timed_out: false,
+                stderr_tail: None,
+                text_truncated: false,
+                session_id: Some("sess-1".into()),
+                usage: Some(kian_core::agent::AgentUsage {
+                    input_tokens: Some(3),
+                    output_tokens: Some(2),
+                    ..Default::default()
+                }),
+                partial: false,
+            },
+        );
+        assert_eq!(
+            serde_json::to_value(&agent).unwrap(),
+            json!({
+                "type": "agent_result",
+                "id": "00000000-0000-0000-0000-000000000000",
+                "result": {
+                    "text": "ok",
+                    "exit_code": 0,
+                    "timed_out": false,
+                    "stderr_tail": null,
+                    "text_truncated": false,
+                    "session_id": "sess-1",
+                    "usage": {"input_tokens": 3, "output_tokens": 2},
+                    "partial": false
+                }
+            })
+        );
+
+        let progress = EndpointFrame::agent_progress(
+            id,
+            3,
+            kian_core::agent::AgentPhase::Output,
+            "working".into(),
+            7,
+        );
+        assert_eq!(
+            serde_json::to_value(&progress).unwrap(),
+            json!({
+                "type": "agent_progress",
+                "id": "00000000-0000-0000-0000-000000000000",
+                "seq": 3,
+                "phase": "output",
+                "text": "working",
+                "at_ms": 7
+            })
+        );
+        assert_eq!(progress.command_id(), None);
+        assert!(progress.progress_parts().is_some());
+
         // Round-trips through the serde value tree.
         rt(&welcome);
         rt(&command);
@@ -835,5 +997,26 @@ mod tests {
                 frame
             );
         }
+    }
+
+    #[tokio::test]
+    async fn frame_reader_refuses_an_oversized_line() {
+        let mut small = tokio::io::BufReader::new(&b"1234567890\n"[..]);
+        assert!(read_frame_with_limit(&mut small, 4).await.is_err());
+
+        let mut exact = tokio::io::BufReader::new(&b"1234\n"[..]);
+        assert_eq!(
+            read_frame_with_limit(&mut exact, 4)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("1234")
+        );
+
+        let mut eof = tokio::io::BufReader::new(&b"tail"[..]);
+        assert_eq!(
+            read_frame_with_limit(&mut eof, 4).await.unwrap().as_deref(),
+            Some("tail")
+        );
     }
 }

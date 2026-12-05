@@ -334,6 +334,9 @@ pub struct QueuedCommand {
     /// `0` on a never-dispatched row; `1` after the first dispatch. A driver
     /// may only re-drive an `inflight` row while this is below its bound.
     pub dispatch_attempts: u32,
+    /// Claim order within one endpoint (ADR-128 T2): higher runs first.
+    /// Only `agent_start` sets it; exec and fs rows are always `0`.
+    pub priority: i32,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -500,6 +503,24 @@ const V8_ASYNC_JOBS_KIND: Migration = Migration {
     up: "ALTER TABLE async_jobs ADD COLUMN kind TEXT NOT NULL DEFAULT 'exec'",
 };
 
+/// v9 — the queue row's claim priority (ADR-128 T2): `agent_start` may
+/// park a row ahead of the endpoint's other pending work. Additive with a
+/// default so every pre-v9 row keeps the historical FIFO order.
+const V9_EXEC_QUEUE_PRIORITY: Migration = Migration {
+    version: 9,
+    name: "v9_exec_queue_priority",
+    up: "ALTER TABLE exec_queue ADD COLUMN priority INTEGER NOT NULL DEFAULT 0",
+};
+
+/// v10 — the async job's agent progress tail (ADR-128 T2): the latest
+/// `{seq,phase,text,at_ms}` a running agent reported, best-effort and
+/// cleared by terminal result. Additive nullable column.
+const V10_ASYNC_JOBS_PROGRESS: Migration = Migration {
+    version: 10,
+    name: "v10_async_jobs_progress",
+    up: "ALTER TABLE async_jobs ADD COLUMN progress TEXT",
+};
+
 /// The registered adjacent sqlite chain, ordered v0 → head. Extensible by
 /// appending; committed entries are never edited.
 pub fn chain() -> &'static [Migration] {
@@ -513,6 +534,8 @@ pub fn chain() -> &'static [Migration] {
         V6_QUEUE_DISPATCH_ATTEMPTS,
         V7_REGISTRY_AGENTS,
         V8_ASYNC_JOBS_KIND,
+        V9_EXEC_QUEUE_PRIORITY,
+        V10_ASYNC_JOBS_PROGRESS,
     ]
 }
 
@@ -588,6 +611,22 @@ const PG_V8_ASYNC_JOBS_KIND: Migration = Migration {
     up: "ALTER TABLE async_jobs ADD COLUMN kind TEXT NOT NULL DEFAULT 'exec'",
 };
 
+/// v9 (postgres chain) — the queue claim priority, pg DDL. Same version
+/// and name as the sqlite v9.
+const PG_V9_EXEC_QUEUE_PRIORITY: Migration = Migration {
+    version: 9,
+    name: "v9_exec_queue_priority",
+    up: "ALTER TABLE exec_queue ADD COLUMN priority BIGINT NOT NULL DEFAULT 0",
+};
+
+/// v10 (postgres chain) — the async job progress tail, pg DDL. Same
+/// version and name as the sqlite v10.
+const PG_V10_ASYNC_JOBS_PROGRESS: Migration = Migration {
+    version: 10,
+    name: "v10_async_jobs_progress",
+    up: "ALTER TABLE async_jobs ADD COLUMN progress TEXT",
+};
+
 /// The postgres chain: same versions, same names, same ordering as
 /// [`chain`] (enforced by `pg_chain_mirrors_sqlite_chain_versions_and_names`).
 pub fn pg_chain() -> &'static [Migration] {
@@ -601,6 +640,8 @@ pub fn pg_chain() -> &'static [Migration] {
         PG_V6_QUEUE_DISPATCH_ATTEMPTS,
         PG_V7_REGISTRY_AGENTS,
         PG_V8_ASYNC_JOBS_KIND,
+        PG_V9_EXEC_QUEUE_PRIORITY,
+        PG_V10_ASYNC_JOBS_PROGRESS,
     ]
 }
 
@@ -831,6 +872,10 @@ impl ExecStore {
         let command = command.into();
         let cmd_json = command.to_cmd_json()?;
         let kind = command.kind().as_str();
+        let priority = match &command {
+            WorkerCommand::Agent(cmd) => i64::from(cmd.priority),
+            WorkerCommand::Exec(_) | WorkerCommand::Fs(_) => 0,
+        };
         let now = now_ms();
         let inserted = match self {
             Self::Sqlite(pool) => {
@@ -841,6 +886,7 @@ impl ExecStore {
                     &cmd_json,
                     kind,
                     tool_call_ref,
+                    priority,
                     now,
                 )
                 .await?
@@ -853,6 +899,7 @@ impl ExecStore {
                     &cmd_json,
                     kind,
                     tool_call_ref,
+                    priority,
                     now,
                 )
                 .await?
@@ -1265,6 +1312,7 @@ fn parse_row(row: crate::sqlite::QueueRow) -> Result<QueuedCommand, QueueStoreEr
         created_at,
         updated_at,
         dispatch_attempts,
+        priority,
     ) = row;
     let command_id = Uuid::parse_str(&command_id)
         .map_err(|e| QueueStoreError::Corrupt(format!("bad command id: {e}")))?;
@@ -1299,6 +1347,7 @@ fn parse_row(row: crate::sqlite::QueueRow) -> Result<QueuedCommand, QueueStoreEr
         tool_call_ref,
         outcome,
         dispatch_attempts: u32::try_from(dispatch_attempts).unwrap_or(u32::MAX),
+        priority: i32::try_from(priority).unwrap_or(0),
         created_at,
         updated_at,
     })

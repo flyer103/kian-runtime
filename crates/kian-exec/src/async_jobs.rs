@@ -94,6 +94,10 @@ pub struct AsyncJob {
     pub status: AsyncJobStatus,
     pub tool_call_ref: Option<String>,
     pub result: Option<serde_json::Value>,
+    /// The latest agent progress frame (`{seq,phase,text,at_ms}`), present
+    /// only while the job is live and only for the agent family (ADR-128
+    /// T2). Best-effort: a lost frame changes nothing but this tail.
+    pub progress: Option<serde_json::Value>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -237,6 +241,26 @@ impl ExecStore {
         Ok(affected == 1)
     }
 
+    /// Records one best-effort progress tail on a live job. Returns false
+    /// when the row already settled — a terminal row is never mutated.
+    pub async fn mark_async_progress(
+        &self,
+        job_id: Uuid,
+        progress: &serde_json::Value,
+    ) -> Result<bool, QueueStoreError> {
+        let progress_json = serde_json::to_string(progress)
+            .map_err(|e| QueueStoreError::Corrupt(format!("progress not serializable: {e}")))?;
+        let affected = match self {
+            ExecStore::Sqlite(pool) => {
+                crate::sqlite::mark_async_progress(pool, job_id, &progress_json, now_ms()).await?
+            }
+            ExecStore::Postgres(pool) => {
+                crate::postgres::mark_async_progress(pool, job_id, &progress_json, now_ms()).await?
+            }
+        };
+        Ok(affected == 1)
+    }
+
     /// Job rows in any of `statuses`, oldest first (the startup
     /// re-drive / redelivery sweep's read).
     pub async fn async_jobs_with_status(
@@ -269,6 +293,7 @@ fn parse_async_row(row: crate::sqlite::AsyncRow) -> Result<AsyncJob, QueueStoreE
         created_at,
         updated_at,
         kind,
+        progress,
     ) = row;
     let job_id = Uuid::parse_str(&job_id)
         .map_err(|e| QueueStoreError::Corrupt(format!("bad job id: {e}")))?;
@@ -303,6 +328,13 @@ fn parse_async_row(row: crate::sqlite::AsyncRow) -> Result<AsyncJob, QueueStoreE
                 .map_err(|e| QueueStoreError::Corrupt(format!("bad result json: {e}")))?,
         ),
     };
+    let progress = match progress {
+        None => None,
+        Some(raw) => Some(
+            serde_json::from_str(&raw)
+                .map_err(|e| QueueStoreError::Corrupt(format!("bad progress json: {e}")))?,
+        ),
+    };
     Ok(AsyncJob {
         job_id,
         session,
@@ -311,6 +343,7 @@ fn parse_async_row(row: crate::sqlite::AsyncRow) -> Result<AsyncJob, QueueStoreE
         status,
         tool_call_ref,
         result,
+        progress,
         created_at,
         updated_at,
     })

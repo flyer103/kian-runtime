@@ -58,7 +58,7 @@ fn fake_adapter(dir: &Path) -> PathBuf {
     let path = dir.join("fake-hermes");
     std::fs::write(
         &path,
-        "#!/bin/sh\ncase \"$1\" in\n  --version) printf 'fake-agent 1.2.3\\n' ;;\n  *) printf 'answer:%s\\n' \"$3\" ;;\nesac\n",
+        "#!/bin/sh\ncase \"$1\" in\n  --version) printf 'fake-agent 1.2.3\\n' ;;\n  *) p=''; while [ $# -gt 1 ]; do if [ \"$1\" = '-z' ]; then p=\"$2\"; fi; shift; done; printf 'answer:%s\\n' \"$p\" ;;\nesac\n",
     )
     .expect("write fake adapter");
     let mut perms = std::fs::metadata(&path).unwrap().permissions();
@@ -73,6 +73,8 @@ fn agent_command(prompt: &str) -> AgentCommand {
         prompt: prompt.into(),
         cwd: None,
         timeout_ms: Some(10_000),
+        session_id: None,
+        priority: 0,
     }
 }
 
@@ -111,6 +113,9 @@ async fn agent_rows_round_trip_the_queue() {
         timed_out: false,
         stderr_tail: None,
         text_truncated: false,
+        session_id: None,
+        usage: None,
+        partial: false,
     };
     store
         .mark_done(
@@ -124,6 +129,55 @@ async fn agent_rows_round_trip_the_queue() {
     let done = store.get(id).await.unwrap().expect("row");
     assert_eq!(done.status, QueueStatus::Done);
     assert_eq!(done.outcome.unwrap().to_agent().unwrap(), result);
+    store.close().await;
+    let _ = std::fs::remove_file(&db);
+}
+
+/// L1: agent rows claim in priority order, and exec/fs rows stay at the
+/// historical FIFO (priority 0) so the knob cannot reorder them silently.
+#[tokio::test]
+async fn agent_priority_orders_the_claim_queue() {
+    let db = temp_db();
+    let store = ExecStore::open(&db).await.unwrap();
+    let session = kian_core::model::SessionId(Uuid::new_v4());
+
+    let mut low = agent_command("low");
+    low.priority = -5;
+    let mut high = agent_command("high");
+    high.priority = 9;
+    let mid = agent_command("mid");
+
+    for (prompt, cmd) in [("low", low), ("high", high), ("mid", mid)] {
+        store
+            .enqueue(
+                Uuid::new_v4(),
+                "builder-1",
+                WorkerCommand::Agent(cmd),
+                Some(prompt),
+            )
+            .await
+            .unwrap();
+    }
+    store
+        .enqueue(
+            Uuid::new_v4(),
+            "builder-1",
+            WorkerCommand::Exec(kian_core::seams::ExecCommand {
+                argv: vec!["true".into()],
+                env: Default::default(),
+                cwd: None,
+                timeout_ms: None,
+            }),
+            Some("exec"),
+        )
+        .await
+        .unwrap();
+
+    let rows = store.drivable("builder-1").await.unwrap();
+    let order: Vec<i32> = rows.iter().map(|row| row.priority).collect();
+    assert_eq!(order, vec![9, 0, 0, -5]);
+    let _ = session;
+
     store.close().await;
     let _ = std::fs::remove_file(&db);
 }
@@ -145,6 +199,9 @@ async fn live_adapters_answer_on_this_machine() {
 
     let cwd = std::env::temp_dir();
     let mut answered = 0usize;
+    let mut with_session = 0usize;
+    let mut with_usage = 0usize;
+    let mut resumed = 0usize;
     for declaration in &declarations {
         let kind = kian_core::agent::AgentKind::parse(&declaration.name).expect("closed set");
         let command = AgentCommand {
@@ -152,25 +209,78 @@ async fn live_adapters_answer_on_this_machine() {
             prompt: "Reply with exactly: OK".into(),
             cwd: Some(cwd.display().to_string()),
             timeout_ms: Some(180_000),
+            session_id: None,
+            priority: 0,
         };
         match kian_endpoint::run_agent(kind, &command, &settings).await {
             Ok(result) => {
                 println!(
-                    "{}: exit={:?} timed_out={} stderr_tail={:?} text={:?}",
+                    "{}: exit={:?} timed_out={} partial={} session={:?} usage={:?} stderr_tail={:?} text={:?}",
                     declaration.name,
                     result.exit_code,
                     result.timed_out,
+                    result.partial,
+                    result.session_id.as_deref().unwrap_or(""),
+                    result.usage,
                     result.stderr_tail.as_deref().unwrap_or(""),
                     result.text.chars().take(160).collect::<String>(),
                 );
                 if result.exit_code == Some(0) && !result.text.is_empty() {
                     answered += 1;
                 }
+                if result.session_id.is_some() {
+                    with_session += 1;
+                }
+                if result.usage.is_some() {
+                    with_usage += 1;
+                }
+                if let Some(session_id) = result.session_id {
+                    let resume = AgentCommand {
+                        agent: declaration.name.clone(),
+                        prompt: "What did you just reply? Reply with exactly that word.".into(),
+                        cwd: Some(cwd.display().to_string()),
+                        timeout_ms: Some(180_000),
+                        session_id: Some(session_id),
+                        priority: 0,
+                    };
+                    match kian_endpoint::run_agent(kind, &resume, &settings).await {
+                        Ok(result) => {
+                            println!(
+                                "{} resume: exit={:?} timed_out={} text={:?}",
+                                declaration.name,
+                                result.exit_code,
+                                result.timed_out,
+                                result.text.chars().take(160).collect::<String>(),
+                            );
+                            if result.exit_code == Some(0) && !result.text.is_empty() {
+                                resumed += 1;
+                            }
+                        }
+                        Err(error) => {
+                            println!("{} resume: spawn/io error {error:?}", declaration.name)
+                        }
+                    }
+                }
             }
             Err(error) => println!("{}: spawn/io error {error:?}", declaration.name),
         }
     }
+    println!(
+        "answered={answered} with_session={with_session} with_usage={with_usage} resumed={resumed}"
+    );
     assert!(answered > 0, "no declared adapter produced an answer");
+    assert!(
+        with_session > 0,
+        "no adapter exposed a resume handle (agent_status and resume would be blind)"
+    );
+    assert!(
+        resumed > 0,
+        "no adapter accepted a resume handle back (the v5 handle is unproven)"
+    );
+    assert!(
+        with_usage > 0,
+        "no adapter reported usage (the v5 usage object is unproven)"
+    );
 }
 
 struct DeclaringSink {
@@ -448,6 +558,8 @@ async fn agent_run_kill_bound_is_honest() {
                 prompt: "say something eventually".into(),
                 cwd: None,
                 timeout_ms: Some(1_000),
+                session_id: None,
+                priority: 0,
             }),
             None,
             WaitPolicy::Caller,

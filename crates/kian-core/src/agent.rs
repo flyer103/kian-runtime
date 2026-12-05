@@ -1,4 +1,4 @@
-//! Worker-delegated local agent contract (KiandProto v4, ADR-125).
+//! Worker-delegated local agent contract (KiandProto v5, ADR-125/ADR-128).
 //!
 //! Pure types plus the value rules both halves apply: the closed adapter
 //! vocabulary, the declaration sanitizer, the command/result bounds and
@@ -46,9 +46,23 @@ pub const AGENT_TIMEOUT_MAX_MS: u64 = 21_600_000;
 /// Default run timeout when the command carries none (thirty minutes).
 pub const AGENT_TIMEOUT_DEFAULT_MS: u64 = 1_800_000;
 
+/// Longest accepted resume handle (opaque to the server; the worker maps it
+/// onto the adapter own resume flag).
+pub const AGENT_SESSION_ID_MAX: usize = 128;
+
+/// Largest progress line a worker pushes for one run (bytes). A longer line
+/// is truncated, never dropped.
+pub const AGENT_PROGRESS_TEXT_MAX: usize = 4 * 1024;
+
+/// Lowest accepted queue priority (the agent_start knob).
+pub const AGENT_PRIORITY_MIN: i32 = -100;
+
+/// Highest accepted queue priority.
+pub const AGENT_PRIORITY_MAX: i32 = 100;
+
 /// The closed adapter vocabulary at v4. A name outside this set is
 /// dropped from a declaration and refused at invocation time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AgentKind {
     Codex,
@@ -116,10 +130,21 @@ pub struct AgentCommand {
     /// Run bound in milliseconds; None means agents.timeout_ms.
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+    /// Opaque resume handle from a previous run; None starts a new
+    /// conversation. The server never interprets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// Queue priority for an async run; 0 (the default) is ordinary.
+    #[serde(default, skip_serializing_if = "is_zero_priority")]
+    pub priority: i32,
 }
 
-/// The honest outcome of one agent run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+fn is_zero_priority(value: &i32) -> bool {
+    *value == 0
+}
+
+/// The honest outcome of one agent run. Not `Eq`: usage carries a float.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentResult {
     /// The final answer text (truncated at AGENT_TEXT_MAX).
     pub text: String,
@@ -134,6 +159,60 @@ pub struct AgentResult {
     /// True iff text was cut at AGENT_TEXT_MAX.
     #[serde(default)]
     pub text_truncated: bool,
+    /// The resume handle for the next run; None when the adapter did not
+    /// expose one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// Token usage and cost when the adapter reported it; None means not
+    /// observed (never zero).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<AgentUsage>,
+    /// True iff the run was killed on its timeout and text is the partial
+    /// output that had arrived.
+    #[serde(default)]
+    pub partial: bool,
+}
+
+/// Token accounting one adapter reported. Every field is optional: an
+/// adapter that does not expose usage omits the whole object.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AgentUsage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+}
+
+/// The phase one progress line reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentPhase {
+    Start,
+    Output,
+    Tool,
+    End,
+}
+
+/// One best-effort progress line pushed while a run is in flight.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentProgress {
+    pub seq: u64,
+    pub phase: AgentPhase,
+    pub text: String,
 }
 
 /// Sanitize one --version line: first line only, trimmed, control
@@ -205,6 +284,21 @@ pub fn validate_agent_command(cmd: &AgentCommand) -> Result<(), String> {
     }
     if let Some(cwd) = &cmd.cwd {
         crate::fs::confine_path(cwd)?;
+    }
+    if let Some(session_id) = &cmd.session_id {
+        if session_id.is_empty() {
+            return Err("session_id is empty".into());
+        }
+        if session_id.len() > AGENT_SESSION_ID_MAX {
+            return Err(format!(
+                "session_id is {} bytes; the limit is {} bytes",
+                session_id.len(),
+                AGENT_SESSION_ID_MAX
+            ));
+        }
+        if session_id.chars().any(char::is_control) {
+            return Err("session_id contains a control character".into());
+        }
     }
     Ok(())
 }
@@ -309,6 +403,8 @@ mod tests {
             prompt: "do the thing".into(),
             cwd: Some("work/repo".into()),
             timeout_ms: None,
+            session_id: None,
+            priority: 0,
         };
         assert!(validate_agent_command(&ok).is_ok());
 
@@ -364,6 +460,9 @@ mod tests {
             timed_out: false,
             stderr_tail: None,
             text_truncated: false,
+            session_id: None,
+            usage: None,
+            partial: false,
         };
         assert_eq!(
             serde_json::to_value(&result).unwrap(),
@@ -372,7 +471,8 @@ mod tests {
                 "exit_code": 0,
                 "timed_out": false,
                 "stderr_tail": null,
-                "text_truncated": false
+                "text_truncated": false,
+                "partial": false
             })
         );
     }

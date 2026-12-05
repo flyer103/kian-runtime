@@ -12,7 +12,7 @@ use kian_core::agent::AgentDeclaration;
 use crate::store::{CommandOutcome, EndpointRegistryRow};
 
 /// One `exec_queue` row's raw columns (parsed by the shared
-/// `store::parse_row`).
+/// `store::parse_row`). `priority` is the v9 claim order (ADR-128 T2).
 pub(crate) type QueueRow = (
     String,
     String,
@@ -21,6 +21,7 @@ pub(crate) type QueueRow = (
     String,
     Option<String>,
     Option<String>,
+    i64,
     i64,
     i64,
     i64,
@@ -42,7 +43,8 @@ pub(crate) type RegistryRow = (
 );
 
 /// One `async_jobs` row's raw columns (parsed by the shared
-/// `async_jobs::parse_async_row`). `kind` is the v8 command family.
+/// `async_jobs::parse_async_row`). `kind` is the v8 command family and
+/// `progress` the v10 agent progress tail (ADR-128 T2).
 pub(crate) type AsyncRow = (
     String,
     String,
@@ -54,10 +56,12 @@ pub(crate) type AsyncRow = (
     i64,
     i64,
     String,
+    Option<String>,
 );
 
 // -- exec_queue -------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn enqueue(
     pool: &SqlitePool,
     command_id: Uuid,
@@ -65,10 +69,11 @@ pub(crate) async fn enqueue(
     cmd_json: &str,
     kind: &str,
     tool_call_ref: Option<&str>,
+    priority: i64,
     now: i64,
 ) -> Result<bool, sqlx::Error> {
     let result = sqlx::query(
-        "INSERT INTO exec_queue (command_id, endpoint_id, cmd, kind, status, tool_call_ref, result, created_at, updated_at)\n             VALUES (?, ?, ?, ?, 'pending', ?, NULL, ?, ?)\n             ON CONFLICT(command_id) DO NOTHING",
+        "INSERT INTO exec_queue (command_id, endpoint_id, cmd, kind, status, tool_call_ref, result, created_at, updated_at, priority)\n             VALUES (?, ?, ?, ?, 'pending', ?, NULL, ?, ?, ?)\n             ON CONFLICT(command_id) DO NOTHING",
     )
     .bind(command_id.to_string())
     .bind(endpoint_id)
@@ -77,6 +82,7 @@ pub(crate) async fn enqueue(
     .bind(tool_call_ref)
     .bind(now)
     .bind(now)
+    .bind(priority)
     .execute(pool)
     .await?;
     Ok(result.rows_affected() == 1)
@@ -87,7 +93,7 @@ pub(crate) async fn get(
     command_id: Uuid,
 ) -> Result<Option<QueueRow>, sqlx::Error> {
     sqlx::query_as::<_, QueueRow>(
-        "SELECT command_id, endpoint_id, cmd, kind, status, tool_call_ref, result, created_at, updated_at, dispatch_attempts FROM exec_queue WHERE command_id = ?",
+        "SELECT command_id, endpoint_id, cmd, kind, status, tool_call_ref, result, created_at, updated_at, dispatch_attempts, priority FROM exec_queue WHERE command_id = ?",
     )
     .bind(command_id.to_string())
     .fetch_optional(pool)
@@ -164,7 +170,7 @@ pub(crate) async fn drivable(
     endpoint_id: &str,
 ) -> Result<Vec<QueueRow>, sqlx::Error> {
     sqlx::query_as::<_, QueueRow>(
-        "SELECT command_id, endpoint_id, cmd, kind, status, tool_call_ref, result, created_at, updated_at, dispatch_attempts FROM exec_queue WHERE endpoint_id = ? AND status IN ('pending', 'inflight') ORDER BY created_at ASC, command_id ASC",
+        "SELECT command_id, endpoint_id, cmd, kind, status, tool_call_ref, result, created_at, updated_at, dispatch_attempts, priority FROM exec_queue WHERE endpoint_id = ? AND status IN ('pending', 'inflight') ORDER BY priority DESC, created_at ASC, command_id ASC",
     )
     .bind(endpoint_id)
     .fetch_all(pool)
@@ -448,7 +454,7 @@ pub(crate) async fn get_async_job(
     job_id: Uuid,
 ) -> Result<Option<AsyncRow>, sqlx::Error> {
     sqlx::query_as::<_, AsyncRow>(
-        "SELECT job_id, session, endpoint_id, cmd, status, tool_call_ref, result, created_at, updated_at, kind FROM async_jobs WHERE job_id = ?",
+        "SELECT job_id, session, endpoint_id, cmd, status, tool_call_ref, result, created_at, updated_at, kind, progress FROM async_jobs WHERE job_id = ?",
     )
     .bind(job_id.to_string())
     .fetch_optional(pool)
@@ -480,6 +486,25 @@ pub(crate) async fn mark_async_done(
         "UPDATE async_jobs SET status = 'done', result = ?, updated_at = ? WHERE job_id = ? AND status IN ('pending', 'inflight')",
     )
     .bind(result_json)
+    .bind(now)
+    .bind(job_id.to_string())
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// Best-effort progress tail (ADR-128 T2): accepted only while the job is
+/// live, so a settled row keeps its terminal result untouched.
+pub(crate) async fn mark_async_progress(
+    pool: &SqlitePool,
+    job_id: Uuid,
+    progress_json: &str,
+    now: i64,
+) -> Result<u64, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE async_jobs SET progress = ?, updated_at = ? WHERE job_id = ? AND status IN ('pending', 'inflight')",
+    )
+    .bind(progress_json)
     .bind(now)
     .bind(job_id.to_string())
     .execute(pool)
@@ -529,7 +554,7 @@ pub(crate) async fn async_jobs_with_status(
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!(
-        "SELECT job_id, session, endpoint_id, cmd, status, tool_call_ref, result, created_at, updated_at, kind FROM async_jobs WHERE status IN ({list}) ORDER BY created_at ASC, job_id ASC"
+        "SELECT job_id, session, endpoint_id, cmd, status, tool_call_ref, result, created_at, updated_at, kind, progress FROM async_jobs WHERE status IN ({list}) ORDER BY created_at ASC, job_id ASC"
     );
     sqlx::query_as::<_, AsyncRow>(&sql).fetch_all(pool).await
 }

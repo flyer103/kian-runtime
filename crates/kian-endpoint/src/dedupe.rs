@@ -38,7 +38,9 @@ pub const DEFAULT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 /// How many results are kept (oldest evicted first).
 pub const DEFAULT_MAX_ENTRIES: usize = 512;
 /// Results larger than this are not recorded (a miss re-executes).
-pub const DEFAULT_MAX_ENTRY_BYTES: usize = 256 * 1024;
+/// Eight MiB covers a 1 MiB answer after JSON escaping with headroom
+/// (ADR-128 T1); the file budget and entry cap still bound disk.
+pub const DEFAULT_MAX_ENTRY_BYTES: usize = 8 * 1024 * 1024;
 /// On-disk budget; reaching it triggers a compacted rewrite.
 pub const DEFAULT_MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -63,6 +65,9 @@ impl Default for CacheOptions {
 }
 
 /// What a dispatch of `command_id` should do.
+// The cached frame is a transient wire value, not long-lived state: boxing
+// it would add an allocation to every replay for no benefit.
+#[allow(clippy::large_enum_variant)]
 pub enum Claim {
     /// The endpoint already produced this result: answer with it, do not
     /// execute.

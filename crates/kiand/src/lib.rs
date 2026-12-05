@@ -162,7 +162,10 @@ fn result_cache(config: &Config) -> Option<Arc<ResultCache>> {
     };
     let cache = ResultCache::load(
         dir.join(crate::config::DEDUPE_FILE),
-        CacheOptions::default(),
+        CacheOptions {
+            max_entry_bytes: config.dedupe_max_entry_bytes,
+            ..CacheOptions::default()
+        },
     );
     tracing::info!(
         path = %cache.path().display(),

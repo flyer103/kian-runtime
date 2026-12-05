@@ -14,7 +14,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::io::{AsyncWriteExt as _, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 
@@ -23,7 +23,7 @@ use kian_core::agent::AgentDeclaration;
 use crate::endpoint::{Endpoint, EndpointError};
 use crate::proto::{
     EndpointFrame, PROTOCOL_VERSION, RegisterToken, ServerFrame, decode_server_frame,
-    encode_endpoint_frame,
+    encode_endpoint_frame, read_frame,
 };
 
 /// Bounded reconnect backoff for the register loop. The loop itself is
@@ -219,8 +219,16 @@ fn spawn_pumps(
 ) -> tokio::task::JoinHandle<()> {
     let (reader, mut writer) = stream.into_split();
     tokio::spawn(async move {
-        let mut lines = BufReader::new(reader).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
+        let mut lines = BufReader::new(reader);
+        loop {
+            let line = match read_frame(&mut lines).await {
+                Ok(Some(line)) => line,
+                Ok(None) => break,
+                Err(error) => {
+                    tracing::warn!(%error, "closing the connection: unreadable KiandProto frame");
+                    break;
+                }
+            };
             match decode_server_frame(&line) {
                 Ok(frame) => {
                     if inbound_tx.send(frame).await.is_err() {
@@ -253,9 +261,9 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    // The `as _` trait imports come in via `use super::*` below; only
-    // `BufReader` needs a local name.
-    use tokio::io::BufReader;
+    // The write trait import comes in via `use super::*` below; the tests
+    // also read lines directly, so they import the read extension here.
+    use tokio::io::{AsyncBufReadExt as _, BufReader};
     use tokio::net::TcpListener;
 
     use super::*;

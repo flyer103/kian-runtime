@@ -32,6 +32,11 @@ pub const DEFAULT_TOKEN_ENV: &str = "KIAN_WORKER_TOKEN";
 /// Default root the v2 filesystem commands resolve under (ADR-023).
 pub const DEFAULT_WORKSPACE_ROOT: &str = ".";
 
+/// Default cache entry bound for the dedupe record (ADR-128 T1). It must be
+/// at least one maximum-size KiandProto frame: an uncached agent answer
+/// would re-run a non-idempotent command on replay.
+pub const DEFAULT_DEDUPE_MAX_ENTRY_BYTES: usize = kian_endpoint::dedupe::DEFAULT_MAX_ENTRY_BYTES;
+
 /// Default dedupe record directory, relative to `$HOME` (ADR-037).
 pub const DEFAULT_DEDUPE_DIR: &str = ".kian/kiand";
 /// File name of the dedupe record inside [`Config::dedupe_dir`].
@@ -49,6 +54,7 @@ pub const ENV_EXEC_TIMEOUT_MS: &str = "KIAND_EXEC_TIMEOUT_MS";
 pub const ENV_WORKSPACE_ROOT: &str = "KIAND_WORKSPACE_ROOT";
 pub const ENV_DEDUPE: &str = "KIAND_DEDUPE";
 pub const ENV_DEDUPE_DIR: &str = "KIAND_DEDUPE_DIR";
+pub const ENV_DEDUPE_MAX_ENTRY_BYTES: &str = "KIAND_DEDUPE_MAX_ENTRY_BYTES";
 
 /// Every way loading the daemon configuration can refuse to start.
 #[derive(Debug, thiserror::Error)]
@@ -110,6 +116,9 @@ pub struct FileConfig {
     /// re-dispatch from the record.
     pub dedupe: Option<bool>,
     pub dedupe_dir: Option<String>,
+    /// ADR-128 T1: largest cached result frame. Raise it when an agent
+    /// answer plus its JSON escaping exceeds the default 8 MiB.
+    pub dedupe_max_entry_bytes: Option<usize>,
     #[serde(default)]
     pub capabilities: Vec<String>,
     /// ADR-125: worker-local adapter policy. The closed adapter set is
@@ -136,6 +145,17 @@ pub struct AgentsFile {
     pub timeout_ms: Option<u64>,
     /// Bound for one `--version` probe.
     pub probe_timeout_ms: Option<u64>,
+    /// ADR-128 T1: when non-empty, the adapter runs with a cleared
+    /// environment plus PATH/HOME/TMPDIR/LANG and exactly these names.
+    #[serde(default)]
+    pub env_passthrough: Vec<String>,
+    /// ADR-128 T1: `agents.models.<adapter>` passes an explicit model.
+    #[serde(default)]
+    pub models: std::collections::BTreeMap<String, String>,
+    /// ADR-128 T1: `agents.max_concurrent.<adapter>` bounds concurrent
+    /// runs of one adapter (default 1).
+    #[serde(default)]
+    pub max_concurrent: std::collections::BTreeMap<String, usize>,
 }
 
 /// The resolved daemon configuration.
@@ -158,6 +178,8 @@ pub struct Config {
     /// Record each result by command id and answer a re-dispatched id from
     /// the record instead of executing again (ADR-037).
     pub dedupe: bool,
+    /// Largest result frame kept in the dedupe record (ADR-128 T1).
+    pub dedupe_max_entry_bytes: usize,
     /// Directory holding the dedupe record (`results.jsonl`). `None` when
     /// no home could be resolved and nothing configured one — dedupe then
     /// degrades to disabled (a miss re-executes; the queue is unchanged).
@@ -254,6 +276,13 @@ pub fn resolve_with(env_get: EnvGetter<'_>, flags: Flags) -> Result<Config, Conf
             None => file.as_ref().and_then(|f| f.dedupe).unwrap_or(true),
         },
     };
+    let dedupe_max_entry_bytes = match env_usize(env_get, ENV_DEDUPE_MAX_ENTRY_BYTES)? {
+        Some(value) => value,
+        None => file
+            .as_ref()
+            .and_then(|f| f.dedupe_max_entry_bytes)
+            .unwrap_or(DEFAULT_DEDUPE_MAX_ENTRY_BYTES),
+    };
     let dedupe_dir = flags
         .dedupe_dir
         .or_else(|| env(env_get, ENV_DEDUPE_DIR))
@@ -280,6 +309,7 @@ pub fn resolve_with(env_get: EnvGetter<'_>, flags: Flags) -> Result<Config, Conf
         token_env,
         workspace_root,
         dedupe,
+        dedupe_max_entry_bytes,
         dedupe_dir,
         capabilities,
         agents,
@@ -291,7 +321,13 @@ pub fn resolve_with(env_get: EnvGetter<'_>, flags: Flags) -> Result<Config, Conf
 /// refusing unknown adapters and out-of-range timeouts (ADR-125: the
 /// vocabulary is closed, so a typo must not silently disable an adapter).
 fn agents_from_file(file: AgentsFile) -> Result<kian_endpoint::AgentSettings, ConfigError> {
-    for name in file.bins.keys().chain(file.disabled.iter()) {
+    for name in file
+        .bins
+        .keys()
+        .chain(file.disabled.iter())
+        .chain(file.models.keys())
+        .chain(file.max_concurrent.keys())
+    {
         if kian_core::agent::AgentKind::parse(name).is_none() {
             return Err(ConfigError::Invalid(format!(
                 "agents: `{name}` is not a known adapter (use codex | claude | dsh | hermes | kimi)"
@@ -326,16 +362,61 @@ fn agents_from_file(file: AgentsFile) -> Result<kian_endpoint::AgentSettings, Co
             "agents.probe_timeout_ms must be within 1..=60000".into(),
         ));
     }
+    let mut seen_env = std::collections::BTreeSet::new();
+    for name in &file.env_passthrough {
+        if !valid_env_name(name) {
+            return Err(ConfigError::Invalid(format!(
+                "agents.env_passthrough: `{name}` is not a valid environment variable name"
+            )));
+        }
+        if !seen_env.insert(name.as_str()) {
+            return Err(ConfigError::Invalid(format!(
+                "agents.env_passthrough: `{name}` is listed more than once"
+            )));
+        }
+    }
+    for (name, model) in &file.models {
+        if model.trim() != model
+            || model.is_empty()
+            || model.len() > 128
+            || model.chars().any(char::is_control)
+        {
+            return Err(ConfigError::Invalid(format!(
+                "agents.models.{name} must be a non-empty model name without surrounding whitespace or control characters (at most 128 bytes)"
+            )));
+        }
+    }
+    for (name, value) in &file.max_concurrent {
+        if !(1..=32).contains(value) {
+            return Err(ConfigError::Invalid(format!(
+                "agents.max_concurrent.{name} must be within 1..=32"
+            )));
+        }
+    }
     Ok(kian_endpoint::AgentSettings {
         bins: file.bins,
         disabled: file.disabled,
         timeout_ms,
         probe_timeout_ms,
+        env_passthrough: file.env_passthrough,
+        models: file.models,
+        max_concurrent: file.max_concurrent,
     })
 }
 
 /// Read + parse the config file. The default path is optional; an
 /// explicit path must exist and parse.
+fn valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    name.len() <= 64 && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 fn load_file(path: Option<&Path>) -> Result<Option<FileConfig>, ConfigError> {
     let (path, explicit) = match path {
         Some(p) => (p, true),
@@ -439,6 +520,14 @@ fn validate(config: Config) -> Result<Config, ConfigError> {
         return Err(ConfigError::Invalid(
             "token_env must name a non-empty environment variable".into(),
         ));
+    }
+    if config.dedupe_max_entry_bytes < kian_endpoint::proto::MAX_FRAME_BYTES
+        || config.dedupe_max_entry_bytes > 64 * 1024 * 1024
+    {
+        return Err(ConfigError::Invalid(format!(
+            "dedupe_max_entry_bytes must be within {}..=67108864 (an uncached agent answer would re-run on replay)",
+            kian_endpoint::proto::MAX_FRAME_BYTES
+        )));
     }
     if config.capabilities.len() > kian_core::worker::MAX_CAPABILITIES {
         return Err(ConfigError::Invalid(format!(
@@ -896,5 +985,68 @@ mod tests {
         )
         .unwrap();
         assert!(overridden.dedupe, "the flag wins over the environment");
+    }
+
+    #[test]
+    fn dedupe_entry_bound_defaults_to_one_maximum_frame() {
+        let config = resolve(no_env(), Flags::default()).unwrap();
+        assert_eq!(
+            config.dedupe_max_entry_bytes,
+            DEFAULT_DEDUPE_MAX_ENTRY_BYTES
+        );
+        assert!(config.dedupe_max_entry_bytes >= kian_endpoint::proto::MAX_FRAME_BYTES);
+    }
+
+    #[test]
+    fn dedupe_entry_bound_below_a_frame_is_refused() {
+        let mut env = no_env();
+        env.insert(
+            ENV_DEDUPE_MAX_ENTRY_BYTES,
+            (kian_endpoint::proto::MAX_FRAME_BYTES - 1).to_string(),
+        );
+        let err = resolve(env, Flags::default()).unwrap_err();
+        assert!(
+            err.to_string().contains("dedupe_max_entry_bytes"),
+            "was: {err}"
+        );
+
+        let mut env = no_env();
+        env.insert(ENV_DEDUPE_MAX_ENTRY_BYTES, (16 * 1024 * 1024).to_string());
+        let config = resolve(env, Flags::default()).unwrap();
+        assert_eq!(config.dedupe_max_entry_bytes, 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn agents_t1_fields_resolve() {
+        let file: AgentsFile = serde_yaml::from_str(
+            "models:\n  claude: claude-opus-4-5\nmax_concurrent:\n  kimi: 2\nenv_passthrough:\n  - ANTHROPIC_AUTH_TOKEN\n",
+        )
+        .unwrap();
+        let settings = agents_from_file(file).unwrap();
+        assert_eq!(
+            settings.models.get("claude").map(String::as_str),
+            Some("claude-opus-4-5")
+        );
+        assert_eq!(settings.max_concurrent.get("kimi"), Some(&2));
+        assert_eq!(
+            settings.max_concurrent(kian_core::agent::AgentKind::Codex),
+            1
+        );
+        assert_eq!(settings.env_passthrough, vec!["ANTHROPIC_AUTH_TOKEN"]);
+    }
+
+    #[test]
+    fn agents_t1_fields_fail_closed() {
+        for (yaml, needle) in [
+            ("models:\n  bogus: m\n", "not a known adapter"),
+            ("models:\n  claude: \" \"\n", "non-empty model name"),
+            ("max_concurrent:\n  claude: 0\n", "within 1..=32"),
+            ("env_passthrough:\n  - 1BAD\n", "not a valid environment"),
+            ("env_passthrough:\n  - A\n  - A\n", "listed more than once"),
+        ] {
+            let file: AgentsFile = serde_yaml::from_str(yaml).unwrap();
+            let err = agents_from_file(file).unwrap_err();
+            assert!(err.to_string().contains(needle), "{yaml}: {err}");
+        }
     }
 }

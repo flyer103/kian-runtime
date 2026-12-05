@@ -277,6 +277,7 @@ mod tests {
             status,
             tool_call_ref: Some("call-1".into()),
             result: Some(serde_json::json!({"exit_code": 0})),
+            progress: None,
             created_at: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()

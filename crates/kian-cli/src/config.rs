@@ -183,6 +183,12 @@ pub struct ServeConfig {
     /// the action (ADR-084).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selfdev: Option<SelfdevSection>,
+    /// The `code:` section (ADR-129): the reference bundle's local coding
+    /// task. The kernel only parses and validates it; the tool, the worktree,
+    /// the agent run and the reconciler live in `kian-bundle`. Absent = no
+    /// `code_task` tool is mounted and the schema bytes stay unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<CodeSection>,
     /// The `extensions:` section (ADR-098): opaque per-host configuration.
     /// The kernel validates only that the entries are named (a blank name is
     /// a typo, not a section); an out-of-tree host interprets its own
@@ -3694,6 +3700,142 @@ pub const KNOWN_PLUGINS: [&str; 5] = [
     "remote-exec",
 ];
 
+/// The `code:` section (ADR-129): a local coding task's repository, gate
+/// and bounds. Parsed by the kernel, consumed by the reference bundle.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodeSection {
+    /// The repository work tree every task branches from.
+    pub repo: String,
+    /// The branch a task branches from and a pull request targets.
+    pub base: String,
+    /// The git remote a push uses.
+    pub remote: String,
+    /// The one gate command run inside the task worktree.
+    pub gate: String,
+    /// CARGO_TARGET_DIR for the gate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_dir: Option<String>,
+    /// The commit author, when the operator's git identity must not be used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<PublishAuthorSection>,
+    /// The environment variable holding the push/PR credential. Never read by
+    /// the coding agent or the gate, never written to a receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_env: Option<String>,
+    /// The largest diff `mode = "diff"` returns; above it the caller is told
+    /// to use `mode = "pr"`.
+    #[serde(default = "default_code_diff_max_bytes")]
+    pub diff_max_bytes: u64,
+    /// The coding agent's bound.
+    #[serde(default = "default_code_timeout_ms")]
+    pub timeout_ms: u64,
+    /// The gate's bound.
+    #[serde(default = "default_code_gate_timeout_ms")]
+    pub gate_timeout_ms: u64,
+    /// Simultaneous tasks in this process.
+    #[serde(default = "default_code_max_concurrent")]
+    pub max_concurrent: u32,
+    /// The fallback adapter; a call's `agent` overrides it.
+    #[serde(default = "default_code_agent")]
+    pub agent: String,
+}
+
+fn default_code_diff_max_bytes() -> u64 {
+    2 * 1024 * 1024
+}
+fn default_code_timeout_ms() -> u64 {
+    30 * 60 * 1000
+}
+fn default_code_gate_timeout_ms() -> u64 {
+    30 * 60 * 1000
+}
+fn default_code_max_concurrent() -> u32 {
+    1
+}
+fn default_code_agent() -> String {
+    "claude".to_string()
+}
+
+impl CodeSection {
+    fn validate(&self) -> Result<(), ConfigError> {
+        if self.repo.trim().is_empty() {
+            return Err(invalid(
+                "invalid code config: code.repo names the git work tree a task branches from",
+            ));
+        }
+        if !std::path::Path::new(&self.repo).join(".git").exists() {
+            return Err(invalid(format!(
+                "invalid code config: code.repo {} is not a git work tree",
+                self.repo
+            )));
+        }
+        if self.base.trim().is_empty() || self.base.chars().any(char::is_whitespace) {
+            return Err(invalid(
+                "invalid code config: code.base is a branch name without whitespace",
+            ));
+        }
+        if self.remote.trim().is_empty() {
+            return Err(invalid(
+                "invalid code config: code.remote names a git remote",
+            ));
+        }
+        if self.gate.trim().is_empty() {
+            return Err(invalid(
+                "invalid code config: code.gate names the command a task runs",
+            ));
+        }
+        if let Some(author) = &self.author
+            && (author.name.trim().is_empty() || author.email.trim().is_empty())
+        {
+            return Err(invalid(
+                "invalid code config: code.author needs a name and an email",
+            ));
+        }
+        if let Some(target_dir) = &self.target_dir
+            && target_dir.trim().is_empty()
+        {
+            return Err(invalid(
+                "invalid code config: code.target_dir must not be blank",
+            ));
+        }
+        if let Some(token_env) = &self.token_env
+            && token_env.trim().is_empty()
+        {
+            return Err(invalid(
+                "invalid code config: code.token_env names an environment variable",
+            ));
+        }
+        if !(1024..=8 * 1024 * 1024).contains(&self.diff_max_bytes) {
+            return Err(invalid(
+                "invalid code config: code.diff_max_bytes must be between 1024 and 8388608",
+            ));
+        }
+        if !(1000..=21_600_000).contains(&self.timeout_ms) {
+            return Err(invalid(
+                "invalid code config: code.timeout_ms must be between 1000 and 21600000",
+            ));
+        }
+        if !(1000..=21_600_000).contains(&self.gate_timeout_ms) {
+            return Err(invalid(
+                "invalid code config: code.gate_timeout_ms must be between 1000 and 21600000",
+            ));
+        }
+        if !(1..=32).contains(&self.max_concurrent) {
+            return Err(invalid(
+                "invalid code config: code.max_concurrent must be between 1 and 32",
+            ));
+        }
+        if kian_core::agent::AgentKind::parse(&self.agent).is_none() {
+            return Err(invalid(format!(
+                "invalid code config: code.agent {:?} is not a known adapter (use codex | claude | dsh | hermes | kimi)",
+                self.agent
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// The selfdev: section (SELF-EVOLUTION-MODEL §13 A18).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -4446,6 +4588,13 @@ impl ServeConfig {
         // a git work tree and its gate must name a command.
         if let Some(selfdev) = &self.selfdev {
             selfdev.validate()?;
+        }
+
+        // The code: section (ADR-129): present mounts code_task in the
+        // reference bundle, so its repository and gate must be real and its
+        // bounds sane.
+        if let Some(code) = &self.code {
+            code.validate()?;
         }
 
         // The `artifacts:` section (ADR-056): a positive inline bound, a
@@ -6352,6 +6501,66 @@ mod tests {
     }
 
     use super::*;
+
+    fn code_fixture(repo: String) -> CodeSection {
+        CodeSection {
+            repo,
+            base: "main".into(),
+            remote: "origin".into(),
+            gate: "cargo test".into(),
+            target_dir: None,
+            author: None,
+            token_env: None,
+            diff_max_bytes: default_code_diff_max_bytes(),
+            timeout_ms: default_code_timeout_ms(),
+            gate_timeout_ms: default_code_gate_timeout_ms(),
+            max_concurrent: default_code_max_concurrent(),
+            agent: default_code_agent(),
+        }
+    }
+
+    #[test]
+    fn code_section_validates_repo_and_agent() {
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        let code = code_fixture(repo.display().to_string());
+        assert!(code.validate().is_ok());
+
+        let mut unknown = code.clone();
+        unknown.agent = "not-an-agent".into();
+        assert!(
+            unknown
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("not-an-agent")
+        );
+
+        let mut blank_gate = code.clone();
+        blank_gate.gate = "  ".into();
+        assert!(blank_gate.validate().is_err());
+
+        let mut low = code;
+        low.diff_max_bytes = 10;
+        assert!(low.validate().is_err());
+    }
+
+    #[test]
+    fn code_section_requires_repo_base_remote_and_gate() {
+        assert!(serde_yaml::from_str::<CodeSection>("base: main").is_err());
+        assert!(
+            serde_yaml::from_str::<CodeSection>(
+                "repo: .
+base: main
+remote: origin
+gate: true
+bogus: 1"
+            )
+            .is_err()
+        );
+    }
 
     /// A minimal-but-valid config used as the fixture basis.
     fn valid_yaml() -> String {

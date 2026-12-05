@@ -3,7 +3,7 @@
 - **Status**: phase-1 design; kian-side enrollment/catalog landed (ADR-031). The iOS app itself is
   **not built**, and there is no L3 evidence. Treat every device-side claim below as a hypothesis
   with the named verification step, not a tested result.
-- **Scope**: how a Swift worker on iPhone connects to `kian serve` as a KiandProto v4 worker, how
+- **Scope**: how a Swift worker on iPhone connects to `kian serve` as a KiandProto v5 worker, how
   the operator enrolls it, and what kian guarantees while it is offline.
 - **Owners**: [`design/WORKER-MODEL.md`](../design/WORKER-MODEL.md) (semantics), ADR-031
   (enrollment/catalog/queue bound), [`design/API-CONTRACT.md`](../design/API-CONTRACT.md) §8
@@ -32,17 +32,18 @@ sibling `kian-ext` checkout; an app does not belong in the product repo.
 ## Architecture
 
 ```
-kian serve (Rust)  ──TCP, JSON lines (KiandProto v4)──  Swift worker (iOS)
+kian serve (Rust)  ──TCP, JSON lines (KiandProto v5)──  Swift worker (iOS)
   registration listener (private + token)                  register / heartbeat / result
   durable queue by worker id                               exec → iSH Alpine / native commands
   list_workers(capabilities)                               fs   → workspace root
 ```
 
-- **Wire**: TCP, one JSON object per line, `PROTOCOL_VERSION = 4`; `register` → `welcome`, then
+- **Wire**: TCP, one JSON object per line, `PROTOCOL_VERSION = 5`; `register` → `welcome`, then
   `command`/`result`, `fs_command`/`fs_result`, `agent_command`/`agent_result`,
-  `ping`/`heartbeat`/`bye` ([API-CONTRACT](../design/API-CONTRACT.md) §8). The phone runs no agent
-  CLI, so its `register` omits `agents`; the server only refuses an *undeclared* run at
-  invocation time, never a declaration that is absent.
+  `agent_progress` (worker → server, best-effort), `ping`/`heartbeat`/`bye`
+  ([API-CONTRACT](../design/API-CONTRACT.md) §8). The phone runs no agent CLI, so its `register`
+  omits `agents` and it never sends `agent_progress`; the server only refuses an *undeclared* run
+  at invocation time, never a declaration that is absent.
 - **exec backend**: reuse an iSH/Alpine sandbox (the OpenMinis approach) for fork/exec; do not try
   to reimplement a shell. A native Swift worker owns the socket and forwards `argv` into the
   sandbox.
@@ -87,7 +88,7 @@ prefix byte.
   --token-env KIAN_IPHONE_TOKEN --workspace-root /var/minis/workspace`. Verifies the protocol,
   heartbeats, exec/fs and the offload commands end to end. OpenMinis' shell timeout/SIGKILL and
   background model make this a test harness, not the product.
-- **Product**: a native Swift worker implements KiandProto v4 and forwards exec into iSH; the
+- **Product**: a native Swift worker implements KiandProto v5 and forwards exec into iSH; the
   native handlers are the device commands. The worker validates its id (1..=200 bytes, no control
   characters) and refuses to boot on an invalid id.
 
@@ -95,7 +96,7 @@ prefix byte.
 
 | Claim | Level | Status |
 |---|---|---|
-| Wire frames, register/heartbeat/exec + fs (v4) | L1/L2 (Rust both halves, goldens, real TCP) | verified in kian |
+| Wire frames, register/heartbeat/exec + fs (v5) | L1/L2 (Rust both halves, goldens, real TCP) | verified in kian |
 | Per-worker token accept/refuse, strict enrollment, shared fallback | L1 over real loopback TCP + config validation | verified in kian |
 | `register.capabilities` sanitization + live directory | L1/L2 | verified in kian |
 | Cached capabilities on `list_workers` / `kian workers` | L1/L2 | verified in kian |
