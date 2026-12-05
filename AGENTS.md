@@ -78,6 +78,19 @@ the WHAT, `design/DESIGN.md` the HOW, `design/decisions/ADR-NNN-*.md` the WHY (a
 - **Rust async: no blocking in drain tasks.** Drain tasks run on tokio; sqlite access goes through
   a dedicated blocking pool (`spawn_blocking`) or a sqlx pool — a blocking call on a runtime worker
   stalls every concurrent drain.
+- **A test that asserts state after settlement is racy.** Best-effort writes land only while their row
+  is live: `mark_async_progress` (`crates/kian-exec/src/async_jobs.rs:246`) guards on
+  `status IN ('pending','inflight')` (`crates/kian-exec/src/sqlite.rs:498`,
+  `postgres.rs:431`), and ADR-128 T2 settles a run on the result alone — a progress frame that races
+  the settle is dropped by contract. Hold the subject (a fake adapter waits on a gate file the test
+  creates) and assert while inflight; never assert a terminal row's progress — the loss is silent,
+  so the test reads as a flake instead of a wrong assertion.
+- **The pre-push hook runs a workspace sweep — start the push in the background.** A
+  workspace-level change (`Cargo.toml`/`Cargo.lock`, `kian-core`, `kian-store`,
+  `kian-orchestrator`) makes `scripts/selfcheck.sh` run build + clippy + the serialized suite
+  (~8-11 minutes); a synchronous `git push` inside a short tool call times out mid-hook and looks
+  like a push failure. `KIAN_SELFCHECK` accepts only `scoped | full | quick | off` — any other
+  value (e.g. `docs`) makes the hook refuse the push.
 
 ## Commands
 
@@ -97,9 +110,13 @@ classifies the diff first, so a code change runs all four and a docs-only change
 clippy and serialized tests, and a workspace-level change — any `Cargo.toml`/`Cargo.lock`,
 `kian-core`, `kian-store`, `kian-orchestrator` — runs the full set. `KIAN_SELFCHECK=full` forces the
 full set, `quick` runs fmt + clippy only, `off` skips the hook entirely; CI still runs every gate
-for a code change, so a local green is a prediction, not a substitute. Enable the hook
-once per clone with `git config core.hooksPath .githooks`. A docs-only change must still keep links
-and crate mappings consistent — `cargo test -p kian-cli --test docs_map`, which the scoped hook runs.
+for a code change, so a local green is a prediction, not a substitute. The `postgres` job needs a
+live database and runs only on a pull request, the weekly schedule or a manual dispatch:
+`gh workflow run gates.yml --ref main` exercises the backend suites on main on demand (a dispatch
+has no diff to classify, so `scope` reports a code change and the full sweep runs with it).
+Enable the hook once per clone with `git config core.hooksPath .githooks`. A docs-only change must
+still keep links and crate mappings consistent — `cargo test -p kian-cli --test docs_map`, which the
+scoped hook runs.
 
 ## Repo layout
 
