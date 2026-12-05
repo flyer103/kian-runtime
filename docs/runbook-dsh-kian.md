@@ -342,7 +342,8 @@ curl -s --noproxy 127.0.0.1 http://127.0.0.1:7421/v1/health | jq .queue
 
 ## 7. L3 record (2026-12-05) and what remains
 
-**Verified** (transport level, real Mac + real VPS; the panel UI row waited on a DSH restart):
+**Verified** on a real Mac + real VPS; the transport rows used curl standing in for the panel,
+then the plugin was loaded into the DSH desktop profile for the panel rows:
 
 - Panel → kian → Router reply → panel for one conversation: admission `seq 30`, delivery
   `seq 35`, receipt `dsh/<uuid>`, end to end ≈ 1.2 s including the model turn.
@@ -359,11 +360,17 @@ curl -s --noproxy 127.0.0.1 http://127.0.0.1:7421/v1/health | jq .queue
 - A cursor-gap hot loop found during L3 (an `out` row between two `in` rows made the
   adapter's cursor look "ahead") was fixed in the bridge page semantics and the adapter's gap
   handling, redeployed, and confirmed absent from the server journal afterwards.
+- Panel load on 0.2.2-rc.5: the Kian sidebar entry opens the main panel, history renders, and a
+  composer round trip (a short question about worker status → bridge `in` seq 13 → Router reply
+  `out` seq 14) completes in the live window.
+- The right-sidebar tab registers and renders the same conversation rows next to the main panel.
+- With the Mac bridge stopped, the panel showed the bridge-unreachable banner and cleared it after
+  the bridge restarted; the bridge queue was empty again and no message was lost.
 
 **Remaining** (tracked in [design/CHANNEL-DSH.md](../design/CHANNEL-DSH.md) §13):
 
-- the real panel round trip and the bridge-unreachable banner (rows 1 and 6) after a DSH restart
-  loads the plugin for the first time on 0.2.2-rc.5, including Electron `Origin` behaviour;
+- the health-poll status fix (the status line now flips to unreachable together with the banner)
+  has not been re-observed in a live window after a reload;
 - SSH-tunnel recovery after macOS sleep;
 - VPS disk-full handling for the spool (WAL durability across `kill -9` is verified);
 - panel rendering with thousands of rows and the typed `approve <code>` answer surface;

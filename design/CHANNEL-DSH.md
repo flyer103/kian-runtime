@@ -79,11 +79,12 @@ or the bridge queued it. Two consequences bind the design:
   URL, which is why §4 requires an explicit origin/header guard.
 - The client bundle is served same-origin from `/plugins`; it can `require` only the shell seed
   modules (React, the UI primitives, the slot registry). It cannot read files or secrets.
-- The app-wide panel is the root-scoped keyed slot `main`: the plugin opens it with
-  `ctx.layout.selectPanel(id)`, registers a `sidebar.panellist` entry carrying the same id, and
-  renders with `ctx.slots.inject('main', ...)` plus
-  `ctx.slots.register({name: 'main', key: id, locale, ...}, Component)`. The shipped plugin manager
-  renders its page exactly this way.
+- The app-wide panel is the root-scoped keyed slot `main`, rendered with
+  `ctx.slots.inject('main', ...)` plus `ctx.slots.register({name: 'main', key: id, locale, ...},
+  Component)` — the shape the shipped plugin manager uses. A `sidebar.panellist` entry carrying
+  the same id is what opens it: when the entry is chosen the sidebar selects the same-named keyed
+  `main` entry, so the bundle needs no `ctx.layout.selectPanel` call of its own (observed on
+  0.2.2-rc.5).
 - The right side is the `sidebarRightTabs` registry plus the `sidebar.right.pane.tab` slot
   (verified in `dsh-side-chat`). One bundle may contribute both mounts.
 - The plugin API has no version gate; a DSH upgrade may change it. This is a deployment risk, not
@@ -343,9 +344,9 @@ boundary (§8): it can read the token file or talk to the bridge directly.
 The plugin contributes **one** conversation view at **two** mount points, both inside the DSH
 app:
 
-- **Main panel** — the app-wide root-scoped `main` keyed slot, selected with
-  `ctx.layout.selectPanel('kian')` and opened from its `sidebar.panellist` entry (same id). The view
-  owns the full centre column, like the Plugins page.
+- **Main panel** — the app-wide root-scoped `main` keyed slot, opened from its
+  `sidebar.panellist` entry (same id; the sidebar selects the matching keyed `main` entry). The
+  view owns the full centre column, like the Plugins page.
 - **Right-sidebar tab** — the `sidebarRightTabs` registry with its body in
   `sidebar.right.pane.tab`, so kian sits beside the conversation like a chat drawer.
 
@@ -684,9 +685,12 @@ HTTP, L3 = real Mac + real VPS.
 5. `kian-ext-host dsh check` reports healthy, then unauthorized after a token rotation;
 6. the panel shows the bridge-unreachable banner only while the bridge is actually down.
 
-**Status (2026-12-05).** Rows 1–5 passed at the transport level on a real Mac and a real VPS
-(details in `docs/runbook-dsh-kian.md` §7); the panel half of row 1 and all of row 6 wait on the
-first external-bundle load in the DSH app (§13.1). Test-level evidence:
+**Status (2026-12-05).** All six rows passed on a real Mac and a real VPS (details in
+`docs/runbook-dsh-kian.md` §7): rows 1–5 at the transport level with curl standing in for the panel,
+then the plugin was loaded into the DSH desktop profile and the panel halves of rows 1 and 6 were
+observed live — one composer round trip through the panel, the right-sidebar mount rendering the
+same rows, and the bridge-unreachable banner appearing while the bridge was stopped and clearing
+when it returned. Test-level evidence:
 `cargo test -p kian-ext-dsh-channel` (16 unit + 13 integration), `-p kian-ext-dsh-bridge` (47),
 `-p kian-ext-host` (35 lib + 14 assembly + 7 dsh-check), and `node --test` in `dsh-kian` (20).
 
@@ -695,18 +699,17 @@ first external-bundle load in the DSH app (§13.1). Test-level evidence:
 The 2026-12-05 L3 run is the source of every *closed* claim below; each entry states its status so
 a reader can separate what was observed from what is still inference.
 
-1. **DSH plugin packaging on 0.2.2-rc.5** — *open.* The plugin is installed in the desktop profile
-   (`dsh plugin --profile desktop add`), but the app has not been restarted to load the client
-   bundle, so neither mount has been exercised by an external bundle yet. The shell require seed
-   and the bundle loader remain inferred from `dsh-side-chat` and the app bundle; the main panel
-   comes from `ui-layout`/`ui-plugin-manager` (`main` keyed slot, `sidebar.panellist` entry,
-   `ctx.layout.selectPanel`) and the right tab from `ui-sidebar-right`.
+1. **DSH plugin packaging on 0.2.2-rc.5** — *closed 2026-12-05.* The plugin installed into the
+   desktop profile is loaded as an external bundle: the Kian `sidebar.panellist` entry opens the
+   keyed `main` panel, the right-sidebar tab registers and renders the same rows, history backfills
+   and live rows stream, and a composer round trip completes. The shell require seed, the bundle
+   loader and both mount seams are observed, not inferred from `dsh-side-chat`.
 2. **Cross-compilation and VPS deploy** — *closed 2026-12-05.* `cargo zigbuild` produced both
    binaries; the bridge runs as a LaunchAgent on the Mac and `kian-ext-host` is installed on the
    VPS as `/opt/kian/bin/kian`, serving the `dsh` channel.
-3. **Electron `Origin` behaviour** — *open.* Whether the renderer's fetch to a same-origin plugin
-   route carries `Origin` (and what value) is unverified; the guard treats an absent `Origin` as
-   allowed only with the custom header, the conservative choice either way.
+3. **Electron `Origin` behaviour** — *closed 2026-12-05.* The renderer's same-origin fetches to
+   the plugin routes (`history`, `stream`, `send`, `health`) pass the guard's origin check, so the
+   renderer sends either no `Origin` or a matching one; a mismatching `Origin` stays forbidden.
 4. **Duplicate window on adapter crash** — *open, not observed.* A crash between the spool insert
    and the receipt return can duplicate one message. The 2026-12-05 crash run (`kill -9` with two
    spooled rows) produced no duplicate, so the window is untriggered, not closed; phase 1 has no
