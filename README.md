@@ -323,7 +323,7 @@ exception: it is issued by a QR scan and kept in a `0600` file
 ([ADR-018](design/decisions/ADR-018-wechat-ilink-channel.md)). Executed live records live in the
 runbooks ([postgres](docs/runbook-postgres.md), [dsh](docs/runbook-dsh.md),
 [harness](docs/runbook-harness.md), [iMessage](docs/runbook-imessage.md),
-[cache](docs/runbook-cache.md)).
+[DSH channel](docs/runbook-dsh-kian.md), [cache](docs/runbook-cache.md)).
 
 ## License
 

@@ -131,7 +131,7 @@ superagent:
 cargo run -p kian-bin --bin kian -- agents   # list the delegation roster
 ```
 
-## Channels (GitHub, Lark, WeChat, iMessage)
+## Channels (GitHub, Lark, WeChat, iMessage, DSH)
 
 Channels admit external events into subscriptions. `type: github` mounts the `POST /webhooks/github`
 receiver; the topic-mapping table doubles as the receive allowlist. The same channel can poll with
@@ -163,10 +163,19 @@ superagent:
         topics: { "+14155551212": "imessage" }       # handle → topic; both allowlists
         attachments: metadata                         # metadata (default) | bytes (needs media:)
         voice: false                                  # true = outbound voice replies (needs media: + artifacts:)
+    dsh:                                          # out of tree: claimed by the kian-ext host
+      type: dsh
+      dsh:                                        # opaque to the kernel (ADR-100/133)
+        bridge_url: "http://127.0.0.1:7421"        # the Mac bridge, over an SSH -R
+        topics: { "main": "dsh" }                  # conversation → topic; both allowlists
+        state_dir: /srv/kian/.state/dsh            # the adapter's send spool (SQLite)
+        poll_timeout_ms: 25000
+        request_timeout_ms: 15000
+        spool_retention_days: 7
 ```
 
-`type: lark` is one of the three channels the kernel no longer ships (`lark`, `wechat`,
-`imessage`): the Feishu/Lark transport lives
+`type: lark` is one of the four channels the kernel no longer ships (`lark`, `wechat`,
+`imessage`, `dsh`): the Feishu/Lark transport lives
 in the `kian-ext` workspace and is claimed by its extension host, so the entry is assembled only
 when the server starts through `kian-ext-host serve`
 ([ADR-101](../design/decisions/ADR-101-lark-transport-out-of-tree.md));
@@ -215,8 +224,26 @@ outbox and the untrusted policy, and `voice: true` still mounts `reply_voice` on
 is `kian-ext-host imessage check` ([design/CHANNEL-IMESSAGE.md](../design/CHANNEL-IMESSAGE.md),
 [docs/runbook-imessage.md](../docs/runbook-imessage.md)).
 
+`type: dsh` makes a DeepSeek Harness panel a channel endpoint, iMessage-shaped but with no Apple hop:
+a `dsh-kian` panel in the DSH desktop app talks to the Mac `kian-dsh-bridge` daemon (loopback ABI),
+which the server reaches over the same kind of SSH remote-forward. The bridge owns the durable queue,
+so a closed DSH neither fails a send nor blocks an inbound message: messages queue on the Mac and
+appear when the panel reopens. The adapter itself is store-and-forward — `send()` returns a receipt
+once the text is durably queued in its spool and a single flusher drains the spool over the bridge,
+retrying with the same `client_id`, so a bridge outage degrades into a delay instead of a loss. The
+channel is **trusted** (the only sender is the owner's own panel; the boundary is the macOS account,
+the loopback bind and the `0600` token) and answer-capable, so an owner can type `approve <code>` in
+the panel to answer a pending ask. The fourth out-of-tree transport: the adapter lives in
+`kian-ext-dsh-channel` and the daemon in `kian-ext-dsh-bridge`, so the entry assembles only through
+`kian-ext-host serve`; the kernel keeps admission, dedupe, the `channel/delivered` receipt, the
+outbox and routing ([ADR-133](../design/decisions/ADR-133-dsh-transport-out-of-tree.md), the
+four-segment topology). The read-only preflight is
+`kian-ext-host dsh check` ([design/CHANNEL-DSH.md](../design/CHANNEL-DSH.md),
+[docs/runbook-dsh-kian.md](../docs/runbook-dsh-kian.md)).
+
 Credentials are **env-only** (`KIAN_GITHUB_TOKEN`, `KIAN_GITHUB_WEBHOOK_SECRET`,
-`KIAN_LARK_APP_ID`/`*_SECRET`, `KIAN_IMESSAGE_BRIDGE_TOKEN`) and absent values refuse to start
+`KIAN_LARK_APP_ID`/`*_SECRET`, `KIAN_IMESSAGE_BRIDGE_TOKEN`, `KIAN_DSH_BRIDGE_TOKEN`) and absent
+values refuse to start
 when the capability is configured
 — with one deliberate exception: the WeChat token is *issued* by a QR scan, so it lives in the
 local `0600` credential file named by `wechat.credentials_file`, never in an env var or

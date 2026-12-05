@@ -189,6 +189,12 @@ when the owner asks. Negative results commit documentation only — never broken
   the privacy filter, cursor/generation discipline, degradation, acceptance. **Any iMessage
   channel change starts here**; the out-of-tree `kian-ext-imessage-bridge` crate (kian-ext repo)
   and `kian-cli` config/CLI carry no semantics of their own (ADR-042, ADR-099).
+- `design/CHANNEL-DSH.md` — the normative DSH channel contract (source of truth): the Mac
+  bridge ABI (health/updates/panel-updates/send), the plugin host proxy and panel contract, the
+  conversation/topic allowlists, the spool and idempotency keys, cursor/generation discipline,
+  degradation, acceptance. **Any DSH channel change starts here**; the out-of-tree
+  `kian-ext-dsh-channel` and `kian-ext-dsh-bridge` crates (kian-ext repo), the `dsh-kian` plugin
+  and `kian-cli` config/CLI carry no semantics of their own (ADR-100, ADR-133).
 - `design/WORKER-MODEL.md` — the normative worker-domain contract (source of truth): membership
   lifecycle, binding/dispatch, catalog/discovery, security boundary, version policy and
   degradation. **Any worker-membership semantic change starts here**; wire shapes stay in
