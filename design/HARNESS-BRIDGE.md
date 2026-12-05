@@ -28,8 +28,16 @@ Worker-side agent runs are **not** bridges. A worker-declared local agent
 worker machine as one subprocess under the worker's own full-access launch policy and returns one
 tool result: no `LoopDriver`, no event mapping, no control frames, no bridge marker
 ([WORKER-MODEL](WORKER-MODEL.md) §4.6,
-[ADR-125](decisions/ADR-125-worker-delegated-local-agents.md)). Nothing in this document governs that
-path, and a bridge never binds an exec machine ([ADR-049](decisions/ADR-049-per-agent-harness-selection.md)).
+[ADR-125](decisions/ADR-125-worker-delegated-local-agents.md)). The v5 resume handle and progress
+telemetry do not change that ([ADR-128](decisions/ADR-128-worker-agent-bounds-progress-resume.md)):
+the handle continues one CLI session on the same worker as a new command, and progress never
+becomes a model-visible event. Nothing in this document governs that path, and a bridge never binds
+an exec machine ([ADR-049](decisions/ADR-049-per-agent-harness-selection.md)).
+
+A local coding task (`code_task` and `kian code reconcile`,
+[ADR-129](decisions/ADR-129-local-coding-tasks-worktree-pr-reconcile.md)) is also not a bridge: the
+reference bundle runs it on the serve host, in a disposable worktree, and it never becomes a
+`LoopDriver`.
 
 In scope (phase 1): the shared bridge skeleton, the Claude Code and Codex adapters, a
 declarative approval policy, the durable bridge marker, capability matrix, config grammar,
@@ -38,8 +46,9 @@ fixtures and conformance tests, and the live-smoke gates. The bridge crates ship
 
 Not in scope (phase 1), each with a named phase in §10: byte-level request capture
 (`step/request` for harness-owned calls), durable interactive `ask` approvals,
-harness-hook → kian-plugin bridging, cron per-schedule harness selection, ACP, moving the out-of-tree `kian-ext-dsh` onto the shared skeleton, and worker-delegated local agents
-(a worker command family, not a bridge — [WORKER-MODEL](WORKER-MODEL.md) §4.6).
+harness-hook → kian-plugin bridging, cron per-schedule harness selection, ACP, moving the out-of-tree `kian-ext-dsh` onto the shared skeleton, worker-delegated local agents
+(a worker command family, not a bridge — [WORKER-MODEL](WORKER-MODEL.md) §4.6), and local coding
+tasks (a reference-bundle tool, not a bridge — [ADR-129](decisions/ADR-129-local-coding-tasks-worktree-pr-reconcile.md)).
 
 ## 1. Terms and the split of truth
 

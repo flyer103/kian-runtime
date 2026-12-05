@@ -492,7 +492,7 @@ never restarts the server; a kian restart/upgrade requires no worker-side change
 and re-register). The decision record is
 [ADR-021](../design/decisions/ADR-021-runtime-worker-membership.md) (supersedes ADR-020 D5/D6/D7
 only); the worker-domain contract is [WORKER-MODEL](../design/WORKER-MODEL.md); the wire is
-KiandProto (v4 since [ADR-125](../design/decisions/ADR-125-worker-delegated-local-agents.md);
+KiandProto (v5 since [ADR-128](../design/decisions/ADR-128-worker-agent-bounds-progress-resume.md), v4 since [ADR-125](../design/decisions/ADR-125-worker-delegated-local-agents.md);
 [API-CONTRACT](../design/API-CONTRACT.md) §8). **No new event kind, no new HTTP
 surface, no core change; wire v3 added only the optional `register.capabilities` field, with dual
 goldens.** **Amendment (ADR-035)**: binding release and bounded idle reclaim — one ops method
@@ -534,31 +534,39 @@ ops method; one wire bump (v1 → v2) and one additive queue migration (v3 `kind
 | Live deployment | Owner deployment (Vultr + local worker + WeChat) redeployed at v2; the L3 fs round-trip through the WeChat Router path is an owner-run result | landed (owner L3) |
 | Binary/streaming/fs_edit/glob, symlink-proof sandbox | Out of scope (WORKER-MODEL §9) | deferred |
 
-### Worker-delegated local agents (KiandProto v4)
+### Worker-delegated local agents (KiandProto v5)
 
 Scope: a bound worker session drives the **worker's own** coding agents (`codex`, `claude`, `dsh`,
 `hermes`, `kimi`) as ordinary tool calls — `agent_run` (synchronous), `agent_start` (the async
-job pair, with the existing `stop`), and `agent_list` (the declared set). The worker probes its
-machine at startup, declares only the adapters whose `--version` probe succeeded, and runs each
-command with its own full-access launch policy; the server sends a name, a prompt, a working
-directory and a kill bound, never argv or flags. Decision record:
-[ADR-125](../design/decisions/ADR-125-worker-delegated-local-agents.md); semantics:
+job pair, with the existing `stop`), `agent_status` (the job's last progress object, session handle
+and usage), and `agent_list` (the declared set). The worker probes its machine at startup, declares
+only the adapters whose `--version` probe succeeded, and runs each command with its own full-access
+launch policy; the server sends a name, a prompt, a working directory, a kill bound, and optionally
+a resume handle and a queue priority, never argv, flags, environment or model. Decision records:
+[ADR-125](../design/decisions/ADR-125-worker-delegated-local-agents.md) and
+[ADR-128](../design/decisions/ADR-128-worker-agent-bounds-progress-resume.md); semantics:
 [WORKER-MODEL](../design/WORKER-MODEL.md) §4.6/§6/§9; wire:
-[API-CONTRACT](../design/API-CONTRACT.md) §8.1/§8.3/§8.8. **No new event kind, no new HTTP route,
-no new ops method, no core seam change; one wire bump (v3 → v4), one registry column, one
-async-job column.**
+[API-CONTRACT](../design/API-CONTRACT.md) §8.1/§8.3/§8.9. **No new event kind, no new HTTP route,
+no new ops method, no core seam change; two wire bumps (v3 → v4, v4 → v5), one registry column,
+two async-job columns and one queue column.**
 
 | Item | Contents | Status |
 |------|----------|--------|
 | Wire v4 | `register.agents` (optional, ≤8, closed set `codex` / `claude` / `dsh` / `hermes` / `kimi`, `{name,version}`) plus the `agent_command`/`agent_result` frames; `PROTOCOL_VERSION = 4`; v3 frames keep their bytes; dual goldens; upgrade order kian-first with no shim (a v3 worker reads offline with rows parked) | landed |
+| Wire v5 | `agent_command` gains optional `session_id` (≤128 bytes, opaque) and `priority`; `agent_result` gains `session_id`, `partial` and `usage` (every member optional); one new `agent_progress` frame; `PROTOCOL_VERSION = 5`; migrations v9 (`exec_queue.priority`) and v10 (`async_jobs.progress`); dual goldens; a v4 worker reads offline | designed |
 | Worker probe + declaration | `kiand` probes each configured adapter's `--version` once at startup under `agents.probe_timeout_ms` (5 000); only successful probes are declared; an undeclared adapter is refused at call time, never at registration | landed |
 | Worker-side launch policy | The adapter table lives in `kiand` config (`agents.bins`, `agents.disabled`, `agents.timeout_ms` 1 800 000); full-access flags are the worker's (no approval prompt, no sandbox); the wire carries no argv, environment, or model choice | landed |
+| v5 launch knobs | `agents.env_passthrough` (empty inherits everything; non-empty clears and passes `PATH`/`HOME`/`TMPDIR`/`LANG` plus the listed names), `agents.models.<adapter>`, and `agents.max_concurrent.<adapter>` (default 1; the wait is bounded by `timeout_ms`) | designed |
+| Bounds hardening | `MAX_FRAME_BYTES = 8 MiB` on both halves before decode; `dedupe.max_entry_bytes` defaults to 8 MiB so a legal 1 MiB answer survives re-dispatch; startup refuses a cap below the legal answer; progress is capped at 4 KiB and redacted | designed |
 | Queue family | `exec_queue.kind = 'agent'` (no queue migration — TEXT, no CHECK) and `async_jobs.kind` (migration v8, `DEFAULT 'exec'`); agent rows share dispatch, settlement, bounded re-drive, the worker result cache and `queue_timeout` | landed |
+| Queue priority | `agent_start` sets `priority` in `[-100, 100]`; claims order `priority DESC, created_at ASC`; no preemption, lease change or bound escape | designed |
 | Catalog | `endpoint_registry.agents` (migration v7) written by the same declaration upsert as `capabilities`; `list_workers`/`kian workers` serve the live or cached list under `declaration_stale`; static pins declare none and refuse runs | landed |
 | Model surface | `agent_run`/`agent_start`/`agent_list` mounted per worker endpoint; schemas byte-identical whether agents were declared or not (the name is an argument); a sync `timeout_ms` above the wait bound is refused before a row exists | landed |
+| Status and resume surface | `agent_run`/`agent_start` accept an optional `session_id` echoed from a prior result; `agent_status {job_id}` serves status, last progress object, session handle and usage without a wire round trip; schemas still name no agent or model | designed |
 | Honest bounds | `AgentResult{text, exit_code, timed_out, stderr_tail, text_truncated}`: 1 MiB answer truncation, 4 KiB stderr tail, process-group kill at the run's bound, typed `spawn` error on a failed start, no fabricated answer | landed |
-| Not a bridge | No `LoopDriver`, no event mapping, no steer/interrupt of a live run, no agent-session resume; the answer is one tool result on the kian loop's events ([HARNESS-BRIDGE](../design/HARNESS-BRIDGE.md) §0; ADR-049 stands) | landed (boundary) |
-| Progress streaming, live steer/interrupt, resume, approval bridging, model selection, capability routing | Out of scope (WORKER-MODEL §9) | deferred |
+| v5 result honesty | `session_id` present iff the CLI emitted one; `usage` omitted when unobserved (kimi reports none) and never invented as zero; `partial: true` iff a killed run returns the text that had arrived | designed |
+| Not a bridge | No `LoopDriver`, no event mapping, no steer/interrupt of a live run; a resume handle continues a CLI session on the same worker only, never a kian session or a cross-worker migration ([HARNESS-BRIDGE](../design/HARNESS-BRIDGE.md) §0; ADR-049 stands) | landed (boundary) |
+| Live steer/interrupt, approval bridging, cross-worker resume, progress as model-visible context, capability routing, transcript/attachments | Out of scope (WORKER-MODEL §9) | deferred |
 
 ### Thinking-mode reasoning replay (ADR-022)
 
@@ -1281,6 +1289,36 @@ reports whether the commit is in the base branch's history. It writes nothing an
 chain that breaks exits 2 naming the link. The landing shape is a merge commit, because a squash or
 a rebase drops the artifact commit from history
 ([design/SELF-EVOLUTION-MODEL.md](../design/SELF-EVOLUTION-MODEL.md) §18).
+
+### Local coding tasks (designed)
+
+Scope: a worker session can hand an implementation task to a local coding agent on the `kian serve`
+host without turning the run into a job or a bridge. `code_task` creates one isolated git worktree
+and branch from a configured base, runs a declared adapter (ADR-125/ADR-128) with full access inside
+that worktree, stages only the task's intended changes, commits, runs the operator's gate, and either
+returns a bounded diff or pushes one non-forced branch and opens one pull request. The tool never
+merges, never force-pushes, never uses `--admin`, and never chooses the repository, base, remote,
+gate or credential. A receipt under the repository records the task so a later
+`kian code reconcile` can observe the pull request and clean up only after it merged.
+
+Decision records: [ADR-129](../design/decisions/ADR-129-local-coding-tasks-worktree-pr-reconcile.md)
+and, for the implementation boundary, the `kian-ext` decision record on code tasks. The tool and the
+reconciler live in the reference bundle on the serve host; they are not worker commands, job
+actions, harness bridges or self-dev publishes. **No new event kind, HTTP route, ops method or
+KiandProto frame; the kernel only owns the `code:` configuration section.**
+
+| Slice | Contents | Status |
+|-------|----------|--------|
+| S1 identity | `code_task{task, agent?, base?, mode?, paths?}`; `task_id` derived from session and tool call; worktree `<repo>/.agents/worktrees/code-<task_id>`, branch `kian/code/<task_id>`, receipt `<repo>/.agents/code/<task_id>.json`; one advisory lock; `code:` validation | designed |
+| S2 staging | accept exactly one agent commit and a clean worktree, or stage tracked changes with `git add -u` and untracked files only inside `paths` and outside the build/log exclusions; refuse `agent_left_history`, `scope_violation`, `artifact_present`; commit with a bounded message | designed |
+| S3 gate and delivery | run `code.gate` in the worktree with a bounded tail; diff mode caps `git diff --binary` at `code.diff_max_bytes` (2 MiB) and writes a patch; pr mode pushes once and opens one pull request carrying `Kian-Code: <task_id>`; no merge | designed |
+| S4 reconcile | `kian code reconcile [--once] [--json]` observes only; cleanup requires `state: MERGED`, matching head/base, a non-fork head, a clean worktree and a branch tip equal to the receipt commit; a closed or dirty task becomes `needs_operator`; idempotent and lock-serialized | designed |
+| S5 surface | `code:` config (repo, base, remote, gate, target_dir, author, token_env, diff cap, timeouts, concurrency, default agent); the `kian code reconcile` verb; no kernel protocol change | designed |
+
+Non-goals recorded with the design: no merge, auto-merge, force push or admin merge; no server-side
+agent harness or `LoopDriver`; no worker-side code task; no sandbox beyond the agent's own full
+access plus the worktree and gate as review bounds; no change to the self-dev `publish_ok` rule
+([JOB-MODEL](../design/JOB-MODEL.md) §9).
 
 ### Deferred (unchanged)
 | Item | Reason |

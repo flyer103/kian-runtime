@@ -388,7 +388,7 @@ export KIAN_WORKER_TOKEN=...   # unset/blank refuses server startup (fail-closed
 # on the worker machine (reach the listener over an SSH tunnel or Tailscale):
 cargo run -p kiand -- --register-to 127.0.0.1:7400 --endpoint-id mac-mini \
   --description "local macOS dev machine" --workspace-root . \
-  --capability exec --capability fs          # registers over KiandProto v4; capabilities
+  --capability exec --capability fs          # registers over KiandProto v5; capabilities
                                             # and probed agents are cached for list_workers
 kian workers                   # read-only operator view: id, state, capabilities, agents, bound session
 ```
@@ -409,14 +409,17 @@ the supported shape. A worker on the server itself is an ordinary static `endpoi
 dials it, so it needs no token), and the local worker's `--description` is what the Router sees in
 `list_workers` when it picks a machine.
 
-#### Worker-delegated local agents (KiandProto v4)
+#### Worker-delegated local agents (KiandProto v5)
 
 A worker can also run its **own** coding agents: `kiand` probes the adapters installed on its
 machine at startup and declares the ones whose `--version` answered. A bound worker session then
-calls `agent_run` (synchronous), `agent_start` (the async pair, with the existing `stop`) or
-`agent_list`; the wire carries a name, a prompt, a working directory and a kill bound — never argv,
-flags or a model, so launch policy stays on the worker
+calls `agent_run` (synchronous), `agent_start` (the async pair, with the existing `stop`),
+`agent_status` (the latest operational progress of a job) or `agent_list`; the wire carries a
+name, a prompt, a working directory, a kill bound and — since v5 — an optional resume handle and an
+optional queue priority. It never carries argv, flags, environment or a model, so launch policy
+stays on the worker
 ([ADR-125](../design/decisions/ADR-125-worker-delegated-local-agents.md),
+[ADR-128](../design/decisions/ADR-128-worker-agent-bounds-progress-resume.md),
 [WORKER-MODEL.md](../design/WORKER-MODEL.md) §4.6).
 
 ```yaml
@@ -428,6 +431,11 @@ agents:
   bins:
     codex: /opt/homebrew/bin/codex   # override the PATH lookup for one adapter
   disabled: [kimi]                   # skip both the probe and dispatch for one adapter
+  env_passthrough: [ANTHROPIC_API_KEY]  # non-empty = env_clear + PATH/HOME/TMPDIR/LANG + these
+  models:
+    claude: claude-sonnet-4-5        # per-adapter --model / -m
+  max_concurrent:
+    kimi: 1                          # per-adapter dispatch slots (default 1)
   timeout_ms: 1800000                # default run bound (the worker's kill bound)
   probe_timeout_ms: 5000             # bound for one `--version` probe
 ```
@@ -442,9 +450,48 @@ kian workers --json | jq '.workers[] | {id, agents}'
 The closed adapter set is `codex`, `claude`, `dsh`, `hermes`, `kimi`; a declaration is evidence
 of a successful probe, not authority, and an undeclared adapter is refused at call time with a hint
 to read `agent_list` (a static `endpoints:` pin declares none and refuses every run). Each run is
-one ordinary tool result — the worker's answer, its exit code, `timed_out` and at most the last
-4 KiB of stderr; there is no event mapping, no steering a live run and no agent-session resume
-([HARNESS-BRIDGE.md](../design/HARNESS-BRIDGE.md) §0).
+one ordinary tool result — the worker's answer, its exit code, `timed_out`, at most the last 4 KiB
+of stderr, a `session_id` when the CLI reported one, `usage` when it could be observed and
+`partial` when a killed run still produced text. A caller resumes by passing that `session_id`
+back to a later `agent_run`/`agent_start`; the resume is a new command on the **same** worker
+and the same CLI session, never a kian session and never a cross-worker migration. Progress is
+best-effort telemetry read through `agent_status`, never model context; there is no event mapping
+and no steering a live run ([HARNESS-BRIDGE.md](../design/HARNESS-BRIDGE.md) §0).
+
+#### Local coding tasks (`code_task`)
+
+With a `code:` section, the reference bundle mounts `code_task` on every worker session. A task
+creates a disposable worktree from `base`, lets a full-access local adapter edit it, stages only
+the intended changes, runs the gate, and then either returns a diff or pushes one non-forced branch
+and opens one pull request. It never merges, never force-pushes and never uses `--admin`; a human
+or CI still owns the merge.
+
+```yaml
+code:
+  repo: /srv/kian/code/kian-runtime
+  base: main
+  remote: origin
+  gate: cargo test --workspace
+  target_dir: /srv/kian/code/target
+  token_env: GH_TOKEN
+  diff_max_bytes: 2097152
+  timeout_ms: 1800000
+  gate_timeout_ms: 1800000
+  max_concurrent: 1
+  agent: claude
+```
+
+```bash
+# run once from cron (every five minutes is the supported cadence); idempotent
+kian code reconcile --config /srv/kian/kian.yaml --once --json
+```
+
+`code_task {task, agent?, base?, mode?, paths?}` returns either a patch (`mode: "diff"`, capped
+at `diff_max_bytes`) or a receipt with the branch, commit, PR number and URL (`mode: "pr"`, the
+default). `kian code reconcile` observes each receipt: an open PR is left alone, a merged one is
+cleaned up (worktree, local branch, remote branch, then a `--ff-only` pull when the checkout is the
+base and clean), and a closed-unmerged or failed task stays as evidence for the operator. Task
+semantics are [ADR-129](../design/decisions/ADR-129-local-coding-tasks-worktree-pr-reconcile.md).
 
 ## Postgres and multi-replica
 
