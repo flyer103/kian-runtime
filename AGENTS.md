@@ -61,6 +61,12 @@ the WHAT, `design/DESIGN.md` the HOW, `design/decisions/ADR-NNN-*.md` the WHY (a
 - **A sibling-repo relative link passes locally and fails CI.** The workflow checks out this
   repository alone, so `../../kian-ext/...` resolves on a developer machine with the sibling
   checkout and dangles in CI (`docs_map`). Cite the sibling repository by its live HTTPS URL.
+- **A release artifact inherits the build runner's glibc.** `ubuntu-latest` is 24.04
+  (glibc 2.39), so a plain `cargo build` there links binaries that refuse to load on
+  Ubuntu 22.04 (glibc 2.35) — the oldest host the releases promise. The Linux legs of
+  `release.yml` therefore build with `cargo zigbuild --target <triple>.2.35`; keep the
+  pinned glibc at or below the oldest supported host and re-check it whenever a runner
+  image moves.
 - **`docs/` carries no research snapshots.** The design inputs are not vendored here: the design
   is the authority, and an external source is cited by its live URL in prose when a decision needs
   it. Do not reintroduce an archive directory for third-party pages or internal docs.
