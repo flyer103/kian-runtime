@@ -190,7 +190,7 @@ jobs:
           export KIAN_PG_URL="postgres://kian@localhost:5432/kian_ci"
           export NO_PROXY=127.0.0.1,localhost
           for t in "kian-store --test postgres" "kian-exec --test postgres" \
-                   "kian-cli --test postgres_serve" "kian-cli --test postgres_multi_replica"; do
+                   "kian-cli --test postgres_serve" "kian-bin --test postgres_multi_replica"; do
             echo "== cargo test -p $t =="
             # shellcheck disable=SC2086 # $t is a word-split target list by design
             cargo test --locked -p $t -- --test-threads=1 2>&1 | tee /tmp/out.log
