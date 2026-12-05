@@ -406,6 +406,13 @@ then the plugin was loaded into the DSH desktop profile for the panel rows:
   forward. Right after the serve restart the same rows came from the registry cache
   (`declaration_stale: true`) and flipped to `declaration_stale: false` once the workers
   re-registered — the live-vs-cache split in the contract, observed rather than inferred.
+- In a real DSH window the panel status bar showed `2 online` (matching the board), turned to
+  `workers unknown` when the `-L 7433` forward was stopped while the `-R 7421` chat forward stayed
+  up (conversation still rendered, composer usable), and returned to `2 online` once the forward
+  was restored through the LaunchAgent.
+- Across the serve restart the board stayed reachable at every second-scale sample (the restart
+  takes under a second), so no all-offline badge window appeared; the observable difference was
+  the `declaration_stale` flag. A badge that showed `0` there would be a bug, and none was seen.
 
 **Remaining** (tracked in [design/CHANNEL-DSH.md](../design/CHANNEL-DSH.md) §13):
 
@@ -413,9 +420,9 @@ then the plugin was loaded into the DSH desktop profile for the panel rows:
   has not been re-observed in a live window after a reload;
 - SSH-tunnel recovery after macOS sleep;
 - VPS disk-full handling for the spool (WAL durability across `kill -9` is verified);
-- the worker badge itself in a live window (count match, `unknown` with the forward down, and the
-  all-offline window after a serve restart) — the plugin host half must be loaded by a DSH restart
-  first;
+- the badge hover/focus member list (only the collapsed text is proven; macOS accessibility hover
+  is unavailable for this web content) and a live `draining`/`offline` transition (no draining
+  worker was available during the run);
 - panel rendering with thousands of rows and the typed `approve <code>` answer surface;
 - the documented duplicate window if the adapter dies between the spool insert and the receipt.
 

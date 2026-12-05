@@ -713,13 +713,17 @@ when it returned. Test-level evidence:
 
 **Worker badge (S4, ADR-134).** Kernel: L1 row-shape test and status/code mapping tests, plus an L2
 kernel-only serve that answers `404 worker_board_unavailable` while `/healthz` and `/metrics` stay
-served (`cargo test -p kian-cli --lib worker_board`, `--test worker_board`). Deployed: `GET /workers`
-on the VPS returns 200 with the live rows of both members through the Mac `-L 7433` forward;
-immediately after the serve restart the same rows answered from the registry cache
-(`declaration_stale: true`, `state: online` from the fresh heartbeat) and switched to
-`declaration_stale: false` once the workers re-registered, which is the documented live-vs-cache
-split observed rather than inferred. Still unobserved in this slice: the badge rendered in a real
-DSH window, the tunnel-down `unknown` state, and the all-offline window after a restart (§13.11).
+served (`cargo test -p kian-cli --lib worker_board`, `--test worker_board`). Deployed, on a real
+DSH 0.2.2-rc.5 window: the status bar showed `2 online`, matching the board rows of both members;
+stopping the `-L 7433` forward (the remote forward for chat left up) turned the badge to
+`workers unknown` with the conversation still rendering and the composer usable, and restoring the
+forward returned it to `2 online`. The board itself answered 200 through the tunnel at every
+sample of a serve restart (the restart is sub-second); immediately after it the rows were
+`state: online, declaration_stale: true` from the registry cache and flipped to
+`declaration_stale: false` once the workers re-registered — the live-vs-cache split observed
+rather than inferred, and the reason no all-offline window appeared (§13.11). Remaining gaps:
+the hover/focus member list was not exercised (macOS AX hover is unavailable for this web
+content), and no live `draining`/`offline` transition was produced (no draining worker).
 `node --test` in `dsh-kian` covers the proxy and badge helpers (29 tests).
 
 ## 13. UNVERIFIED and what the L3 run closed (must stay visible)
@@ -756,12 +760,15 @@ a reader can separate what was observed from what is still inference.
 10. **Cross-direction cursor exhaustion** — *closed.* The shared-seq cursor rule (§3.2) is covered
     by `a_row_of_the_other_direction_does_not_fake_a_gap` (plus the pruning/gap store tests), and
     the deployed build's journal shows no repeating `cursor gap` audit lines.
-11. **Worker badge rendering and its transitions** — *open.* The kernel board and the plugin proxy
-    are covered at L1/L2 and the deployed board was read through the tunnel, but no badge has been
-    seen in a real DSH window yet, and three states stay inferred: `unknown` while the 7433 forward
-    is down, the all-`offline` window right after a serve restart, and a live
-    `online -> draining -> offline` transition. The DSH app must be restarted to load the plugin host
-    half before the badge can be exercised (§12 worker-badge row).
+11. **Worker badge rendering and its transitions** — *closed 2026-12-05 for the badge rows,* with
+    three stated caveats. Observed live: `2 online` matching the board, `workers unknown` with the
+    `-L 7433` forward down while chat kept working, and the count returning after the forward came
+    back. Not observed: (a) the hover/focus member list — macOS accessibility hover is unavailable
+    for this web content and the check would need a physical pointer, so only the collapsed text
+    is proven; (b) an all-offline window after a serve restart — the restart is sub-second and the
+    registry cache answers `online` with a fresh heartbeat, so the honest states are
+    `declaration_stale: true` then `false`, never a fabricated offline; (c) a live
+    `online -> draining -> offline` transition, because no worker was draining during the run.
 
 ## 14. Delivery slices
 
