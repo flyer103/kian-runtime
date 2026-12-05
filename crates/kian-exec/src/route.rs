@@ -184,6 +184,16 @@ impl RouteTransport {
         }
     }
 
+    /// Send one `agent_cancel` frame down this route (v6, ADR-130).
+    /// Best-effort: a route that lost its connection reports `false`, and
+    /// the run is discarded on the worker side without a cancel.
+    pub async fn cancel_agent(&self, id: CommandId) -> bool {
+        match self {
+            Self::Managed(manager) => manager.cancel_agent(id).await,
+            Self::Registered(registered) => registered.cancel_agent(id).await,
+        }
+    }
+
     /// Route accepted progress frames to `sink` (ADR-128 T2). The managed
     /// path has no agent family, so it accepts the hook and never calls it.
     pub fn set_progress_sink(&self, sink: ProgressSink) {
@@ -507,6 +517,15 @@ impl RegisteredTransport {
     }
 
     /// Dispatch one agent run (v4) and await its correlated result.
+    /// `agent_cancel` (v6, ADR-130): one frame, no correlation slot. The
+    /// worker answers with an ordinary `agent_result` (cancelled flag).
+    pub async fn cancel_agent(&self, id: CommandId) -> bool {
+        self.writer
+            .send(ServerFrame::AgentCancel { id })
+            .await
+            .is_ok()
+    }
+
     pub async fn dispatch_agent_with_id(
         &self,
         id: CommandId,
@@ -580,5 +599,42 @@ impl RegisteredTransport {
             .map_err(|_| ConnectionError::TransportClosed)?;
         drop(permit);
         outcome
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ADR-130: one cancel request writes exactly one `agent_cancel` frame
+    /// and parks no correlation slot (the worker answers with an ordinary
+    /// `agent_result`, which the existing pump already correlates).
+    #[tokio::test]
+    async fn cancel_agent_writes_exactly_one_agent_cancel_frame() {
+        let (frame_tx, mut frame_rx) = mpsc::channel(4);
+        let (_inbound_tx, inbound_rx) = mpsc::channel(1);
+        let transport = RegisteredTransport::new(RegisteredWorker {
+            id: "worker-1".into(),
+            generation: 1,
+            peer_addr: "127.0.0.1:1".parse().unwrap(),
+            version: 6,
+            description: None,
+            capabilities: Vec::new(),
+            agents: Vec::new(),
+            max_concurrent: 1,
+            writer: frame_tx,
+            inbound: inbound_rx,
+        });
+
+        let id = CommandId::nil();
+        assert!(transport.cancel_agent(id).await);
+        match frame_rx.recv().await {
+            Some(ServerFrame::AgentCancel { id: got }) => assert_eq!(got, id),
+            other => panic!("expected agent_cancel, got {other:?}"),
+        }
+        assert!(
+            frame_rx.try_recv().is_err(),
+            "one request must not fan out into two frames"
+        );
     }
 }

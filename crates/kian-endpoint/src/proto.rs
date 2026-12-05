@@ -17,7 +17,7 @@ use kian_core::fs::{FsCommand, FsResult};
 use kian_core::seams::{ExecCommand, ExecResult};
 
 /// Version of the KiandProto wire protocol implemented by this crate.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// Largest accepted frame line. Every legal v5 frame fits; a longer line
 /// is a transport error and closes the connection (ADR-128 T1).
@@ -185,6 +185,11 @@ pub enum ServerFrame {
     /// unknown adapter name is a typed error, never a fallback program.
     #[serde(rename = "agent_command")]
     AgentCommandFrame { id: CommandId, cmd: AgentCommand },
+    /// Stop one in-flight agent run (v6, ADR-130). Idempotent: a cancel for
+    /// an unknown, finished or duplicated id is ignored, and the run's own
+    /// `agent_result` (with `cancelled`) remains the only settlement.
+    #[serde(rename = "agent_cancel")]
+    AgentCancel { id: CommandId },
     /// Liveness probe; the endpoint answers with an immediate heartbeat.
     Ping,
     /// Graceful close.
@@ -544,7 +549,7 @@ mod tests {
                 "endpoint_id": "iphone",
                 "description": "iPhone worker",
                 "token": "t0ken-not-a-secret",
-                "version": 5,
+                "version": 6,
                 "max_concurrent": 1,
                 "capabilities": ["exec", "apple-calendar"]
             })
@@ -574,7 +579,7 @@ mod tests {
                 "type": "register",
                 "endpoint_id": "mac-mini",
                 "token": "t0ken-not-a-secret",
-                "version": 5,
+                "version": 6,
                 "max_concurrent": 2,
                 "agents": [
                     {"name": "codex", "version": "codex-cli 0.166.0"},
@@ -845,6 +850,7 @@ mod tests {
                     ..Default::default()
                 }),
                 partial: false,
+                cancelled: false,
             },
         );
         assert_eq!(
@@ -860,7 +866,8 @@ mod tests {
                     "text_truncated": false,
                     "session_id": "sess-1",
                     "usage": {"input_tokens": 3, "output_tokens": 2},
-                    "partial": false
+                    "partial": false,
+                    "cancelled": false
                 }
             })
         );
@@ -1017,6 +1024,21 @@ mod tests {
         assert_eq!(
             read_frame_with_limit(&mut eof, 4).await.unwrap().as_deref(),
             Some("tail")
+        );
+    }
+
+    /// v6 (ADR-130): one control frame, no reason and no payload.
+    #[test]
+    fn agent_cancel_golden_v6() {
+        let id = CommandId::nil();
+        let frame = ServerFrame::AgentCancel { id };
+        assert_eq!(
+            serde_json::to_value(&frame).unwrap(),
+            json!({"type": "agent_cancel", "id": id})
+        );
+        assert_eq!(
+            serde_json::from_value::<ServerFrame>(serde_json::to_value(&frame).unwrap()).unwrap(),
+            frame
         );
     }
 }

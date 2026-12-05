@@ -739,6 +739,18 @@ impl RemoteExecBackend {
             .await
     }
 
+    /// Ask the worker that runs `endpoint_id` to stop the agent run with
+    /// this command id (v6, ADR-130). Best-effort and never awaited for a
+    /// result: the worker answers with an ordinary `agent_result` whose
+    /// `cancelled` flag says whether the kill landed. Returns false when
+    /// no live route exists — nothing to cancel.
+    pub async fn cancel_agent_command(&self, endpoint_id: &str, command_id: CommandId) -> bool {
+        match self.core.route(endpoint_id) {
+            Some(route) => route.transport.cancel_agent(command_id).await,
+            None => false,
+        }
+    }
+
     /// The shared enqueue → park → correlate path for both command
     /// families. `policy` decides how long the caller waits after the row
     /// stops being `pending` (ADR-030); the enqueue half is identical.

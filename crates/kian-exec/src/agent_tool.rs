@@ -309,23 +309,35 @@ impl RemoteAgentTool {
                 ),
                 Err(e) => (json!({"error": e.to_string()}), true),
             },
-            Err(ExecWaitError::Timeout { row, bound_ms }) => (
-                json!({
-                    "error": "agent run timed out",
-                    "timed_out": true,
-                    "row_state": row.as_str(),
-                    "still_running": row.still_running(),
-                    "row_abandoned": matches!(
-                        row,
-                        ExpiredRow::Pending | ExpiredRow::Abandoned
-                    ),
-                    "wait_bound_ms": bound_ms,
-                    "hint": "this call stopped waiting; a still_running agent keeps executing on \
-                             the worker and its answer is discarded -- use agent_start for long \
-                             work and never poll with sleep",
-                }),
-                true,
-            ),
+            Err(ExecWaitError::Timeout { row, bound_ms }) => {
+                // The call stopped waiting; a run that is still live keeps
+                // its external CLI process burning, so ask the worker to
+                // stop it (v6, ADR-130). The answer is discarded either
+                // way; this only bounds the burn.
+                let cancel_requested = row.still_running()
+                    && self
+                        .backend
+                        .cancel_agent_command(&self.endpoint_id, command_id)
+                        .await;
+                (
+                    json!({
+                        "error": "agent run timed out",
+                        "timed_out": true,
+                        "row_state": row.as_str(),
+                        "still_running": row.still_running(),
+                        "row_abandoned": matches!(
+                            row,
+                            ExpiredRow::Pending | ExpiredRow::Abandoned
+                        ),
+                        "wait_bound_ms": bound_ms,
+                        "cancel_requested": cancel_requested,
+                        "hint": "this call stopped waiting and asked the worker to cancel the run; \
+                                 the answer is discarded -- use agent_start for long work and never \
+                                 poll with sleep",
+                    }),
+                    true,
+                )
+            }
             Err(ExecWaitError::Failure(e)) => (json!({"error": e.to_string()}), true),
         };
         Ok(ToolResult {

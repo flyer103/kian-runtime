@@ -116,6 +116,7 @@ async fn agent_rows_round_trip_the_queue() {
         session_id: None,
         usage: None,
         partial: false,
+        cancelled: false,
     };
     store
         .mark_done(
@@ -584,6 +585,116 @@ async fn agent_run_kill_bound_is_honest() {
         started.elapsed() < Duration::from_secs(20),
         "the kill bound landed before the adapter's own sleep"
     );
+
+    rig.shutdown().await;
+}
+
+/// A fake adapter that reports its own pid in the last prompt argument and
+/// then blocks: the cancel test needs evidence the run really was a live
+/// child process, and that it is gone afterwards.
+fn cancellable_adapter(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = dir.join("fake-cancel");
+    std::fs::write(
+        &path,
+        "#!/bin/sh\ncase \"$1\" in\n  --version) printf 'fake-cancel 1.0.0\\n' ;;\n  *) for a in \"$@\"; do p=\"$a\"; done; printf '%s' \"$$\" > \"$p\"; sleep 45 ;;\nesac\n",
+    )
+    .expect("write cancellable adapter");
+    let mut perms = std::fs::metadata(&path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&path, perms).unwrap();
+    path
+}
+
+/// ADR-130 L2: a dispatched agent run is a real child process on the worker;
+/// the server's cancel frame kills its process group and settles the run as
+/// `cancelled` (not a timeout, not an empty failure), and the answer is
+/// never fabricated.
+#[tokio::test]
+async fn cancelled_agent_run_kills_the_adapter_process() {
+    let dir = std::env::temp_dir().join(format!("kian-agent-bin-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let binary = cancellable_adapter(&dir);
+    let settings = kian_endpoint::AgentSettings {
+        bins: [("hermes".to_string(), binary.display().to_string())]
+            .into_iter()
+            .collect(),
+        disabled: vec![
+            "codex".to_string(),
+            "claude".to_string(),
+            "dsh".to_string(),
+            "kimi".to_string(),
+        ],
+        ..Default::default()
+    };
+    let declarations = kian_endpoint::probe(&settings).await;
+    assert_eq!(declarations.len(), 1);
+    let rig = spawn_rig(settings, declarations).await;
+
+    let pidfile = dir.join("adapter.pid");
+    let id = Uuid::new_v4();
+    let backend = Arc::clone(&rig.backend);
+    let prompt = pidfile.display().to_string();
+    let dispatch = tokio::spawn(async move {
+        backend
+            .tracked_command(
+                id,
+                "agent-box",
+                WorkerCommand::Agent(agent_command(&prompt)),
+                None,
+                WaitPolicy::Caller,
+            )
+            .await
+    });
+
+    let mut pid = String::new();
+    for _ in 0..500 {
+        if let Ok(text) = std::fs::read_to_string(&pidfile)
+            && !text.trim().is_empty()
+        {
+            pid = text.trim().to_string();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!pid.is_empty(), "the adapter started and reported its pid");
+
+    assert!(
+        rig.backend.cancel_agent_command("agent-box", id).await,
+        "the live route carries the cancel"
+    );
+
+    let outcome = tokio::time::timeout(Duration::from_secs(15), dispatch)
+        .await
+        .expect("the cancel settles the run within 15s")
+        .expect("dispatch task")
+        .expect("the run was dispatched");
+    match outcome {
+        CommandOutcome::Agent { result } => {
+            assert!(result.cancelled, "the run reports its own outcome");
+            assert!(!result.timed_out, "cancel is not a timeout");
+            assert!(result.text.is_empty(), "no fabricated answer");
+            assert_eq!(result.exit_code, None);
+            assert!(result.stderr_tail.is_none());
+        }
+        other => panic!("expected an agent outcome, got {other:?}"),
+    }
+
+    let mut dead = false;
+    for _ in 0..500 {
+        let status = std::process::Command::new("/bin/kill")
+            .arg("-0")
+            .arg(&pid)
+            .status()
+            .expect("kill -0 runs");
+        if !status.success() {
+            dead = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(dead, "the adapter process must be gone, pid {pid}");
 
     rig.shutdown().await;
 }

@@ -426,17 +426,19 @@ pub async fn run(
     cmd: &AgentCommand,
     settings: &AgentSettings,
 ) -> Result<AgentResult, ExecError> {
-    run_with_progress(kind, cmd, settings, None).await
+    run_with_progress(kind, cmd, settings, None, None).await
 }
 
-/// [`run`] with a progress sink (ADR-128 T2). Frames are best-effort: the
-/// adapter's answer, its exit status and its usage never depend on a frame
-/// being delivered.
+/// [`run`] with a progress sink (ADR-128 T2) and a cancel signal (v6,
+/// ADR-130). Frames are best-effort: the adapter's answer, its exit status and
+/// its usage never depend on a frame being delivered. A cancel that arrives
+/// first kills the process group and settles the run as `cancelled`.
 pub async fn run_with_progress(
     kind: AgentKind,
     cmd: &AgentCommand,
     settings: &AgentSettings,
     sink: Option<UnboundedSender<ProgressEvent>>,
+    cancel: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> Result<AgentResult, ExecError> {
     if settings.disabled(kind) {
         return Err(ExecError::Spawn(format!(
@@ -492,10 +494,37 @@ pub async fn run_with_progress(
     ));
     let tail = tokio::spawn(read_tail(child.stderr.take(), AGENT_STDERR_TAIL_MAX));
 
-    let waited = tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait()).await;
-    let (status, timed_out) = match waited {
-        Ok(Ok(status)) => (Some(status), false),
-        Ok(Err(error)) => {
+    // A cancel and the kill bound are the same action; only the reason the
+    // run ended differs. `biased` prefers an already-queued cancel so a stop
+    // that races the exit is still reported as `cancelled`.
+    let mut cancel = cancel;
+    let cancel_wait = async {
+        match cancel.as_mut() {
+            Some(rx) => {
+                let _ = rx.await;
+            }
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::pin!(cancel_wait);
+    let waited = tokio::select! {
+        biased;
+        _ = &mut cancel_wait => None,
+        waited = tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait()) => {
+            Some(waited)
+        }
+    };
+    let (status, timed_out, cancelled) = match waited {
+        None => {
+            if let Some(pid) = pid {
+                kill_group(pid);
+            }
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+            (None, false, true)
+        }
+        Some(Ok(Ok(status))) => (Some(status), false, false),
+        Some(Ok(Err(error))) => {
             if let Some(pid) = pid {
                 kill_group(pid);
             }
@@ -505,13 +534,13 @@ pub async fn run_with_progress(
                 kind.as_str()
             )));
         }
-        Err(_) => {
+        Some(Err(_)) => {
             if let Some(pid) = pid {
                 kill_group(pid);
             }
             let _ = child.kill().await;
             let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
-            (None, true)
+            (None, true, false)
         }
     };
 
@@ -543,7 +572,7 @@ pub async fn run_with_progress(
         text = answer;
     }
     let text = text.trim().to_string();
-    let partial = timed_out && !text.is_empty();
+    let partial = (timed_out || cancelled) && !text.is_empty();
     let (text, truncated_at_file) = truncate_text(text);
     let usage = parsed_usage.or_else(|| {
         let path = usage_file.as_deref()?;
@@ -556,9 +585,10 @@ pub async fn run_with_progress(
         Some(report.0)
     });
 
-    let success = status.as_ref().is_some_and(|status| status.success()) && !timed_out;
+    let success =
+        status.as_ref().is_some_and(|status| status.success()) && !timed_out && !cancelled;
     let stderr_text = String::from_utf8_lossy(&tail).into_owned();
-    let stderr_tail = if success {
+    let stderr_tail = if success || cancelled {
         None
     } else {
         let bounded = tail_utf8(&stderr_text, AGENT_STDERR_TAIL_MAX);
@@ -578,6 +608,7 @@ pub async fn run_with_progress(
         session_id,
         usage,
         partial,
+        cancelled,
     })
 }
 

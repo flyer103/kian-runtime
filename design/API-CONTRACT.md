@@ -535,25 +535,26 @@ table). Delivery-id dedupe is downstream, keyed `chan:<channel>:<event_id>` (the
 additionally spans sessions, [ADR-081](decisions/ADR-081-channel-dedupe-across-session-incarnations.md))
 — the webhook route itself does not keep a delivery table.
 
-## 8. KiandProto v5 — BYOM endpoint protocol
+## 8. KiandProto v6 — BYOM endpoint protocol
 
 Transport: TCP, one JSON object per line (UTF-8, no framing header). One bidirectional stream carries
-the whole conversation. Since v1 there are **two dial directions** over the same framing (v5 keeps
+the whole conversation. Since v1 there are **two dial directions** over the same framing (v6 keeps
 both; v2 added the filesystem command pair, [ADR-023](decisions/ADR-023-worker-fs-tools.md), v3 added
 the optional worker capability declaration,
 [ADR-032](decisions/ADR-032-worker-declared-capabilities.md), v4 added the worker-declared local
 agent list and the agent command pair,
-[ADR-125](decisions/ADR-125-worker-delegated-local-agents.md), and v5 adds the agent resume handle,
+[ADR-125](decisions/ADR-125-worker-delegated-local-agents.md), v5 adds the agent resume handle,
 queue priority, incremental progress and usage reporting,
-[ADR-128](decisions/ADR-128-worker-agent-bounds-progress-resume.md)):
+[ADR-128](decisions/ADR-128-worker-agent-bounds-progress-resume.md), and v6 adds the agent cancel
+frame, [ADR-130](decisions/ADR-130-interrupting-a-worker-agent-run.md)):
 
 | Path | Who dials | Handshake | Use |
 |---|---|---|---|
-| **worker-dial** (v5) | the worker (`kiand --register-to`) | worker → `register`; server → `welcome` or `rejected` | dynamic membership ([WORKER-MODEL](WORKER-MODEL.md) §2) |
+| **worker-dial** (v6) | the worker (`kiand --register-to`) | worker → `register`; server → `welcome` or `rejected` | dynamic membership ([WORKER-MODEL](WORKER-MODEL.md) §2) |
 | **server-dial** (legacy) | the server (`kian-exec`), per the `endpoints:` config | endpoint → `hello`; server → `welcome` | static pinned workers |
 
 After a successful handshake both paths carry the same steady-state frames
-(`command`/`result`, `fs_command`/`fs_result`, `agent_command`/`agent_result`,
+(`command`/`result`, `fs_command`/`fs_result`, `agent_command`/`agent_cancel`/`agent_result`,
 `agent_progress`, `ping`/`heartbeat`/`bye`) on that one connection; a worker-dial connection
 *is* the command route for that worker id.
 
@@ -562,11 +563,11 @@ decode on both halves and closes the connection with one audit line, so a legal 
 fits with headroom and an oversized or hostile line cannot grow memory
 ([ADR-128](decisions/ADR-128-worker-agent-bounds-progress-resume.md), T1).
 
-`PROTOCOL_VERSION = 5`, declared independently by both halves (`kian-exec` and `kian-endpoint`) and
+`PROTOCOL_VERSION = 6`, declared independently by both halves (`kian-exec` and `kian-endpoint`) and
 pinned by their own golden tests. A wire change updates both crates' goldens and bumps
 `PROTOCOL_VERSION` in both, in the same commit.
 
-### 8.1 Handshake — worker-dial (register mode, v5)
+### 8.1 Handshake — worker-dial (register mode, v6)
 
 1. The server opens a **private** registration listener (`workers.listen` in `kian.yaml`;
    loopback/RFC1918/CGNAT/IPv6-ULA; a public or wildcard bind refuses startup unless
@@ -616,7 +617,7 @@ time — never authority and never a live guarantee. The server re-sanitizes (tr
 duplicates, over-limit entries and malformed versions) **with one audit line**, and the registration
 still succeeds. `max_concurrent == 0` clamps to 1 with a `warn`.
 
-### 8.2 Handshake — server-dial (legacy static endpoints, `hello` at v5)
+### 8.2 Handshake — server-dial (legacy static endpoints, `hello` at v6)
 
 Unchanged shape: endpoint → `hello {v, endpoint_id, max_concurrent}`; server → `welcome`. The
 `hello`/`welcome` frames name the protocol revision `v`; the `register` frame names it `version` —
@@ -632,6 +633,7 @@ Server → worker/endpoint:
 | `command` | `id` (command UUID), `cmd` (`ExecCommand`) |
 | `fs_command` (v2) | `id` (command UUID), `cmd` (`FsCommand`) |
 | `agent_command` (v4, widened v5) | `id` (command UUID), `cmd` (`AgentCommand`) |
+| `agent_cancel` (v6) | `id` (command UUID); stop that in-flight agent run ([ADR-130](decisions/ADR-130-interrupting-a-worker-agent-run.md)) |
 | `ping` | — |
 | `bye` | — |
 | `rejected` (v2) | `reason`, `detail` (optional; omitted — not `null` — when absent) |
@@ -646,7 +648,7 @@ Endpoint/worker → server:
 | `agent_progress` (v5) | `id` (command UUID), `seq` (strictly increasing per command), `phase` (`start`/`output`/`tool`/`end`), `text` (at most 4 KiB after truncation), `at_ms` |
 | `result` | `id` (command UUID), plus exactly one of `result` (`ExecResult`) or `error` (`CommandError`) |
 | `fs_result` (v2) | `id` (command UUID), plus exactly one of `result` (`FsResult`) or `error` (`CommandError`) |
-| `agent_result` (v4, widened v5) | `id` (command UUID), plus exactly one of `result` (`AgentResult`) or `error` (`CommandError`) |
+| `agent_result` (v4, widened v5/v6) | `id` (command UUID), plus exactly one of `result` (`AgentResult`) or `error` (`CommandError`) |
 | `bye` (v2) | — |
 
 `ExecCommand`: `{"argv":[<string>...],"env":{<string>:<string>},"cwd":<string>|null,"timeout_ms":<u64>|null}`.
@@ -679,14 +681,17 @@ in `[-100, 100]`, omitted at 0; only `agent_start` sets it, it orders the durabl
 never preempts a running command or changes a lease. The frame carries **no** argv, environment,
 model or flag: launch policy is the worker's adapter table.
 
-`AgentResult` (v4, widened at v5):
-`{"text":"<string>","exit_code":<i32>|null,"timed_out":<bool>,"stderr_tail":<string>|null,"text_truncated":<bool>,"partial":<bool>}`, plus the optional `"session_id":<string>` and `"usage":<Usage>` members.
+`AgentResult` (v4, widened at v5 and v6):
+`{"text":"<string>","exit_code":<i32>|null,"timed_out":<bool>,"stderr_tail":<string>|null,"text_truncated":<bool>,"partial":<bool>,"cancelled":<bool>}`, plus the optional `"session_id":<string>` and `"usage":<Usage>` members.
 `text` is the adapter's final answer, truncated at 1 MiB with `text_truncated: true`; `stderr_tail`
 keeps at most the last 4 KiB of the CLI's stderr; `exit_code` is `null` exactly when the process did
 not exit normally (kill bound reached, spawn failed after the frame was accepted). `session_id` is
 the adapter's own resume handle, present iff the CLI emitted one; a resumed run is a new command on
-the same worker, never a session migration. `partial` is true iff the run was killed at its bound and
-`text` is what had arrived; a timed-out run with no text reports `partial: false`. `usage` is omitted
+the same worker, never a session migration. `partial` is true iff the run was killed at its bound or cancelled and
+`text` is what had arrived; a timed-out or cancelled run with no text reports `partial: false`.
+`cancelled` (v6) is true iff an `agent_cancel` frame stopped this run; `exit_code` is then `null`,
+`timed_out` is `false` and `stderr_tail` is omitted — a cancelled run is its own outcome, never a
+failure and never a timeout ([ADR-130](decisions/ADR-130-interrupting-a-worker-agent-run.md)). `usage` is omitted
 when the CLI reports none (kimi), and a null usage is not a zero. A run that failed to spawn answers
 `error{code:"spawn"}` instead of a result.
 
@@ -832,6 +837,25 @@ kian is refused and keeps its bounded backoff. Window consequences:
 - The T1 bounds — `MAX_FRAME_BYTES = 8 MiB` and the raised endpoint result-cache entry cap — are
   local hardening, not wire changes; they ship independently and do not change any frame.
 
+### 8.10 Upgrade v5 → v6 (agent cancel)
+
+**Upgrade order: kian first, workers second.** v6 is additive on the wire: every v5 frame keeps its
+bytes; the additions are the `agent_cancel` server frame and the optional `cancelled` member on
+`AgentResult`, and the handshake revision moves 5 → 6
+([ADR-130](decisions/ADR-130-interrupting-a-worker-agent-run.md)). There is **no compatibility
+shim**: a v5 worker is refused `version_mismatch` and stays offline until upgraded; a v6 worker
+pointed at a v5 kian is refused and keeps its bounded backoff. Window consequences:
+
+- A v5 worker reads offline (typed terminal refusal at the listener) while the v6 kian runs; its
+  parked rows stay parked — no lost work, no cross-worker dispatch.
+- No queue or async-job migration: a cancel changes no row's state machine, and a settled
+  `cancelled` result fits the existing result column. A downgrade to v5 is safe for stored rows
+  (the extra member is ignored by a v5 reader) but must not be used to drive a v6 worker.
+- While a worker is mid-upgrade, a stop settles the row `cancelled` and no frame is delivered; the
+  child then runs to its own kill bound, exactly the pre-v6 behavior the ADR replaces.
+- Cancel is best-effort by contract: a lost frame, a dead route or a worker restart never changes a
+  row's durable outcome — the lease/abandon rules still decide it.
+
 ## 9. Versioning and freeze
 
 ### 9.1 Frozen surface
@@ -842,9 +866,9 @@ kian is refused and keeps its bounded backoff. Window consequences:
 - `/metrics` top-level keys and their meaning (nested fields additive).
 - `/healthz` status (always `200`) and its `ok` field (every other key is additive).
 - Webhook required headers and the status matrix.
-- KiandProto frame `type` values and payload field names within a `PROTOCOL_VERSION`; the v5
-  register (including `capabilities` and `agents`)/rejected/fs/agent/agent_progress frames and the
-  closed five-reason set, pinned by both halves' goldens.
+- KiandProto frame `type` values and payload field names within a `PROTOCOL_VERSION`; the v6
+  register (including `capabilities` and `agents`)/rejected/fs/agent/agent_progress/agent_cancel
+  frames and the closed five-reason set, pinned by both halves' goldens.
 
 ### 9.2 Change classes
 
@@ -864,7 +888,8 @@ kian is refused and keeps its bounded backoff. Window consequences:
   [ADR-032](decisions/ADR-032-worker-declared-capabilities.md), §8.7; the v3 → v4 bump (worker-
   declared local agents) is [ADR-125](decisions/ADR-125-worker-delegated-local-agents.md), §8.8;
   the v4 → v5 bump (agent priority, progress, resume and usage) is
-  [ADR-128](decisions/ADR-128-worker-agent-bounds-progress-resume.md), §8.9.
+  [ADR-128](decisions/ADR-128-worker-agent-bounds-progress-resume.md), §8.9; the v5 → v6 bump
+  (agent cancel) is [ADR-130](decisions/ADR-130-interrupting-a-worker-agent-run.md), §8.10.
 
 ### 9.3 Version numbers
 

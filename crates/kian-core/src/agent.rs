@@ -171,6 +171,11 @@ pub struct AgentResult {
     /// output that had arrived.
     #[serde(default)]
     pub partial: bool,
+    /// True iff the server asked the worker to stop this run (v6, ADR-130)
+    /// and the worker killed it. A cancelled run is its own outcome: it is
+    /// neither a failure nor a timeout, and `exit_code` is None.
+    #[serde(default)]
+    pub cancelled: bool,
 }
 
 /// Token accounting one adapter reported. Every field is optional: an
@@ -463,6 +468,7 @@ mod tests {
             session_id: None,
             usage: None,
             partial: false,
+            cancelled: false,
         };
         assert_eq!(
             serde_json::to_value(&result).unwrap(),
@@ -472,8 +478,21 @@ mod tests {
                 "timed_out": false,
                 "stderr_tail": null,
                 "text_truncated": false,
-                "partial": false
+                "partial": false,
+                "cancelled": false
             })
         );
+
+        let cancelled = AgentResult {
+            cancelled: true,
+            ..result
+        };
+        assert_eq!(
+            serde_json::to_value(&cancelled).unwrap()["cancelled"],
+            serde_json::json!(true)
+        );
+        let absent: AgentResult =
+            serde_json::from_value(serde_json::json!({"text": "x", "timed_out": false})).unwrap();
+        assert!(!absent.cancelled, "a v5 result defaults to not cancelled");
     }
 }

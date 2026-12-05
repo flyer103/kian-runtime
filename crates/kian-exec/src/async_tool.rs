@@ -237,6 +237,15 @@ impl AsyncJobs {
                 redactions: Vec::new(),
             });
         }
+        // A dispatched agent run also gets the wire cancel (v6, ADR-130):
+        // the row is already settled, so this only bounds how long the
+        // external CLI keeps burning; its answer is discarded either way.
+        let cancel_requested = row.status == AsyncJobStatus::Inflight
+            && matches!(row.cmd, WorkerCommand::Agent(_))
+            && self
+                .backend
+                .cancel_agent_command(&self.endpoint_id, job_id)
+                .await;
         // Wake the observer so the cancelled completion lands now
         // (the row is the truth; the notifier is just latency).
         if let Some(notify) = self
@@ -253,6 +262,7 @@ impl AsyncJobs {
             output: json!({
                 "status": "cancelled",
                 "job_id": job_id.to_string(),
+                "cancel_requested": cancel_requested,
             }),
             is_error: false,
             redactions: Vec::new(),
@@ -362,6 +372,7 @@ impl AsyncJobs {
             self.finish(job_id);
             return;
         }
+        let is_agent = matches!(row.cmd, WorkerCommand::Agent(_));
         let command = row.cmd.clone();
         let tool_call_ref = row.tool_call_ref.clone();
         let endpoint_id = self.endpoint_id.clone();
@@ -384,7 +395,14 @@ impl AsyncJobs {
                     // kill bound and stopped answering (execution wait). The
                     // second case leaves the queue row live and re-driveable,
                     // so only the watch ends.
-                    Err(ExecWaitError::Timeout { row, bound_ms }) => (
+                    Err(ExecWaitError::Timeout { row, bound_ms }) => {
+                        // A silent agent run that outlived its own kill
+                        // bound is still a live external process: ask the
+                        // worker to stop it (v6, ADR-130). Best-effort.
+                        let cancel_requested = is_agent
+                            && matches!(row, ExpiredRow::Inflight)
+                            && backend.cancel_agent_command(&endpoint_id, job_id).await;
+                        (
                         AsyncJobStatus::Abandoned,
                         json!({
                             "error": match row {
@@ -398,8 +416,10 @@ impl AsyncJobs {
                             "still_running": row.still_running(),
                             "row_abandoned": !row.still_running(),
                             "wait_bound_ms": bound_ms,
+                            "cancel_requested": cancel_requested,
                         }),
-                    ),
+                        )
+                    }
                     Err(ExecWaitError::Failure(e)) => {
                         (AsyncJobStatus::Done, json!({"error": e.to_string()}))
                     }

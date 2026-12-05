@@ -388,7 +388,7 @@ export KIAN_WORKER_TOKEN=...   # unset/blank refuses server startup (fail-closed
 # on the worker machine (reach the listener over an SSH tunnel or Tailscale):
 cargo run -p kiand -- --register-to 127.0.0.1:7400 --endpoint-id mac-mini \
   --description "local macOS dev machine" --workspace-root . \
-  --capability exec --capability fs          # registers over KiandProto v5; capabilities
+  --capability exec --capability fs          # registers over KiandProto v6; capabilities
                                             # and probed agents are cached for list_workers
 kian workers                   # read-only operator view: id, state, capabilities, agents, bound session
 ```
@@ -409,7 +409,7 @@ the supported shape. A worker on the server itself is an ordinary static `endpoi
 dials it, so it needs no token), and the local worker's `--description` is what the Router sees in
 `list_workers` when it picks a machine.
 
-#### Worker-delegated local agents (KiandProto v5)
+#### Worker-delegated local agents (KiandProto v6)
 
 A worker can also run its **own** coding agents: `kiand` probes the adapters installed on its
 machine at startup and declares the ones whose `--version` answered. A bound worker session then
