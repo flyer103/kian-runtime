@@ -7,7 +7,9 @@
 # docs map — link targets and the crate map stay checked.
 #
 # The `postgres` job is the only one that needs a live database; it runs on
-# PRs and on the weekly schedule, and only when the diff can touch a backend.
+# PRs, on the weekly schedule and on a manual dispatch, and only when the diff
+# can touch a backend. Dispatch it with `gh workflow run gates.yml --ref main`
+# to exercise the backend suites on main without waiting for the schedule.
 #
 # Test parallelism note: the whole workspace suite (unit tests plus the
 # process-spawning e2e suites in kian-cli, kiand and friends) runs in this
@@ -20,6 +22,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Manual run: a dispatch has no diff to classify, so `scope` reports a code
+  # change and the full sweep plus the postgres suites run on the chosen ref.
+  workflow_dispatch:
   schedule:
     # weekly postgres backend coverage (Mondays 02:00 Asia/Shanghai)
     - cron: "0 18 * * 1"
@@ -145,11 +150,13 @@ jobs:
   # so the gated suites (kian-store, kian-exec, kian-cli postgres_serve
   # and the multi-replica e2e) actually run. PRs exercise a backend
   # change before merge; the weekly schedule catches drift on main
-  # without paying the database setup on every push.
+  # without paying the database setup on every push; a manual dispatch
+  # runs the same suites on demand.
   postgres:
     needs: scope
     if: >-
-      (github.event_name == 'pull_request' || github.event_name == 'schedule')
+      (github.event_name == 'pull_request' || github.event_name == 'schedule'
+      || github.event_name == 'workflow_dispatch')
       && needs.scope.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
