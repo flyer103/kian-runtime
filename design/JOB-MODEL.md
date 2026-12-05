@@ -428,7 +428,7 @@ Rules, in order of authority:
    job path does not need one; a job run always does, but the plan may be resolved from a declaration
    and need not be written by the caller.
 10. Config, inline and Router plans use one admission primitive. It performs closed decoding, default
-    filling, validation V1–V38, secret scanning, canonicalization, digesting, identity derivation,
+    filling, validation V1–V39, secret scanning, canonicalization, digesting, identity derivation,
     conflict checking, row construction, inbox admission and advisory wake. A refusal precedes every
     side effect. Repeating the same `(job, slot, plan bytes, provenance)` deduplicates; a different
     frozen identity is `run_identity_conflict` ([ADR-090](decisions/ADR-090-inline-and-router-authored-plan-admission.md)).
@@ -848,6 +848,7 @@ limits is the whole job's budget and defaults; it is not a plan node:
 | deadline_ms | 1800000 | Wall-clock budget for the entire run, measured from the run input's ts. | §8.8 |
 | max_parallel | 1 | Work-slot ceiling for one run, accepted in 1..=32; only read agent attempts may overlap. | §8.2 |
 | prefer | [] | Job-wide default for every step's prefer list. A step's own list wins outright. | §9.3 |
+| prefer_capabilities | [] | Job-wide default for every step's capability preference. A step's own list wins outright; an empty step list inherits this one. | §9.3 |
 | accept_unverified | [] | Producer steps whose unverified outcome still satisfies a dependent. The run outcome becomes unverified, never succeeded. | §8.1 |
 | defer_budget_ms | 300000 | How long a step may wait for a capable but busy worker before failing no_candidate, or for an unsettled cross-run dependency before settling dependency_failed. | §9.4 |
 | inline_max_bytes | 65536 | Largest artifact a step may inline into an agent consumer's task message. Larger artifacts may feed a deliver step by reference, but not an agent input. | §12.4 |
@@ -881,6 +882,7 @@ to a plan.
 | pin | string | absent | Exact worker id. When present, requires must be a subset of that worker's declared capabilities at dispatch (V6). Named pin to match the existing exec_worker verb. |
 | allow_offline | bool | false | Admit an Offline worker as the last-ranked candidate. Default false: a step cannot progress without tools, so dispatching to an offline worker is a guaranteed timeout. |
 | prefer | string[] | the job's limits.prefer, else [] | Worker ids this step would rather run on, in order; a soft tie-break inside the deterministic sort key. Absent or unrecognized ids rank nothing and never fail a load. Distinct from pin, a hard constraint. |
+| prefer_capabilities | string[] | the job's limits.prefer_capabilities, else [] | Capability names whose declaring worker this step would rather run on, in order; a second soft tie-break that ranks after prefer. At most 16 names, each a capability name, unique in one list (V39). An undeclared name ranks nothing and never fails a load: this is a preference, never an eligibility filter. |
 | depends_on | string[] | [] | Step ids that must reach a success outcome first (§8.1). |
 | depends_on_runs | run-ref[] | [] | Exact `{job, slot, step, accept_unverified?}` cross-run gates. The target run id is `job@slot`; omitted when empty (§8.1). |
 | inputs | ref[] | [] | {step, name} artifact references; the producer's produces.name must exist (V5) and the producer must be a dependency (V29). |
@@ -957,7 +959,7 @@ validated lazily except where stated. Unknown fields are refused on every struct
 | V13 | Every trigger's job exists. A cron trigger uses catch_up skip or latest and overlap skip. A parent or event trigger disables every cron-only field rather than ignoring it. | unknown job / invalid trigger policy |
 | V14 | Every step is reachable from a root; no orphan subgraph. | unreachable step |
 | V15 | A lowered cron trigger uses overlap: skip and max_concurrent 1. A job may have additional parent/event triggers; their occurrence identity keeps those runs distinct. | duplicate trigger / unsupported overlap policy |
-| V16 | deliver steps: channel, target and content present; content exactly one of {text} or {from_artifact}; no requires/pin/prefer/allow_offline/produces/output_schema; channel known to the channel registry at load; target shape valid for that channel; when the deployment exposes the channel adapter's media capability, the plan is refused at load if that adapter cannot accept the selected artifact media, otherwise the conductor refuses the delivery before any intent or send with `delivery_media_unsupported` (§8.4); effect is write; idempotent false; retries at most 5. | unknown channel / invalid target / unsupported delivery media / invalid deliver step |
+| V16 | deliver steps: channel, target and content present; content exactly one of {text} or {from_artifact}; no requires/pin/prefer/prefer_capabilities/allow_offline/produces/output_schema; channel known to the channel registry at load; target shape valid for that channel; when the deployment exposes the channel adapter's media capability, the plan is refused at load if that adapter cannot accept the selected artifact media, otherwise the conductor refuses the delivery before any intent or send with `delivery_media_unsupported` (§8.4); effect is write; idempotent false; retries at most 5. | unknown channel / invalid target / unsupported delivery media / invalid deliver step |
 | V17 | output_schema is a JSON object of at most 8 KiB canonical JSON, accepted exactly by the roster validator's closed keyword and type vocabulary. Unknown keywords, malformed values, non-object schemas and values outside the subset are refused. | invalid output_schema |
 | V18 | Prompts and schema strings contain no literal matching the secret redactor's patterns. | prompt contains a secret-shaped literal |
 | V19 | A job with no trigger is valid (manual-only); recorded, not an error. | — |
@@ -980,6 +982,7 @@ validated lazily except where stated. Unknown fields are refused on every struct
 | V36 | A binary produces declares exactly `selector: {tool, artifact_name}`, `selector.artifact_name` equals `produces.name`, and no text produces declares selector. Binary artifacts may feed only deliver steps in this phase; the selected channel adapter must declare the media class, refused at load when the deployment exposes adapter capability and otherwise by the conductor before any intent or send with `delivery_media_unsupported`. | invalid binary artifact |
 | V37 | Parent triggers have a declared source job and a non-empty, duplicate-free outcome subset; event triggers have exactly one `channel` or `session` source with the closed matcher/kind shape; every trigger id is unique across schedules and jobs; a disabled trigger is validated but observes nothing. Source-parent self-reference, the reserved `alert.` prefix and every declared parent-job cycle are refused. | invalid parent/event trigger / trigger cycle |
 | V38 | Every depends_on_runs entry names exactly one `(job, slot, step)` with a non-empty exact slot and no selector or unknown field; duplicates on one step, self-job references and cycles in the declared job graph are refused. A target job absent from current config is allowed because its exact historical run may exist. `accept_unverified` defaults to false. | invalid run dependency / dependency cycle |
+| V39 | prefer_capabilities holds at most 16 names, each a capability name, unique within one list. An undeclared name is not an error: placement ranks it nothing. | invalid capability preference |
 
 V21 deserves its own sentence: a plan that cannot produce evidence is not a plan, it is a prompt
 with extra steps. Evidence is the reason. The single exception is an explicit, named acceptance of
@@ -1375,12 +1378,18 @@ timeout and from a run deadline.
 ### 9.3 The order
 
 ~~~text
-sort key := ( state_rank, tried_rank, declared_rank, id )
-state_rank    := Online=0, Draining=1, Offline=2, Unknown=3
-tried_rank    := never tried=0, tried=1
-declared_rank := index in the step's prefer, else the job limits.prefer, else usize::MAX
-id            := byte order, only to make the order total
+sort key := ( state_rank, tried_rank, declared_rank, capability_rank, id )
+state_rank     := Online=0, Draining=1, Offline=2, Unknown=3
+tried_rank     := never tried=0, tried=1
+declared_rank  := index in the step's prefer, else the job limits.prefer, else usize::MAX
+capability_rank:= earliest index in the step's prefer_capabilities, else the job
+                  limits.prefer_capabilities, that this worker declares, else usize::MAX
+id             := byte order, only to make the order total
 ~~~
+
+capability_rank is a preference over declarations, not a filter: a worker that declares none of the
+names is still a candidate, and a name no worker declares ranks everyone equally, so a typo costs a
+preference and never a run ([ADR-131](decisions/ADR-131-capability-aware-placement-preference.md)).
 
 "Most recent success" is deliberately not in the key. It would make placement depend on hidden
 global history, make two runs of the same config non-diffable, and starve a worker that had one bad
@@ -2315,7 +2324,7 @@ state -> behavior pair.
 | Level | Test | Acceptance |
 |---|---|---|
 | L1 | plan canonicalization and digest | two key orders produce one digest; defaults are in the digest; a changed default changes it |
-| L1 | validation V1-V38 | each rule refuses the whole config or alternate plan admission with a path-qualified reason; V23 refuses an agent input over the inline cap or any binary agent input; V24-V26 refuse oversized plans; V30 refuses a policy whose phase is not implemented; V31 refuses a colliding or malformed alert; V32-V33 refuse invalid publish shapes; V34 enforces structured-output checks; V35 enforces alternate-plan shape; V36 enforces binary selectors; V37 enforces trigger source shapes and cycles; V38 enforces exact run references and cycles |
+| L1 | validation V1-V39 | each rule refuses the whole config or alternate plan admission with a path-qualified reason; V23 refuses an agent input over the inline cap or any binary agent input; V24-V26 refuse oversized plans; V30 refuses a policy whose phase is not implemented; V31 refuses a colliding or malformed alert; V32-V33 refuse invalid publish shapes; V34 enforces structured-output checks; V35 enforces alternate-plan shape; V36 enforces binary selectors; V37 enforces trigger source shapes and cycles; V38 enforces exact run references and cycles; V39 bounds and validates capability preferences |
 | L1 | step and run lattices | every settled combination maps to exactly one outcome; interrupted never becomes succeeded; unverified is never succeeded |
 | L1 | structured output | schema vocabulary and 8 KiB canonically-sized bound match the roster; one valid JSON value passes; empty, multi-value and schema-miss fail invalid_output; the valid artifact bytes preserve the child's whitespace, key order, escaping and number spelling |
 | L1 | effects and resume | an unknown write creates a needs_operator hold with no run verdict; the first eligible assumption authorizes one continuation; duplicate or divergent assumptions converge or refuse; a second unknown effect settles failed effect_unknown |

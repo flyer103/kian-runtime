@@ -131,6 +131,12 @@ pub struct JobLimits {
     /// Soft worker preference inherited by steps that declare none (§9.3).
     #[serde(default)]
     pub prefer: Vec<String>,
+    /// Soft capability preference inherited by steps that declare none
+    /// (ADR-131): an ordered capability list a worker would rather declare.
+    /// Omitted from the frozen bytes when empty, so plans written before the
+    /// key existed keep their digest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prefer_capabilities: Vec<String>,
     /// Steps whose `unverified` outcome counts as success for readiness
     /// (§8.1). The run's own outcome stays `unverified`.
     #[serde(default)]
@@ -183,6 +189,7 @@ impl Default for JobLimits {
             deadline_ms: DEFAULT_DEADLINE_MS,
             max_parallel: DEFAULT_MAX_PARALLEL,
             prefer: Vec::new(),
+            prefer_capabilities: Vec::new(),
             accept_unverified: Vec::new(),
             defer_budget_ms: DEFAULT_DEFER_BUDGET_MS,
             inline_max_bytes: DEFAULT_INLINE_MAX_BYTES,
@@ -239,6 +246,11 @@ pub struct StepPlan {
     /// Soft worker preference for *this* step (§9.3).
     #[serde(default)]
     pub prefer: Vec<String>,
+    /// Soft capability preference for *this* step (ADR-131): the worker's
+    /// declared capabilities rank it; it is never a filter. Omitted when
+    /// empty to keep older frozen bytes stable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prefer_capabilities: Vec<String>,
     /// Steps that must reach a success outcome first (§8.1).
     #[serde(default)]
     pub depends_on: Vec<String>,
@@ -309,6 +321,8 @@ struct StepPlanWire {
     #[serde(default)]
     prefer: Vec<String>,
     #[serde(default)]
+    prefer_capabilities: Vec<String>,
+    #[serde(default)]
     depends_on: Vec<String>,
     #[serde(default)]
     depends_on_runs: Vec<RunDependency>,
@@ -376,6 +390,7 @@ impl<'de> Deserialize<'de> for StepPlan {
             pin: wire.pin,
             allow_offline: wire.allow_offline,
             prefer: wire.prefer,
+            prefer_capabilities: wire.prefer_capabilities,
             depends_on: wire.depends_on,
             depends_on_runs: wire.depends_on_runs,
             inputs: wire.inputs,
@@ -1156,6 +1171,11 @@ fn validate_limits(plan: &JobPlan, out: &mut Vec<PlanViolation>) {
             ));
         }
     }
+    validate_prefer_capabilities(
+        "limits.prefer_capabilities",
+        &limits.prefer_capabilities,
+        out,
+    );
     if limits.max_parallel == 0 || limits.max_parallel > MAX_PARALLEL {
         out.push(violation(
             "V10",
@@ -1572,6 +1592,12 @@ fn validate_step(plan: &JobPlan, index: usize, step: &StepPlan, out: &mut Vec<Pl
         }
     }
 
+    validate_prefer_capabilities(
+        &format!("{path}.prefer_capabilities"),
+        &step.prefer_capabilities,
+        out,
+    );
+
     if step.optional && step.on_failure != OnFailure::Continue {
         out.push(violation(
             "V28",
@@ -1849,11 +1875,15 @@ fn validate_deliver(path: &str, plan: &JobPlan, step: &StepPlan, out: &mut Vec<P
             "a deliver step has no prompt",
         ));
     }
-    if !step.requires.is_empty() || step.pin.is_some() || step.retries > 0 {
+    if !step.requires.is_empty()
+        || step.pin.is_some()
+        || step.retries > 0
+        || !step.prefer_capabilities.is_empty()
+    {
         out.push(violation(
             "V16",
             path,
-            "a deliver step declares no requires, pin or retries: it is never placed",
+            "a deliver step declares no requires, pin, retries or capability preference: it is never placed",
         ));
     }
     if step.output_schema.is_some() {
@@ -1889,6 +1919,36 @@ fn validate_deliver(path: &str, plan: &JobPlan, step: &StepPlan, out: &mut Vec<P
                     ));
                 }
             }
+        }
+    }
+}
+
+fn validate_prefer_capabilities(path: &str, capabilities: &[String], out: &mut Vec<PlanViolation>) {
+    if capabilities.len() > MAX_CAPABILITIES {
+        out.push(violation(
+            "V39",
+            path,
+            format!(
+                "at most {MAX_CAPABILITIES} preferred capabilities, found {}",
+                capabilities.len()
+            ),
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for (at, capability) in capabilities.iter().enumerate() {
+        if !valid_capability_name(capability) {
+            out.push(violation(
+                "V39",
+                format!("{path}[{at}]"),
+                format!("invalid capability name {capability:?}"),
+            ));
+        }
+        if !seen.insert(capability.as_str()) {
+            out.push(violation(
+                "V39",
+                format!("{path}[{at}]"),
+                format!("duplicate preferred capability {capability:?}"),
+            ));
         }
     }
 }
@@ -2969,6 +3029,88 @@ mod tests {
             "steps": [{"id": "fetch", "prompt": "a", "prefer": ["mac", "mac"]}]
         }));
         assert!(rules(&duplicate_step).contains(&"V22"));
+    }
+
+    #[test]
+    fn v39_validates_preferred_capabilities() {
+        for bad in [
+            json!([""]),
+            json!(["GPU"]),
+            json!(["gpu a100"]),
+            json!(["gpu", "gpu"]),
+        ] {
+            let step_level = plan(json!({
+                "id": "digest",
+                "steps": [{"id": "fetch", "prompt": "a", "prefer_capabilities": bad}]
+            }));
+            assert!(rules(&step_level).contains(&"V39"), "{bad}");
+            let limits_level = plan(json!({
+                "id": "digest",
+                "limits": {"prefer_capabilities": bad},
+                "steps": [{"id": "fetch", "prompt": "a"}]
+            }));
+            assert!(rules(&limits_level).contains(&"V39"), "{bad}");
+        }
+
+        let too_many: Vec<String> = (0..MAX_CAPABILITIES + 1)
+            .map(|at| format!("cap.{at}"))
+            .collect();
+        let over = plan(json!({
+            "id": "digest",
+            "limits": {"prefer_capabilities": too_many},
+            "steps": [{"id": "fetch", "prompt": "a"}]
+        }));
+        assert!(rules(&over).contains(&"V39"));
+
+        let valid = plan(json!({
+            "id": "digest",
+            "limits": {"prefer_capabilities": ["gpu.a100"]},
+            "steps": [{"id": "fetch", "prompt": "a",
+                       "prefer_capabilities": ["apple.silicon", "net.unrestricted"]}]
+        }));
+        assert!(
+            validate_plan(&valid).is_empty(),
+            "{:?}",
+            validate_plan(&valid)
+        );
+    }
+
+    #[test]
+    fn a_preferred_capability_is_new_frozen_bytes_only_when_declared() {
+        let plain = plan(json!({
+            "id": "digest",
+            "steps": [{"id": "fetch", "prompt": "gather",
+                       "verify": [{"check": "final_message_present"}]}]
+        }));
+        let canonical = canonical_json(&plain.frozen_json());
+        assert!(!canonical.contains("prefer_capabilities"));
+
+        let preferred = plan(json!({
+            "id": "digest",
+            "limits": {"prefer_capabilities": ["gpu.a100"]},
+            "steps": [{"id": "fetch", "prompt": "gather",
+                       "prefer_capabilities": ["apple.silicon"],
+                       "verify": [{"check": "final_message_present"}]}]
+        }));
+        assert!(validate_plan(&preferred).is_empty());
+        let frozen = preferred.frozen_json();
+        assert_eq!(frozen["limits"]["prefer_capabilities"], json!(["gpu.a100"]));
+        assert_eq!(
+            frozen["steps"][0]["prefer_capabilities"],
+            json!(["apple.silicon"])
+        );
+        assert!(canonical_json(&frozen).contains("prefer_capabilities"));
+    }
+
+    #[test]
+    fn a_deliver_step_cannot_prefer_capabilities() {
+        let deliver = plan(json!({
+            "id": "digest",
+            "steps": [{"id": "send", "action": "deliver", "channel": "imessage",
+                       "target": {"handle": "+1"}, "content": {"text": "done"},
+                       "prefer_capabilities": ["gpu.a100"]}]
+        }));
+        assert!(rules(&deliver).contains(&"V16"));
     }
 
     #[test]

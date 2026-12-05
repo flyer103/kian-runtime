@@ -26,7 +26,7 @@ pub mod proto;
 pub mod register;
 pub mod tcp;
 
-pub use agent::{AgentSettings, DEFAULT_PROBE_TIMEOUT_MS, probe, run as run_agent};
+pub use agent::{AgentSettings, DEFAULT_PROBE_TIMEOUT_MS, RunPolicy, probe, run as run_agent};
 pub use dedupe::{CacheOptions, Claim, OwnerGuard, ResultCache};
 pub use endpoint::{Endpoint, EndpointError, HeartbeatInfo, HeartbeatTap, ServerPeer};
 pub use executor::LocalExecutor;

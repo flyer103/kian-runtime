@@ -294,8 +294,14 @@ impl RemoteAgentTool {
             .await
         {
             Ok(outcome) => match outcome.to_agent() {
-                Ok(result) => (
-                    json!({
+                Ok(result) => {
+                    let refused = result.refused.as_ref().map(|r| {
+                        json!({
+                            "code": r.code,
+                            "message": r.message,
+                        })
+                    });
+                    let mut value = json!({
                         "text": result.text,
                         "exit_code": result.exit_code,
                         "timed_out": result.timed_out,
@@ -304,28 +310,54 @@ impl RemoteAgentTool {
                         "partial": result.partial,
                         "session_id": result.session_id,
                         "usage": result.usage,
-                    }),
-                    result.timed_out || result.exit_code != Some(0),
-                ),
+                    });
+                    // v7 (ADR-132): a refusal is a settlement, not an adapter
+                    // failure. Surface the typed reason and say that a retry
+                    // on this worker cannot succeed.
+                    if let Some(refused) = refused.clone() {
+                        value["refused"] = refused;
+                        value["hint"] = json!(
+                            "this worker's agents.policy declined the run; a retry on the same \
+                             worker is refused identically -- change the request or the worker \
+                             configuration, never retry with sleep"
+                        );
+                    }
+                    (
+                        value,
+                        result.refused.is_some() || result.timed_out || result.exit_code != Some(0),
+                    )
+                }
                 Err(e) => (json!({"error": e.to_string()}), true),
             },
-            Err(ExecWaitError::Timeout { row, bound_ms }) => (
-                json!({
-                    "error": "agent run timed out",
-                    "timed_out": true,
-                    "row_state": row.as_str(),
-                    "still_running": row.still_running(),
-                    "row_abandoned": matches!(
-                        row,
-                        ExpiredRow::Pending | ExpiredRow::Abandoned
-                    ),
-                    "wait_bound_ms": bound_ms,
-                    "hint": "this call stopped waiting; a still_running agent keeps executing on \
-                             the worker and its answer is discarded -- use agent_start for long \
-                             work and never poll with sleep",
-                }),
-                true,
-            ),
+            Err(ExecWaitError::Timeout { row, bound_ms }) => {
+                // The call stopped waiting; a run that is still live keeps
+                // its external CLI process burning, so ask the worker to
+                // stop it (v6, ADR-130). The answer is discarded either
+                // way; this only bounds the burn.
+                let cancel_requested = row.still_running()
+                    && self
+                        .backend
+                        .cancel_agent_command(&self.endpoint_id, command_id)
+                        .await;
+                (
+                    json!({
+                        "error": "agent run timed out",
+                        "timed_out": true,
+                        "row_state": row.as_str(),
+                        "still_running": row.still_running(),
+                        "row_abandoned": matches!(
+                            row,
+                            ExpiredRow::Pending | ExpiredRow::Abandoned
+                        ),
+                        "wait_bound_ms": bound_ms,
+                        "cancel_requested": cancel_requested,
+                        "hint": "this call stopped waiting and asked the worker to cancel the run; \
+                                 the answer is discarded -- use agent_start for long work and never \
+                                 poll with sleep",
+                    }),
+                    true,
+                )
+            }
             Err(ExecWaitError::Failure(e)) => (json!({"error": e.to_string()}), true),
         };
         Ok(ToolResult {

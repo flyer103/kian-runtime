@@ -402,6 +402,21 @@ impl ConnectionManager {
         }
     }
 
+    /// Send one `agent_cancel` frame for an in-flight agent run (v6,
+    /// ADR-130). Best-effort by design: the caller has already settled its
+    /// own row, so a closed or absent connection is not an error — the
+    /// worker keeps the run, and its answer is discarded.
+    pub async fn cancel_agent(&self, id: CommandId) -> bool {
+        let Ok(handle) = self.live_conn().await else {
+            return false;
+        };
+        handle
+            .writer
+            .send(ServerFrame::AgentCancel { id })
+            .await
+            .is_ok()
+    }
+
     /// Park the correlation slot, write one frame, await its correlated
     /// reply (or the transport's honest failure).
     async fn dispatch_frame(

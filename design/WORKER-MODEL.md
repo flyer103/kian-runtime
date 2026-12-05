@@ -223,7 +223,8 @@ A remote wait expiry reports what it observed:
 
 An asynchronous job observer settles its job row rather than a tool result. A dispatch-phase expiry
 settles the job row `abandoned`. An execution-phase expiry also settles it `abandoned` while leaving
-the live queue row untouched. `stop` remains the command's explicit escape hatch.
+the live queue row untouched. `stop` remains the command's explicit escape hatch, and for a live agent
+run it also sends `agent_cancel` (§4.6) so the caller's give-up stops paying for the run.
 
 ### 4.5 Budget stop and caller attachment
 
@@ -252,16 +253,35 @@ configured model, an environment passthrough and a per-adapter concurrency limit
 is refused before any process starts. Launch policy is deployment configuration because "run this
 agent with all of its permissions" is a property of the machine, not of the caller.
 
+An optional static run policy narrows that table before anything starts: `agents.policy.allow`
+limits which declared adapters may run, `agents.policy.cwd_roots` requires a run's working
+directory to resolve inside one of the configured roots (canonicalized at startup and again at
+dispatch, so a symlink cannot escape), and `agents.policy.max_timeout_ms` caps the per-run kill
+bound without ever shortening a request. The policy is worker-local, read once at startup, and
+can only tighten the adapter table — it can never add an adapter, never widen a bound, and never
+relax a path rule. A refused run is a settled `agent_result` carrying a typed `refused` object
+with one of four closed codes (`agent_not_allowed`, `cwd_missing`, `cwd_outside_roots`,
+`timeout_above_policy`): no adapter starts, no slot is taken, no queue row is created server-side,
+and the same command on the same worker answers the same refusal until the worker's configuration
+changes ([ADR-132](decisions/ADR-132-worker-run-policy-gate.md)). An absent policy is no gate, not
+a default-deny.
+
 What a run is not:
 
 - **Not an event source.** The session's events remain the kian ReAct loop's: one assistant turn with
   a tool call, then one tool result carrying the run's final text. The adapter's transcript, tool
   calls, sub-agents, and file edits stay inside the child process and never become kian events.
-- **Not steerable.** A run is one subprocess with a kill bound. `stop` settles the queue row and
-  discards a late result; it sends the agent nothing. An adapter that reports a session handle lets a
-  later run resume that CLI session by echoing the handle, but the resumed run is a new command on
-  the same worker — never a kian session and never a migration to another worker — and a live turn
-  is never steered or interrupted.
+- **Interruptible, not steerable.** A run is one subprocess with a kill bound; kian can stop it, but
+  it can never inject a prompt into it. `stop` on a live job, a synchronous `agent_run` whose wait
+  bound expires while the run is live, and an observer that gives up on a silent run each send
+  `agent_cancel{id}` on the same connection. The worker kills the adapter's process group and
+  settles an ordinary `agent_result` whose `cancelled` flag is true — a cancel is its own outcome,
+  never a timeout, a failure, or an empty success. A cancel that overtakes its `agent_command` is
+  remembered for 300 s (at most 512 ids), so the run still settles cancelled instead of starting an
+  adapter nobody waits for; a duplicate cancel for a settled id is dropped. An adapter that reports a
+  session handle lets a later run resume that CLI session by echoing the handle, but the resumed run
+  is a new command on the same worker — never a kian session and never a migration to another
+  worker.
 - **Not incremental to the model.** The answer arrives when the process exits. An adapter may stream
   progress objects, which the server keeps as the job's last operational telemetry and serves
   through `agent_status`; they never enter model-visible context and never settle a row. A caller
@@ -382,11 +402,12 @@ a deployment must treat a leaked token as full impersonation of that worker id.
 
 ## 7. Protocol version and upgrade policy
 
-The worker wire protocol is KiandProto v5. Both halves declare `PROTOCOL_VERSION = 5`
+The worker wire protocol is KiandProto v7. Both halves declare `PROTOCOL_VERSION = 7`
 independently and pin golden frames. The worker-domain frame set consists of registration
-(`register`, `welcome`, `heartbeat`, `bye`), command frames for `exec`, the v2 filesystem family, and
-the v4 agent family widened at v5 (resume handle, queue priority, usage, partial marker), the v5
-`agent_progress` frame, their correlated result frames, and the closed typed rejection set.
+(`register`, `welcome`, `heartbeat`, `bye`), command frames for `exec`, the v2 filesystem family,
+the v4 agent family widened at v5 (resume handle, queue priority, usage, partial marker) and v7
+(the policy `refused` member), the v5 `agent_progress` frame, the v6 server-to-worker `agent_cancel`
+frame, their correlated result frames, and the closed typed rejection set.
 Registration carries the peer's protocol revision, optional capabilities, and optional declared local
 agents; `welcome` carries the server's revision and heartbeat cadence. No frame may exceed
 `MAX_FRAME_BYTES = 8 MiB`; a longer line is refused before decode.
@@ -399,7 +420,12 @@ Kian upgrades before workers. During the mixed-version window:
 - A v1 worker that lacks the filesystem frames is refused `version_mismatch` until upgraded.
 - A v3 worker that lacks the agent frames is refused `version_mismatch` until upgraded; a v4 worker
   that lacks the v5 fields and `agent_progress` is refused the same way, and a v5 worker pointed at
-  a v4 kian is refused and keeps its bounded reconnect backoff.
+  a v4 kian is refused and keeps its bounded reconnect backoff. v6 is the same kind of handshake
+  break: a v5 worker is refused (it cannot decode `agent_cancel` and would silently ignore it), and a
+  v6 worker pointed at a v5 kian is refused for reading an unknown revision. v7 is the same again:
+  a v6 worker cannot report a policy refusal, so it is refused rather than allowed to run what the
+  v7 kian would have gated, and a v7 worker pointed at a v6 kian reads an unknown revision and is
+  refused.
 - Parked commands remain parked; none is lost or sent to a wrong machine.
 
 A peer whose declaration does not match the accepted revision is refused
@@ -436,8 +462,17 @@ integer rewrite, and silent translation would make a partially upgraded deployme
 | Result cache cap below a legal agent answer | Startup validation | Refuse to start the worker, naming the cap and the minimum legal answer size. | Whole worker process |
 | Resume handle rejected by the installed CLI | Adapter non-zero exit | Return the honest non-zero result with `text` and `stderr_tail`; never retry without the handle as a silent fresh session. | That run |
 | Frame above 8 MiB | Both halves, before decode | Close the connection with one audit line; treat it as a transport failure, re-drive within the attempt bound, and never settle the row as completed. | That connection |
+| Cancel for a live run | `agent_cancel` from the server | Kill the adapter's process group, reap it, and settle `cancelled: true` with a null exit code; text that had arrived is kept and `partial` says so. | That run |
+| Cancel that overtakes its command | `agent_cancel` with no registered run | Remember the id for 300 s (at most 512 ids); when the command arrives, settle it cancelled without starting an adapter. | That run |
+| Cancel for an id that already settled | No registered run, no tombstone | Drop it; the cached result is unchanged and the run is never restarted. | That command id |
+| Duplicate or repeated cancel | Same id again | Idempotent: one registered sender is notified once, one tombstone is kept; no error oracle. | That command id |
+| Route lost before a cancel ships | No live route, or a closed writer | The caller reports `cancel_requested: false`; the row is already settled and the worker keeps the run until its own kill bound. | That run |
 | Agent run requested for a statically pinned endpoint | No declaration source | Report an empty list with `source: "static_pin"` and refuse every run; a static pin declares no agents. | That call |
-| Asynchronous agent job cancelled while the run is live | `stop` | Settle the job row cancelled and discard the late result; the subprocess keeps its own kill bound because the worker cannot see a stop. | That job |
+| Asynchronous agent job cancelled while the run is live | `stop` | Settle the job row cancelled, send `agent_cancel`, and discard the late result; the worker kills the adapter's process group ([ADR-130](decisions/ADR-130-interrupting-a-worker-agent-run.md)). | That job |
+| Agent run declined by the worker's static policy | `agents.policy` at dispatch, before any adapter slot | Settle `agent_result` with `refused{code,message}`, start no adapter, take no concurrency slot, emit no progress; the tool reports a typed error with a hint | That run |
+| Policy working directory missing or outside the roots | Canonicalized at dispatch | Refuse `cwd_missing` or `cwd_outside_roots`; never rewrite, clamp, or create the path | That run |
+| Requested kill bound above the policy cap | Dispatch | Refuse `timeout_above_policy`; never silently shorten the bound the caller asked for | That run |
+| Policy file unreadable or invalid | Worker startup validation | Refuse to start the worker, naming the key and the offending adapter, path, or bound. | Whole worker process |
 | Queue timeout | Timer | Move `pending` to `abandoned`; duplicate command ids receive the same timeout. | That command |
 | Drain dies or model call stalls | Lease expiry, provider timeout, or panic cleanup | Unwind bookkeeping, let the bounded takeover chain take over, and settle one honest end; never continue hiding a lost holder. | That thread; no command moves |
 | Bound thread ends `interrupted` or `failed` | Idle resumable projection with no live inbox or queue row | Hold the worker until explicit release or `workers.release_after_ms` reclaim. | That thread; no command moves |
@@ -481,10 +516,21 @@ to another worker.
 - **No server-side agent harness on the worker path.** An agent run is a worker-side tool call with
   the worker's own full-access launch policy; it is not a bridge ([HARNESS-BRIDGE](HARNESS-BRIDGE.md))
   and not a `LoopDriver`. The session's events stay the kian ReAct loop's and the run's answer is one
-  tool result. Event mapping, live steer, interrupting a running turn, cross-worker migration of an
-  agent session, approval bridging, server-chosen model or reasoning, progress as model-visible
-  context, and routing a run by capability are outside this domain. A resume handle continues a CLI
-  session on the same worker only.
+  tool result. Event mapping, live steer, cross-worker migration of an agent session,
+  server-chosen model or reasoning, progress as model-visible context, and routing a run by
+  capability are outside this domain. A resume handle continues a CLI session on the same worker
+  only.
+- **No approval bridging; a static gate instead.** There is no server-to-worker approval frame, no
+  per-run permission subject, and no live decision about a specific tool call: the adapter keeps
+  its full-access flags, and the only control is the worker's own static `agents.policy`, which is
+  an operator's property of that machine (who may run what, where, and for how long) rather than a
+  question forwarded to a model. A policy refusal is durable evidence — retrying the same request
+  on the same worker is refused identically ([ADR-132](decisions/ADR-132-worker-run-policy-gate.md)).
+- **Cancel is a kill, not a control channel.** `agent_cancel` names one command id and carries
+  nothing else: no prompt, no replacement instruction, no argv. It is operational intent, not durable
+  state — it is never persisted, a lost cancel leaves the run to its own kill bound, and a cancel for
+  an unknown id creates no row, event, or error oracle. Only agent runs are cancellable; `exec` and
+  the filesystem family settle or time out as before.
 - **The worker filesystem surface is text-only.** `fs_list`, `fs_read`, and `fs_write` have 1 MiB
   bounds and use `--workspace-root` with a lexical `..` guard. Binary bodies, streaming or large
   files, `fs_edit`, glob, symlink-proof sandboxing, and filesystem tools on unbound Router sessions
@@ -508,9 +554,11 @@ to another worker.
   `kiand`'s own surface — `agents.bins.<adapter>` (a binary-path override), `agents.disabled`,
   `agents.timeout_ms` (1_800_000), `agents.probe_timeout_ms` (5_000), `agents.env_passthrough`
   (empty inherits the whole environment; non-empty clears it and passes `PATH`, `HOME`, `TMPDIR`,
-  `LANG` plus the listed names), `agents.models.<adapter>` (a configured `--model` value), and
-  `agents.max_concurrent.<adapter>` (default 1) — with `timeout_ms` overridable per run by the
-  command's `timeout_ms`. The dedupe record's entry bound is `dedupe_max_entry_bytes` (default
+  `LANG` plus the listed names), `agents.models.<adapter>` (a configured `--model` value),
+  `agents.max_concurrent.<adapter>` (default 1), and the static run policy
+  `agents.policy.allow` / `agents.policy.cwd_roots` / `agents.policy.max_timeout_ms` (absent = no
+  policy; every member may only tighten the adapter table) — with `timeout_ms` overridable per run
+  by the command's `timeout_ms`. The dedupe record's entry bound is `dedupe_max_entry_bytes` (default
   8 MiB, never below one maximum KiandProto frame: an uncached agent answer would re-run a
   non-idempotent command on replay). The worker takes no `workers.*` key.
 

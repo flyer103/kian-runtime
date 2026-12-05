@@ -171,6 +171,41 @@ pub struct AgentResult {
     /// output that had arrived.
     #[serde(default)]
     pub partial: bool,
+    /// True iff the server asked the worker to stop this run (v6, ADR-130)
+    /// and the worker killed it. A cancelled run is its own outcome: it is
+    /// neither a failure nor a timeout, and `exit_code` is None.
+    #[serde(default)]
+    pub cancelled: bool,
+    /// Some iff the worker declined to run this command under its own
+    /// `agents.policy` (v7, ADR-132). A refused run never started: text is
+    /// empty, `exit_code` is None, and it is neither a timeout nor a
+    /// failure. The reason is typed so the server can surface it verbatim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<AgentRefusal>,
+}
+
+/// Why a worker declined to run an agent command (v7, ADR-132). The set is
+/// closed: a policy can only refuse for one of these reasons, and every
+/// reason is a static fact about the worker's configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentRefusal {
+    pub code: AgentRefusalCode,
+    /// One operator-facing sentence; never a stack trace.
+    pub message: String,
+}
+
+/// The closed refusal vocabulary (v7, ADR-132).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRefusalCode {
+    /// The adapter is not in `agents.policy.allow`.
+    AgentNotAllowed,
+    /// A root list is configured and the command names no cwd.
+    CwdMissing,
+    /// The command cwd does not resolve under a configured root.
+    CwdOutsideRoots,
+    /// The effective timeout exceeds `agents.policy.max_timeout_ms`.
+    TimeoutAbovePolicy,
 }
 
 /// Token accounting one adapter reported. Every field is optional: an
@@ -463,6 +498,8 @@ mod tests {
             session_id: None,
             usage: None,
             partial: false,
+            cancelled: false,
+            refused: None,
         };
         assert_eq!(
             serde_json::to_value(&result).unwrap(),
@@ -472,8 +509,51 @@ mod tests {
                 "timed_out": false,
                 "stderr_tail": null,
                 "text_truncated": false,
-                "partial": false
+                "partial": false,
+                "cancelled": false
             })
         );
+
+        let cancelled = AgentResult {
+            cancelled: true,
+            ..result
+        };
+        assert_eq!(
+            serde_json::to_value(&cancelled).unwrap()["cancelled"],
+            serde_json::json!(true)
+        );
+        let absent: AgentResult =
+            serde_json::from_value(serde_json::json!({"text": "x", "timed_out": false})).unwrap();
+        assert!(!absent.cancelled, "a v5 result defaults to not cancelled");
+        assert!(absent.refused.is_none(), "a v6 result carries no refusal");
+    }
+
+    #[test]
+    fn a_refusal_is_typed_and_closed() {
+        let refused = AgentResult {
+            text: String::new(),
+            exit_code: None,
+            timed_out: false,
+            stderr_tail: None,
+            text_truncated: false,
+            session_id: None,
+            usage: None,
+            partial: false,
+            cancelled: false,
+            refused: Some(AgentRefusal {
+                code: AgentRefusalCode::CwdOutsideRoots,
+                message: "cwd is outside the configured roots".into(),
+            }),
+        };
+        let value = serde_json::to_value(&refused).unwrap();
+        assert_eq!(value["refused"]["code"], "cwd_outside_roots");
+        assert_eq!(value["text"], "");
+        assert!(value["exit_code"].is_null());
+
+        let unknown: Result<AgentRefusal, _> = serde_json::from_value(serde_json::json!({
+            "code": "policy_looked_wrong",
+            "message": "x"
+        }));
+        assert!(unknown.is_err(), "the refusal vocabulary is closed");
     }
 }

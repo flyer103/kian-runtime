@@ -25,7 +25,7 @@ use kian_core::seams::{ExecCommand, ExecResult};
 /// Version of the KiandProto wire protocol implemented by this crate.
 /// Must equal `kian_endpoint::proto::PROTOCOL_VERSION` — asserted by the
 /// integration pairing tests.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// Largest accepted frame line. Every legal v5 frame fits; a longer line
 /// is a transport error and closes the connection (ADR-128 T1).
@@ -181,6 +181,11 @@ pub enum ServerFrame {
     /// adapter name, never an argv vector.
     #[serde(rename = "agent_command")]
     AgentCommandFrame { id: CommandId, cmd: AgentCommand },
+    /// Stop one in-flight agent run (v6, ADR-130). Idempotent: a cancel for
+    /// an unknown, finished or duplicated id is ignored, and the run's own
+    /// `agent_result` (with `cancelled`) remains the only settlement.
+    #[serde(rename = "agent_cancel")]
+    AgentCancel { id: CommandId },
     /// Liveness probe; the endpoint answers with an immediate heartbeat.
     Ping,
     /// Graceful close.
@@ -528,7 +533,7 @@ mod tests {
                 "endpoint_id": "iphone",
                 "description": "iPhone worker",
                 "token": "t0ken-not-a-secret",
-                "version": 5,
+                "version": 7,
                 "max_concurrent": 1,
                 "capabilities": ["exec", "apple-calendar"],
                 "agents": [{"name": "codex", "version": "codex-cli 0.166.0"}]
@@ -750,6 +755,8 @@ mod tests {
                     ..Default::default()
                 }),
                 partial: false,
+                cancelled: false,
+                refused: None,
             },
         );
         assert_eq!(
@@ -765,7 +772,8 @@ mod tests {
                     "text_truncated": false,
                     "session_id": "sess-1",
                     "usage": {"input_tokens": 3, "output_tokens": 2},
-                    "partial": false
+                    "partial": false,
+                    "cancelled": false
                 }
             })
         );
@@ -936,6 +944,65 @@ mod tests {
         assert_eq!(
             read_frame_with_limit(&mut lines, 4).await.unwrap(),
             Some("1234".into())
+        );
+    }
+
+    /// v6 (ADR-130): one control frame, no reason and no payload.
+    #[test]
+    fn agent_cancel_golden_v6() {
+        let id = CommandId::nil();
+        let frame = ServerFrame::AgentCancel { id };
+        assert_eq!(
+            serde_json::to_value(&frame).unwrap(),
+            json!({"type": "agent_cancel", "id": id})
+        );
+        assert_eq!(
+            serde_json::from_value::<ServerFrame>(serde_json::to_value(&frame).unwrap()).unwrap(),
+            frame
+        );
+    }
+    /// v7: a refusal is a settled result, not a command error. Every outcome
+    /// member stays at its "never ran" value and the reason is typed.
+    #[test]
+    fn v7_golden_agent_refusal_is_a_settled_result() {
+        let id = CommandId::nil();
+        let frame = EndpointFrame::agent_ok(
+            id,
+            kian_core::agent::AgentResult {
+                text: String::new(),
+                exit_code: None,
+                timed_out: false,
+                stderr_tail: None,
+                text_truncated: false,
+                session_id: None,
+                usage: None,
+                partial: false,
+                cancelled: false,
+                refused: Some(kian_core::agent::AgentRefusal {
+                    code: kian_core::agent::AgentRefusalCode::AgentNotAllowed,
+                    message: "agent is not allowed by this worker policy".into(),
+                }),
+            },
+        );
+        assert_eq!(
+            serde_json::to_value(&frame).unwrap(),
+            json!({
+                "type": "agent_result",
+                "id": "00000000-0000-0000-0000-000000000000",
+                "result": {
+                    "text": "",
+                    "exit_code": null,
+                    "timed_out": false,
+                    "stderr_tail": null,
+                    "text_truncated": false,
+                    "partial": false,
+                    "cancelled": false,
+                    "refused": {
+                        "code": "agent_not_allowed",
+                        "message": "agent is not allowed by this worker policy"
+                    }
+                }
+            })
         );
     }
 }

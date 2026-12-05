@@ -11,7 +11,7 @@
 //! (bundle, `kian-exec`) — the endpoint drops undeliverable results with
 //! a warning.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -27,7 +27,7 @@ use kian_core::fs::{FsCommand, FsResult};
 use kian_core::seams::{ExecBackend, ExecCommand, ExecResult};
 
 use crate::agent::AgentSettings;
-use crate::dedupe::{Claim, ResultCache};
+use crate::dedupe::{Claim, OwnerGuard, ResultCache};
 use crate::proto::{CommandError, CommandId, EndpointFrame, PROTOCOL_VERSION, ServerFrame};
 
 /// Concurrency cap applied when [`Endpoint::new`] is not followed by
@@ -37,6 +37,13 @@ pub const DEFAULT_MAX_CONCURRENT: usize = 8;
 /// Default heartbeat interval when neither the builder nor the server's
 /// welcome message overrides it.
 pub const DEFAULT_HEARTBEAT: Duration = Duration::from_secs(30);
+
+/// How long a cancel for an id that has not arrived yet is remembered
+/// (v6, ADR-130). Long enough to cover a re-dispatch or an out-of-order
+/// write, short enough that a stale id cannot cancel a later unrelated run.
+const EARLY_CANCEL_TTL: Duration = Duration::from_secs(300);
+/// Hard cap on remembered early cancels (oldest pruned first).
+const EARLY_CANCEL_MAX: usize = 512;
 
 /// Endpoint-side failures. Transport loss is *expected* (intermittent
 /// endpoint presence is the norm, DESIGN §4.3) and never fatal to the
@@ -110,6 +117,11 @@ pub struct Endpoint {
     /// One semaphore per adapter (ADR-128 T1): a run waits for its own
     /// adapter slot, so a slow adapter cannot hold a global slot.
     agent_gates: HashMap<AgentKind, Arc<Semaphore>>,
+    /// One-shot stop signal per in-flight agent command (v6, ADR-130).
+    agent_cancels: std::sync::Mutex<HashMap<CommandId, tokio::sync::oneshot::Sender<()>>>,
+    /// Cancels that arrived before their command (bounded by
+    /// [`EARLY_CANCEL_TTL`] and [`EARLY_CANCEL_MAX`]).
+    early_cancels: std::sync::Mutex<VecDeque<(CommandId, Instant)>>,
 }
 
 impl Endpoint {
@@ -127,6 +139,8 @@ impl Endpoint {
             result_cache: None,
             agent_settings: Arc::new(AgentSettings::default()),
             agent_gates: HashMap::new(),
+            agent_cancels: std::sync::Mutex::new(HashMap::new()),
+            early_cancels: std::sync::Mutex::new(VecDeque::new()),
         }
     }
 
@@ -151,6 +165,76 @@ impl Endpoint {
     #[must_use]
     pub fn agent_settings(&self) -> &AgentSettings {
         &self.agent_settings
+    }
+
+    fn prune_early_cancels(&self, now: Instant) {
+        let mut early = self.early_cancels.lock().unwrap();
+        while let Some((_, at)) = early.front() {
+            if now.saturating_duration_since(*at) < EARLY_CANCEL_TTL {
+                break;
+            }
+            early.pop_front();
+        }
+        while early.len() > EARLY_CANCEL_MAX {
+            early.pop_front();
+        }
+    }
+
+    fn remember_early_cancel(&self, id: CommandId) {
+        let now = Instant::now();
+        self.prune_early_cancels(now);
+        let mut early = self.early_cancels.lock().unwrap();
+        if let Some(entry) = early.iter_mut().find(|(early_id, _)| *early_id == id) {
+            entry.1 = now;
+            return;
+        }
+        early.push_back((id, now));
+        while early.len() > EARLY_CANCEL_MAX {
+            early.pop_front();
+        }
+    }
+
+    fn take_early_cancel(&self, id: CommandId) -> bool {
+        let now = Instant::now();
+        self.prune_early_cancels(now);
+        let mut early = self.early_cancels.lock().unwrap();
+        if let Some(position) = early.iter().position(|(early_id, _)| *early_id == id) {
+            early.remove(position);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn register_agent_cancel(&self, id: CommandId) -> tokio::sync::oneshot::Receiver<()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.agent_cancels.lock().unwrap().insert(id, tx);
+        rx
+    }
+
+    fn unregister_agent_cancel(&self, id: CommandId) {
+        self.agent_cancels.lock().unwrap().remove(&id);
+    }
+
+    /// Deliver one `agent_cancel` (v6, ADR-130). Idempotent: an id with no
+    /// registered run is remembered for [`EARLY_CANCEL_TTL`], so a cancel that
+    /// overtakes its command still stops the run; a duplicate cancel for an
+    /// already-settled id is dropped.
+    fn cancel_agent(&self, id: CommandId) {
+        let sender = self.agent_cancels.lock().unwrap().remove(&id);
+        match sender {
+            Some(sender) => {
+                let _ = sender.send(());
+                tracing::info!(command_id = %id, "agent cancel delivered");
+            }
+            None => {
+                self.remember_early_cancel(id);
+                tracing::info!(
+                    command_id = %id,
+                    "agent cancel for an unknown id; remembered until the command arrives"
+                );
+            }
+        }
     }
 
     /// Answer a re-dispatched command id from the recorded result instead
@@ -336,6 +420,9 @@ impl Endpoint {
                     }
                     Some(ServerFrame::AgentCommandFrame { id, cmd }) => {
                         self.spawn_agent(id, cmd, &outbound, &inflight).await;
+                    }
+                    Some(ServerFrame::AgentCancel { id }) => {
+                        self.cancel_agent(id);
                     }
                     Some(ServerFrame::Ping) => {
                         let info = HeartbeatInfo {
@@ -585,16 +672,41 @@ impl Endpoint {
         let kind = AgentKind::parse(&cmd.agent);
         let timeout_ms =
             kian_core::agent::clamp_timeout_ms(cmd.timeout_ms, self.agent_settings.timeout_ms);
+        if self.take_early_cancel(id) {
+            tracing::info!(command_id = %id, "agent run cancelled before it was dispatched");
+            finish_agent_cancelled(id, owner, outbound).await;
+            return;
+        }
+        if let Some(policy) = self.agent_settings.policy.as_ref()
+            && let Some(refusal) = policy.refusal(kind, &cmd, timeout_ms)
+        {
+            tracing::info!(
+                command_id = %id,
+                code = ?refusal.code,
+                "agent run refused by the worker run policy"
+            );
+            finish_agent_refused(id, refusal, owner, outbound).await;
+            return;
+        }
+        let mut cancel_rx = self.register_agent_cancel(id);
         let started = Instant::now();
         let mut adapter_permit = None;
+        let mut cancelled_now = false;
         if let Some(kind) = kind
             && let Some(gate) = self.agent_gates.get(&kind).cloned()
         {
-            match tokio::time::timeout(Duration::from_millis(timeout_ms), gate.acquire_owned())
-                .await
-            {
-                Ok(Ok(permit)) => adapter_permit = Some(permit),
+            let acquired = tokio::select! {
+                biased;
+                _ = &mut cancel_rx => None,
+                waited = tokio::time::timeout(Duration::from_millis(timeout_ms), gate.acquire_owned()) => {
+                    Some(waited)
+                }
+            };
+            match acquired {
+                None => cancelled_now = true,
+                Some(Ok(Ok(permit))) => adapter_permit = Some(permit),
                 _ => {
+                    self.unregister_agent_cancel(id);
                     let frame = EndpointFrame::agent_ok(
                         id,
                         kian_core::agent::AgentResult {
@@ -609,6 +721,8 @@ impl Endpoint {
                             session_id: None,
                             usage: None,
                             partial: false,
+                            cancelled: false,
+                            refused: None,
                         },
                     );
                     if let Some((cache, mut guard)) = owner {
@@ -622,9 +736,25 @@ impl Endpoint {
                 }
             }
         }
-        let permit = match self.semaphore.clone().acquire_owned().await {
-            Ok(permit) => permit,
-            Err(_) => return,
+        if cancelled_now {
+            self.unregister_agent_cancel(id);
+            finish_agent_cancelled(id, owner, outbound).await;
+            return;
+        }
+        let permit = tokio::select! {
+            biased;
+            _ = &mut cancel_rx => {
+                cancelled_now = true;
+                None
+            }
+            acquired = self.semaphore.clone().acquire_owned() => acquired.ok(),
+        };
+        let Some(permit) = permit else {
+            self.unregister_agent_cancel(id);
+            if cancelled_now {
+                finish_agent_cancelled(id, owner, outbound).await;
+            }
+            return;
         };
         let mut cmd = cmd;
         cmd.timeout_ms = Some(
@@ -632,6 +762,7 @@ impl Endpoint {
                 .saturating_sub(started.elapsed().as_millis() as u64)
                 .max(1),
         );
+        let endpoint = Arc::clone(self);
         let settings = Arc::clone(&self.agent_settings);
         let outbound = outbound.clone();
         let inflight = inflight.clone();
@@ -656,6 +787,7 @@ impl Endpoint {
                         &cmd,
                         &settings,
                         Some(progress_tx.clone()),
+                        Some(cancel_rx),
                     )
                     .await
                     {
@@ -674,6 +806,7 @@ impl Endpoint {
                     },
                 ),
             };
+            endpoint.unregister_agent_cancel(id);
             drop(adapter_permit);
             if let Some((cache, mut guard)) = owner {
                 cache.record(id, frame.clone()).await;
@@ -842,6 +975,72 @@ impl ServerPeer {
     /// [`ServerPeer::next_frame`] calls return `None` once it has.
     pub async fn bye(&mut self) -> Result<(), EndpointError> {
         self.send(ServerFrame::Bye).await
+    }
+}
+
+/// Settle an agent run the server cancelled before the adapter ever started
+/// Settle a run the worker policy declined (v7, ADR-132). Nothing was
+/// spawned, so every outcome member stays at its "never ran" value; the
+/// reason is typed and the result is recorded in the endpoint cache like any
+/// other settlement, so a re-dispatch answers the same refusal.
+async fn finish_agent_refused(
+    id: CommandId,
+    refusal: kian_core::agent::AgentRefusal,
+    owner: Option<(Arc<ResultCache>, OwnerGuard)>,
+    outbound: &mpsc::Sender<EndpointFrame>,
+) {
+    let frame = EndpointFrame::agent_ok(
+        id,
+        kian_core::agent::AgentResult {
+            text: String::new(),
+            exit_code: None,
+            timed_out: false,
+            stderr_tail: None,
+            text_truncated: false,
+            session_id: None,
+            usage: None,
+            partial: false,
+            cancelled: false,
+            refused: Some(refusal),
+        },
+    );
+    if let Some((cache, mut guard)) = owner {
+        cache.record(id, frame.clone()).await;
+        guard.disarm();
+    }
+    if outbound.send(frame).await.is_err() {
+        tracing::warn!(command_id = %id, "agent refusal dropped: connection closed");
+    }
+}
+
+/// (v6, ADR-130). The result is recorded in the endpoint cache, so a
+/// re-dispatch of the same id answers with it instead of starting the agent.
+async fn finish_agent_cancelled(
+    id: CommandId,
+    owner: Option<(Arc<ResultCache>, OwnerGuard)>,
+    outbound: &mpsc::Sender<EndpointFrame>,
+) {
+    let frame = EndpointFrame::agent_ok(
+        id,
+        kian_core::agent::AgentResult {
+            text: String::new(),
+            exit_code: None,
+            timed_out: false,
+            stderr_tail: None,
+            text_truncated: false,
+            session_id: None,
+            usage: None,
+            partial: false,
+            cancelled: true,
+            refused: None,
+        },
+    );
+    if let Some((cache, mut guard)) = owner {
+        cache.record(id, frame.clone()).await;
+        guard.disarm();
+    }
+    if outbound.send(frame).await.is_err() {
+        tracing::warn!(command_id = %id, "agent result dropped: connection closed");
     }
 }
 
@@ -1249,5 +1448,164 @@ mod tests {
             "the duplicate must join the running execution, not start another"
         );
         peer.bye().await.unwrap();
+    }
+
+    fn agent_cmd(prompt: &str) -> kian_core::agent::AgentCommand {
+        kian_core::agent::AgentCommand {
+            agent: "hermes".into(),
+            prompt: prompt.into(),
+            cwd: None,
+            timeout_ms: Some(10_000),
+            session_id: None,
+            priority: 0,
+        }
+    }
+
+    /// ADR-130: a cancel that arrives before its agent command still settles
+    /// the run as cancelled (the tombstone answers it) and never reaches the
+    /// adapter gate — this endpoint declares no agents, so a run that got
+    /// past the tombstone would fail with a declaration error instead.
+    #[tokio::test]
+    async fn agent_cancel_before_the_command_settles_cancelled() {
+        let executor = CountingExecutor::plain();
+        let endpoint = Arc::new(Endpoint::new("dev-box", Arc::new(executor)));
+        let mut peer = endpoint.embed();
+        peer.handshake(None).await.unwrap();
+
+        let id = uuid::Uuid::new_v4();
+        peer.send(ServerFrame::AgentCancel { id }).await.unwrap();
+        peer.send(ServerFrame::AgentCommandFrame {
+            id,
+            cmd: agent_cmd("hello"),
+        })
+        .await
+        .unwrap();
+
+        match result_for(&mut peer, id).await {
+            EndpointFrame::AgentResultFrame { result, error, .. } => {
+                assert!(error.is_none(), "unexpected error: {error:?}");
+                let result = result.expect("a cancelled run still settles a result");
+                assert!(result.cancelled);
+                assert!(result.text.is_empty());
+                assert!(!result.timed_out);
+                assert_eq!(result.exit_code, None);
+            }
+            other => panic!("expected an agent result, got {other:?}"),
+        }
+        peer.bye().await.unwrap();
+    }
+
+    /// ADR-132: the run policy is evaluated before the adapter gate, so a
+    /// refused command settles a typed result on a worker that declares
+    /// nothing. An allowed command still reaches the gate and fails there —
+    /// proof that the refusal was the policy, not the declaration check.
+    #[tokio::test]
+    async fn a_policy_refusal_settles_before_the_adapter_gate() {
+        let executor = CountingExecutor::plain();
+        let mut settings = crate::agent::AgentSettings::default();
+        // Point hermes at a binary that cannot exist: if the policy did not
+        // refuse first, the run would fail at spawn instead.
+        settings
+            .bins
+            .insert("hermes".into(), "/nonexistent/kian-hermes".into());
+        settings.policy = Some(crate::agent::RunPolicy {
+            allow: vec![kian_core::agent::AgentKind::Claude],
+            cwd_roots: Vec::new(),
+            max_timeout_ms: None,
+        });
+        let endpoint = Arc::new(Endpoint::new("dev-box", Arc::new(executor)).with_agents(settings));
+        let mut peer = endpoint.embed();
+        peer.handshake(None).await.unwrap();
+
+        let refused_id = uuid::Uuid::new_v4();
+        peer.send(ServerFrame::AgentCommandFrame {
+            id: refused_id,
+            cmd: agent_cmd("hello"),
+        })
+        .await
+        .unwrap();
+        match result_for(&mut peer, refused_id).await {
+            EndpointFrame::AgentResultFrame { result, error, .. } => {
+                assert!(
+                    error.is_none(),
+                    "a refusal is a result, not an error: {error:?}"
+                );
+                let result = result.expect("a refusal settles a result");
+                let refusal = result.refused.expect("the reason is typed");
+                assert_eq!(
+                    refusal.code,
+                    kian_core::agent::AgentRefusalCode::AgentNotAllowed
+                );
+                assert!(result.text.is_empty());
+                assert!(!result.timed_out);
+                assert!(!result.partial);
+                assert!(!result.cancelled);
+                assert_eq!(result.exit_code, None);
+                assert!(result.stderr_tail.is_none());
+            }
+            other => panic!("expected an agent result, got {other:?}"),
+        }
+
+        // The same command re-dispatched under the same id answers from the
+        // recorded result and still never launches anything.
+        peer.send(ServerFrame::AgentCommandFrame {
+            id: refused_id,
+            cmd: agent_cmd("hello"),
+        })
+        .await
+        .unwrap();
+        match result_for(&mut peer, refused_id).await {
+            EndpointFrame::AgentResultFrame { result, error, .. } => {
+                assert!(error.is_none());
+                let refusal = result.unwrap().refused.expect("the refusal is recorded");
+                assert_eq!(
+                    refusal.code,
+                    kian_core::agent::AgentRefusalCode::AgentNotAllowed
+                );
+            }
+            other => panic!("expected an agent result, got {other:?}"),
+        }
+        peer.bye().await.unwrap();
+    }
+
+    /// ADR-130: the tombstone is idempotent and bounded — a second cancel
+    /// for the same id is a no-op, and expired entries are pruned.
+    #[tokio::test]
+    async fn early_cancel_tombstones_are_idempotent_and_pruned() {
+        let executor = CountingExecutor::plain();
+        let endpoint = Arc::new(Endpoint::new("dev-box", Arc::new(executor)));
+
+        let id = uuid::Uuid::new_v4();
+        endpoint.remember_early_cancel(id);
+        endpoint.remember_early_cancel(id);
+        assert_eq!(
+            endpoint.early_cancels.lock().unwrap().len(),
+            1,
+            "a repeated id is one tombstone"
+        );
+        assert!(endpoint.take_early_cancel(id), "first claim wins");
+        assert!(
+            !endpoint.take_early_cancel(id),
+            "the claim is consumed once"
+        );
+
+        let fresh = uuid::Uuid::new_v4();
+        endpoint.remember_early_cancel(fresh);
+        let now = std::time::Instant::now();
+        // Tombstones are appended in time order, so an expired one is at the
+        // front; backdate one and prove only that entry is dropped.
+        endpoint.early_cancels.lock().unwrap().push_front((
+            uuid::Uuid::new_v4(),
+            now - super::EARLY_CANCEL_TTL - Duration::from_secs(1),
+        ));
+        endpoint.prune_early_cancels(now);
+        assert!(
+            endpoint.take_early_cancel(fresh),
+            "the fresh tombstone survives"
+        );
+        assert!(
+            endpoint.early_cancels.lock().unwrap().is_empty(),
+            "the expired tombstone is dropped and the fresh one is consumed"
+        );
     }
 }

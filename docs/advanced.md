@@ -388,7 +388,7 @@ export KIAN_WORKER_TOKEN=...   # unset/blank refuses server startup (fail-closed
 # on the worker machine (reach the listener over an SSH tunnel or Tailscale):
 cargo run -p kiand -- --register-to 127.0.0.1:7400 --endpoint-id mac-mini \
   --description "local macOS dev machine" --workspace-root . \
-  --capability exec --capability fs          # registers over KiandProto v5; capabilities
+  --capability exec --capability fs          # registers over KiandProto v7; capabilities
                                             # and probed agents are cached for list_workers
 kian workers                   # read-only operator view: id, state, capabilities, agents, bound session
 ```
@@ -409,7 +409,7 @@ the supported shape. A worker on the server itself is an ordinary static `endpoi
 dials it, so it needs no token), and the local worker's `--description` is what the Router sees in
 `list_workers` when it picks a machine.
 
-#### Worker-delegated local agents (KiandProto v5)
+#### Worker-delegated local agents (KiandProto v7)
 
 A worker can also run its **own** coding agents: `kiand` probes the adapters installed on its
 machine at startup and declares the ones whose `--version` answered. A bound worker session then
@@ -439,6 +439,10 @@ agents:
     kimi: 1                          # per-adapter dispatch slots (default 1)
   timeout_ms: 1800000                # default run bound (the worker's kill bound)
   probe_timeout_ms: 5000             # bound for one `--version` probe
+  policy:                            # optional static gate, applied at dispatch
+    allow: [claude, codex]           # adapters this machine may run (absent = all declared)
+    cwd_roots: ["/Users/me/work"]     # a run's cwd must resolve inside one of these
+    max_timeout_ms: 600000           # hard cap; a larger request is refused, never shortened
 ```
 
 ```bash
@@ -457,7 +461,16 @@ of stderr, a `session_id` when the CLI reported one, `usage` when it could be ob
 back to a later `agent_run`/`agent_start`; the resume is a new command on the **same** worker
 and the same CLI session, never a kian session and never a cross-worker migration. Progress is
 best-effort telemetry read through `agent_status`, never model context; there is no event mapping
-and no steering a live run ([HARNESS-BRIDGE.md](../design/HARNESS-BRIDGE.md) §0).
+and no steering a live run ([HARNESS-BRIDGE.md](../design/HARNESS-BRIDGE.md) §0). A live run can be
+killed (`stop`, an expired `agent_run` wait, or an abandoned `agent_status`) — the worker kills the
+process group and reports `cancelled: true` ([ADR-130](../design/decisions/ADR-130-interrupting-a-worker-agent-run.md)).
+
+A worker that sets `agents.policy` refuses a run before starting anything: the adapter is not
+allowed, the working directory is missing or outside the roots, or the requested bound exceeds the
+cap. The refusal is a settled result with a closed `refused.code`, surfaced as a tool error with a
+hint — retrying the same request on the same worker is refused identically, because the gate is the
+operator's property of that machine, not a prompt to a model
+([ADR-132](../design/decisions/ADR-132-worker-run-policy-gate.md)).
 
 #### Local coding tasks (`code_task`)
 

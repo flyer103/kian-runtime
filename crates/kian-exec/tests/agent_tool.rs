@@ -439,6 +439,10 @@ impl RegistrationSink for DeclaringSink {
 }
 
 async fn spawn_rig() -> Rig {
+    spawn_rig_with_policy(None).await
+}
+
+async fn spawn_rig_with_policy(policy: Option<kian_endpoint::RunPolicy>) -> Rig {
     no_proxy();
 
     let dir = std::env::temp_dir().join(format!("kian-agent-tool-bin-{}", Uuid::new_v4()));
@@ -454,6 +458,7 @@ async fn spawn_rig() -> Rig {
             "dsh".to_string(),
             "kimi".to_string(),
         ],
+        policy,
         ..Default::default()
     };
     let declarations = kian_endpoint::probe(&settings).await;
@@ -606,6 +611,44 @@ async fn agent_run_returns_the_workers_answer() {
     assert_eq!(answer.output["exit_code"], serde_json::json!(0));
     assert_eq!(answer.output["timed_out"], serde_json::json!(false));
     assert_eq!(answer.output["text_truncated"], serde_json::json!(false));
+
+    rig.shutdown().await;
+}
+
+/// L2: a policy refusal crosses the wire as a settled result, so the
+/// tool reports the worker's reason as a typed error instead of a
+/// failed adapter run.
+#[tokio::test]
+async fn agent_run_surfaces_the_workers_policy_refusal() {
+    let rig = spawn_rig_with_policy(Some(kian_endpoint::RunPolicy {
+        allow: vec![kian_core::agent::AgentKind::Claude],
+        ..Default::default()
+    }))
+    .await;
+    let tool = RemoteAgentTool::new(Arc::clone(&rig.backend), "agent-box");
+
+    let refused = tool
+        .invoke(call(
+            "call-refused",
+            "agent_run",
+            serde_json::json!({"agent": "hermes", "prompt": "hello policy", "timeout_ms": 10_000}),
+        ))
+        .await
+        .unwrap();
+
+    assert!(refused.is_error, "was: {refused:?}");
+    assert_eq!(
+        refused.output["refused"]["code"],
+        serde_json::json!("agent_not_allowed")
+    );
+    assert_eq!(refused.output["text"], serde_json::json!(""));
+    assert_eq!(refused.output["timed_out"], serde_json::json!(false));
+    assert!(
+        refused.output["hint"]
+            .as_str()
+            .is_some_and(|hint| hint.contains("agents.policy")),
+        "was: {refused:?}"
+    );
 
     rig.shutdown().await;
 }
