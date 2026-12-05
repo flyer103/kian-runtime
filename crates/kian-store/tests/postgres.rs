@@ -1216,6 +1216,20 @@ async fn pg_archive_marker_commit_and_inputs() {
     // A terminal session with a consumed input row.
     let sid = SessionId::new();
     seed(&pg.store, sid, 4, Epoch(1)).await;
+    // Admission precedes the end: a terminal session refuses new inputs.
+    let row = InputRow {
+        id: Uuid::new_v4(),
+        session: sid,
+        payload: json!({"pg": true}),
+        admitted_at: T0,
+        eligible_at: T0,
+        idempotency_key: Some("pg-k1".into()),
+    };
+    pg.store.admit(row.clone()).await.expect("admit");
+    pg.store
+        .mark_consumed(sid, row.id, 2)
+        .await
+        .expect("consume");
     pg.store
         .append_end(
             sid,
@@ -1234,19 +1248,6 @@ async fn pg_archive_marker_commit_and_inputs() {
         )
         .await
         .expect("end write");
-    let row = InputRow {
-        id: Uuid::new_v4(),
-        session: sid,
-        payload: json!({"pg": true}),
-        admitted_at: T0,
-        eligible_at: T0,
-        idempotency_key: Some("pg-k1".into()),
-    };
-    pg.store.admit(row.clone()).await.expect("admit");
-    pg.store
-        .mark_consumed(sid, row.id, 2)
-        .await
-        .expect("consume");
 
     // Eligibility: terminal sessions only, with counts/bytes facts.
     let candidates = pg.store.archive_candidates().await.expect("candidates");
@@ -1345,6 +1346,22 @@ async fn pg_channel_receipts_keep_the_replay_guard_across_archival() {
 
     let sid = SessionId::new();
     seed(&pg.store, sid, 4, Epoch(1)).await;
+
+    // Admission precedes the end: a terminal session refuses new inputs.
+    let payload = json!({"kian": {"channel": "imessage", "type": "channel_event"}});
+    let consumed = input(sid, Some("chan:imessage:pg-guid"), T0, payload.clone());
+    let unconsumed = input(
+        sid,
+        Some("chan:imessage:pg-guid-pending"),
+        T0,
+        payload.clone(),
+    );
+    pg.store.admit(consumed.clone()).await.expect("admit");
+    pg.store.admit(unconsumed.clone()).await.expect("admit");
+    pg.store
+        .mark_consumed(sid, consumed.id, 2)
+        .await
+        .expect("consume");
     pg.store
         .append_end(
             sid,
@@ -1363,21 +1380,6 @@ async fn pg_channel_receipts_keep_the_replay_guard_across_archival() {
         )
         .await
         .expect("end write");
-
-    let payload = json!({"kian": {"channel": "imessage", "type": "channel_event"}});
-    let consumed = input(sid, Some("chan:imessage:pg-guid"), T0, payload.clone());
-    let unconsumed = input(
-        sid,
-        Some("chan:imessage:pg-guid-pending"),
-        T0,
-        payload.clone(),
-    );
-    pg.store.admit(consumed.clone()).await.expect("admit");
-    pg.store.admit(unconsumed.clone()).await.expect("admit");
-    pg.store
-        .mark_consumed(sid, consumed.id, 2)
-        .await
-        .expect("consume");
 
     let marker = kian_store::ArchivedMarker {
         session: sid,
