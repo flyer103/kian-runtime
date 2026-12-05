@@ -117,6 +117,7 @@ async fn agent_rows_round_trip_the_queue() {
         usage: None,
         partial: false,
         cancelled: false,
+        refused: None,
     };
     store
         .mark_done(

@@ -13,6 +13,7 @@ use tokio::net::TcpStream;
 
 use kian_endpoint::proto::RegisterToken;
 use kian_endpoint::{Endpoint, RegisterInfo, connect_registered};
+use kian_exec::proto::PROTOCOL_VERSION;
 use kian_exec::watchdog::{Clock, ManualClock, SystemClock};
 use kian_exec::{
     LeaveReason, MemberState, RegisteredWorker, RegistrationConfig, RegistrationListener,
@@ -435,7 +436,9 @@ async fn version_mismatch_refused_typed() {
     reader.read_line(&mut line).await.unwrap();
     assert_eq!(
         line.trim(),
-        "{\"type\":\"rejected\",\"reason\":\"version_mismatch\",\"detail\":\"server speaks KiandProto 5; worker announced 0\"}"
+        format!(
+            "{{\"type\":\"rejected\",\"reason\":\"version_mismatch\",\"detail\":\"server speaks KiandProto {PROTOCOL_VERSION}; worker announced 0\"}}"
+        )
     );
     // The connection is closed after the refusal — EOF follows.
     let mut trailing = String::new();
@@ -604,14 +607,12 @@ async fn worker_bye_marks_offline() {
 async fn rate_bound_closes_sixth_attempt_without_reading() {
     let clock = Arc::new(ManualClock::new(1_000_000));
     let (_listener, _sink, addr) = start_listener(vec![], clock.clone()).await;
+    let probe = format!(
+        "{{\"type\":\"register\",\"endpoint_id\":\"bad\",\"token\":\"wrong\",\"version\":{PROTOCOL_VERSION},\"max_concurrent\":1}}\n"
+    );
     for attempt in 0..5 {
         let mut stream = TcpStream::connect(addr).await.unwrap();
-        stream
-            .write_all(
-                b"{\"type\":\"register\",\"endpoint_id\":\"bad\",\"token\":\"wrong\",\"version\":5,\"max_concurrent\":1}\n",
-            )
-            .await
-            .unwrap();
+        stream.write_all(probe.as_bytes()).await.unwrap();
         let mut line = String::new();
         let n = BufReader::new(&mut stream)
             .read_line(&mut line)
@@ -622,12 +623,7 @@ async fn rate_bound_closes_sixth_attempt_without_reading() {
     }
     // 6th attempt from the same peer: closed without reading a frame.
     let mut stream = TcpStream::connect(addr).await.unwrap();
-    stream
-        .write_all(
-            b"{\"type\":\"register\",\"endpoint_id\":\"bad\",\"token\":\"wrong\",\"version\":5,\"max_concurrent\":1}\n",
-        )
-        .await
-        .unwrap();
+    stream.write_all(probe.as_bytes()).await.unwrap();
     let mut line = String::new();
     let outcome = tokio::time::timeout(
         Duration::from_secs(3),
@@ -647,12 +643,7 @@ async fn rate_bound_closes_sixth_attempt_without_reading() {
     // After the window passes, the peer is unblocked again.
     clock.advance_by(61_000);
     let mut stream = TcpStream::connect(addr).await.unwrap();
-    stream
-        .write_all(
-            b"{\"type\":\"register\",\"endpoint_id\":\"bad\",\"token\":\"wrong\",\"version\":5,\"max_concurrent\":1}\n",
-        )
-        .await
-        .unwrap();
+    stream.write_all(probe.as_bytes()).await.unwrap();
     let mut line = String::new();
     let n = BufReader::new(&mut stream)
         .read_line(&mut line)
@@ -741,12 +732,10 @@ async fn welcome_carries_directed_heartbeat_cadence() {
     let addr = listener.local_addr().unwrap();
 
     let mut stream = TcpStream::connect(addr).await.unwrap();
-    stream
-        .write_all(
-            b"{\"type\":\"register\",\"endpoint_id\":\"cadence\",\"token\":\"t0ken-not-a-secret\",\"version\":5,\"max_concurrent\":1}\n",
-        )
-        .await
-        .unwrap();
+    let register = format!(
+        "{{\"type\":\"register\",\"endpoint_id\":\"cadence\",\"token\":\"t0ken-not-a-secret\",\"version\":{PROTOCOL_VERSION},\"max_concurrent\":1}}\n"
+    );
+    stream.write_all(register.as_bytes()).await.unwrap();
     let mut line = String::new();
     BufReader::new(&mut stream)
         .read_line(&mut line)
@@ -754,6 +743,6 @@ async fn welcome_carries_directed_heartbeat_cadence() {
         .unwrap();
     assert_eq!(
         line.trim(),
-        "{\"type\":\"welcome\",\"v\":5,\"heartbeat_ms\":10000}"
+        format!("{{\"type\":\"welcome\",\"v\":{PROTOCOL_VERSION},\"heartbeat_ms\":10000}}")
     );
 }

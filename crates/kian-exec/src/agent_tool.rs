@@ -294,8 +294,14 @@ impl RemoteAgentTool {
             .await
         {
             Ok(outcome) => match outcome.to_agent() {
-                Ok(result) => (
-                    json!({
+                Ok(result) => {
+                    let refused = result.refused.as_ref().map(|r| {
+                        json!({
+                            "code": r.code,
+                            "message": r.message,
+                        })
+                    });
+                    let mut value = json!({
                         "text": result.text,
                         "exit_code": result.exit_code,
                         "timed_out": result.timed_out,
@@ -304,9 +310,23 @@ impl RemoteAgentTool {
                         "partial": result.partial,
                         "session_id": result.session_id,
                         "usage": result.usage,
-                    }),
-                    result.timed_out || result.exit_code != Some(0),
-                ),
+                    });
+                    // v7 (ADR-132): a refusal is a settlement, not an adapter
+                    // failure. Surface the typed reason and say that a retry
+                    // on this worker cannot succeed.
+                    if let Some(refused) = refused.clone() {
+                        value["refused"] = refused;
+                        value["hint"] = json!(
+                            "this worker's agents.policy declined the run; a retry on the same \
+                             worker is refused identically -- change the request or the worker \
+                             configuration, never retry with sleep"
+                        );
+                    }
+                    (
+                        value,
+                        result.refused.is_some() || result.timed_out || result.exit_code != Some(0),
+                    )
+                }
                 Err(e) => (json!({"error": e.to_string()}), true),
             },
             Err(ExecWaitError::Timeout { row, bound_ms }) => {

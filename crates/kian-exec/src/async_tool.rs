@@ -105,13 +105,26 @@ fn outcome_json(outcome: CommandOutcome) -> serde_json::Value {
             "stderr": result.stderr,
             "timed_out": result.timed_out,
         }),
-        CommandOutcome::Agent { result } => json!({
-            "text": result.text,
-            "exit_code": result.exit_code,
-            "timed_out": result.timed_out,
-            "stderr_tail": result.stderr_tail,
-            "text_truncated": result.text_truncated,
-        }),
+        CommandOutcome::Agent { result } => {
+            let refused = result.refused.as_ref().map(|r| {
+                json!({
+                    "code": r.code,
+                    "message": r.message,
+                })
+            });
+            let mut value = json!({
+                "text": result.text,
+                "exit_code": result.exit_code,
+                "timed_out": result.timed_out,
+                "stderr_tail": result.stderr_tail,
+                "text_truncated": result.text_truncated,
+            });
+            // v7 (ADR-132): the completion of a refused async run says so.
+            if let Some(refused) = refused {
+                value["refused"] = refused;
+            }
+            value
+        }
         CommandOutcome::Fs { result } => {
             json!({"fs": serde_json::to_value(&result).unwrap_or(serde_json::Value::Null)})
         }

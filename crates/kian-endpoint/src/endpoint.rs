@@ -677,6 +677,17 @@ impl Endpoint {
             finish_agent_cancelled(id, owner, outbound).await;
             return;
         }
+        if let Some(policy) = self.agent_settings.policy.as_ref()
+            && let Some(refusal) = policy.refusal(kind, &cmd, timeout_ms)
+        {
+            tracing::info!(
+                command_id = %id,
+                code = ?refusal.code,
+                "agent run refused by the worker run policy"
+            );
+            finish_agent_refused(id, refusal, owner, outbound).await;
+            return;
+        }
         let mut cancel_rx = self.register_agent_cancel(id);
         let started = Instant::now();
         let mut adapter_permit = None;
@@ -711,6 +722,7 @@ impl Endpoint {
                             usage: None,
                             partial: false,
                             cancelled: false,
+                            refused: None,
                         },
                     );
                     if let Some((cache, mut guard)) = owner {
@@ -967,6 +979,40 @@ impl ServerPeer {
 }
 
 /// Settle an agent run the server cancelled before the adapter ever started
+/// Settle a run the worker policy declined (v7, ADR-132). Nothing was
+/// spawned, so every outcome member stays at its "never ran" value; the
+/// reason is typed and the result is recorded in the endpoint cache like any
+/// other settlement, so a re-dispatch answers the same refusal.
+async fn finish_agent_refused(
+    id: CommandId,
+    refusal: kian_core::agent::AgentRefusal,
+    owner: Option<(Arc<ResultCache>, OwnerGuard)>,
+    outbound: &mpsc::Sender<EndpointFrame>,
+) {
+    let frame = EndpointFrame::agent_ok(
+        id,
+        kian_core::agent::AgentResult {
+            text: String::new(),
+            exit_code: None,
+            timed_out: false,
+            stderr_tail: None,
+            text_truncated: false,
+            session_id: None,
+            usage: None,
+            partial: false,
+            cancelled: false,
+            refused: Some(refusal),
+        },
+    );
+    if let Some((cache, mut guard)) = owner {
+        cache.record(id, frame.clone()).await;
+        guard.disarm();
+    }
+    if outbound.send(frame).await.is_err() {
+        tracing::warn!(command_id = %id, "agent refusal dropped: connection closed");
+    }
+}
+
 /// (v6, ADR-130). The result is recorded in the endpoint cache, so a
 /// re-dispatch of the same id answers with it instead of starting the agent.
 async fn finish_agent_cancelled(
@@ -986,6 +1032,7 @@ async fn finish_agent_cancelled(
             usage: None,
             partial: false,
             cancelled: true,
+            refused: None,
         },
     );
     if let Some((cache, mut guard)) = owner {
@@ -1442,6 +1489,79 @@ mod tests {
                 assert!(result.text.is_empty());
                 assert!(!result.timed_out);
                 assert_eq!(result.exit_code, None);
+            }
+            other => panic!("expected an agent result, got {other:?}"),
+        }
+        peer.bye().await.unwrap();
+    }
+
+    /// ADR-132: the run policy is evaluated before the adapter gate, so a
+    /// refused command settles a typed result on a worker that declares
+    /// nothing. An allowed command still reaches the gate and fails there —
+    /// proof that the refusal was the policy, not the declaration check.
+    #[tokio::test]
+    async fn a_policy_refusal_settles_before_the_adapter_gate() {
+        let executor = CountingExecutor::plain();
+        let mut settings = crate::agent::AgentSettings::default();
+        // Point hermes at a binary that cannot exist: if the policy did not
+        // refuse first, the run would fail at spawn instead.
+        settings
+            .bins
+            .insert("hermes".into(), "/nonexistent/kian-hermes".into());
+        settings.policy = Some(crate::agent::RunPolicy {
+            allow: vec![kian_core::agent::AgentKind::Claude],
+            cwd_roots: Vec::new(),
+            max_timeout_ms: None,
+        });
+        let endpoint = Arc::new(Endpoint::new("dev-box", Arc::new(executor)).with_agents(settings));
+        let mut peer = endpoint.embed();
+        peer.handshake(None).await.unwrap();
+
+        let refused_id = uuid::Uuid::new_v4();
+        peer.send(ServerFrame::AgentCommandFrame {
+            id: refused_id,
+            cmd: agent_cmd("hello"),
+        })
+        .await
+        .unwrap();
+        match result_for(&mut peer, refused_id).await {
+            EndpointFrame::AgentResultFrame { result, error, .. } => {
+                assert!(
+                    error.is_none(),
+                    "a refusal is a result, not an error: {error:?}"
+                );
+                let result = result.expect("a refusal settles a result");
+                let refusal = result.refused.expect("the reason is typed");
+                assert_eq!(
+                    refusal.code,
+                    kian_core::agent::AgentRefusalCode::AgentNotAllowed
+                );
+                assert!(result.text.is_empty());
+                assert!(!result.timed_out);
+                assert!(!result.partial);
+                assert!(!result.cancelled);
+                assert_eq!(result.exit_code, None);
+                assert!(result.stderr_tail.is_none());
+            }
+            other => panic!("expected an agent result, got {other:?}"),
+        }
+
+        // The same command re-dispatched under the same id answers from the
+        // recorded result and still never launches anything.
+        peer.send(ServerFrame::AgentCommandFrame {
+            id: refused_id,
+            cmd: agent_cmd("hello"),
+        })
+        .await
+        .unwrap();
+        match result_for(&mut peer, refused_id).await {
+            EndpointFrame::AgentResultFrame { result, error, .. } => {
+                assert!(error.is_none());
+                let refusal = result.unwrap().refused.expect("the refusal is recorded");
+                assert_eq!(
+                    refusal.code,
+                    kian_core::agent::AgentRefusalCode::AgentNotAllowed
+                );
             }
             other => panic!("expected an agent result, got {other:?}"),
         }

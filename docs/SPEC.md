@@ -534,7 +534,7 @@ ops method; one wire bump (v1 → v2) and one additive queue migration (v3 `kind
 | Live deployment | Owner deployment (Vultr + local worker + WeChat) redeployed at v2; the L3 fs round-trip through the WeChat Router path is an owner-run result | landed (owner L3) |
 | Binary/streaming/fs_edit/glob, symlink-proof sandbox | Out of scope (WORKER-MODEL §9) | deferred |
 
-### Worker-delegated local agents (KiandProto v6)
+### Worker-delegated local agents (KiandProto v7)
 
 Scope: a bound worker session drives the **worker's own** coding agents (`codex`, `claude`, `dsh`,
 `hermes`, `kimi`) as ordinary tool calls — `agent_run` (synchronous), `agent_start` (the async
@@ -544,11 +544,13 @@ only the adapters whose `--version` probe succeeded, and runs each command with 
 launch policy; the server sends a name, a prompt, a working directory, a kill bound, and optionally
 a resume handle and a queue priority, never argv, flags, environment or model. Decision records:
 [ADR-125](../design/decisions/ADR-125-worker-delegated-local-agents.md) and
-[ADR-128](../design/decisions/ADR-128-worker-agent-bounds-progress-resume.md); semantics:
+[ADR-128](../design/decisions/ADR-128-worker-agent-bounds-progress-resume.md),
+[ADR-130](../design/decisions/ADR-130-interrupting-a-worker-agent-run.md) and
+[ADR-132](../design/decisions/ADR-132-worker-run-policy-gate.md); semantics:
 [WORKER-MODEL](../design/WORKER-MODEL.md) §4.6/§6/§9; wire:
-[API-CONTRACT](../design/API-CONTRACT.md) §8.1/§8.3/§8.9. **No new event kind, no new HTTP route,
-no new ops method, no core seam change; three wire bumps (v3 → v4, v4 → v5, v5 → v6), one registry
-column, two async-job columns and one queue column.**
+[API-CONTRACT](../design/API-CONTRACT.md) §8.1/§8.3/§8.9/§8.10/§8.11. **No new event kind, no new
+HTTP route, no new ops method, no core seam change; four wire bumps (v3 → v4, v4 → v5, v5 → v6,
+v6 → v7), one registry column, two async-job columns and one queue column.**
 
 | Item | Contents | Status |
 |------|----------|--------|
@@ -563,6 +565,9 @@ column, two async-job columns and one queue column.**
 | Cancel semantics | `stop` on a live agent run, an `agent_run` wait bound that expires, and an abandoned `agent_status` observer all send `agent_cancel`; the worker kills the adapter's process group, reaps it, and settles `cancelled: true` with a null exit code; text already captured is kept with `partial: true`, and `stderr_tail` is omitted | landed |
 | Early and repeated cancel | A cancel that overtakes its command is remembered for 300 s (≤512 ids) and settles that run cancelled without starting an adapter; a cancel for an unknown or already-settled id is dropped, never restarts a run and exposes no oracle | landed |
 | Honest cancel reporting | `stop`, `agent_status` and an expired `agent_run` wait report `cancel_requested`; `false` means no route or no live row, and the run then ends at its own kill bound | landed |
+| Wire v7 policy refusal | `agent_result` gains an optional `refused {code, message}`; `code` is closed (`agent_not_allowed` / `cwd_missing` / `cwd_outside_roots` / `timeout_above_policy`); `PROTOCOL_VERSION = 7`; no migration; dual goldens; a v6 worker is refused `version_mismatch` rather than allowed to bypass the gate | landed |
+| Worker run policy | `agents.policy.allow` / `cwd_roots` / `max_timeout_ms` in `kiand` config, read once at startup; evaluated at dispatch before any adapter slot or process; every member can only tighten the adapter table, never add an adapter, widen a bound, or relax a path rule; roots canonicalized at startup and the run's `cwd` canonicalized again at dispatch | landed |
+| Refusal semantics | A policy refusal is a settled `agent_result` (empty text, null exit code, not timed out, not partial), cached like any result so the same command id never re-runs; the tool surface reports it as an error with a hint that the same worker will refuse the same request identically; no progress and no adapter slot are produced | landed |
 | Queue family | `exec_queue.kind = 'agent'` (no queue migration — TEXT, no CHECK) and `async_jobs.kind` (migration v8, `DEFAULT 'exec'`); agent rows share dispatch, settlement, bounded re-drive, the worker result cache and `queue_timeout` | landed |
 | Queue priority | `agent_start` sets `priority` in `[-100, 100]`; claims order `priority DESC, created_at ASC`; no preemption, lease change or bound escape | landed |
 | Catalog | `endpoint_registry.agents` (migration v7) written by the same declaration upsert as `capabilities`; `list_workers`/`kian workers` serve the live or cached list under `declaration_stale`; static pins declare none and refuse runs | landed |
@@ -571,7 +576,8 @@ column, two async-job columns and one queue column.**
 | Honest bounds | `AgentResult{text, exit_code, timed_out, stderr_tail, text_truncated}`: 1 MiB answer truncation, 4 KiB stderr tail, process-group kill at the run's bound, typed `spawn` error on a failed start, no fabricated answer | landed |
 | v5 result honesty | `session_id` present iff the CLI emitted one; `usage` omitted when unobserved (kimi reports none) and never invented as zero; `partial: true` iff a killed run returns the text that had arrived | landed |
 | Not a bridge | No `LoopDriver`, no event mapping, no live steer (a cancel kills the run and discards its answer rather than steering it); a resume handle continues a CLI session on the same worker only, never a kian session or a cross-worker migration ([HARNESS-BRIDGE](../design/HARNESS-BRIDGE.md) §0; ADR-049 stands) | landed (boundary) |
-| Live steer, approval bridging, cross-worker resume, progress as model-visible context, capability routing, transcript/attachments | Out of scope (WORKER-MODEL §9) | deferred |
+| Live steer, cross-worker resume, progress as model-visible context, capability-based routing of an agent run, transcript/attachments | Out of scope (WORKER-MODEL §9) | deferred |
+| Approval bridging | Not built: the adapter keeps its full-access flags and the only control is the worker's static `agents.policy`, an operator property of that machine rather than a question forwarded to a model ([ADR-132](../design/decisions/ADR-132-worker-run-policy-gate.md)) | deferred (replaced by the policy gate) |
 
 ### Thinking-mode reasoning replay (ADR-022)
 

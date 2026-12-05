@@ -1,4 +1,4 @@
-//! Worker-side local agent adapters (KiandProto v4, ADR-125).
+//! Worker-side local agent adapters (KiandProto v7, ADR-125/ADR-132).
 //!
 //! The worker owns the launch policy: one fixed argv template per closed
 //! adapter name, the binary resolved from `agents.bins` when configured,
@@ -20,8 +20,8 @@ use std::time::Duration;
 
 use kian_core::agent::{
     AGENT_PROGRESS_TEXT_MAX, AGENT_STDERR_TAIL_MAX, AGENT_TEXT_MAX, AGENT_TIMEOUT_DEFAULT_MS,
-    AgentCommand, AgentDeclaration, AgentKind, AgentPhase, AgentResult, AgentUsage,
-    clamp_timeout_ms, sanitize_version, tail_utf8, truncate_utf8,
+    AgentCommand, AgentDeclaration, AgentKind, AgentPhase, AgentRefusal, AgentRefusalCode,
+    AgentResult, AgentUsage, clamp_timeout_ms, sanitize_version, tail_utf8, truncate_utf8,
 };
 use kian_core::seams::ExecError;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -323,6 +323,104 @@ pub struct AgentSettings {
     pub models: BTreeMap<String, String>,
     /// Per-adapter run concurrency, default 1.
     pub max_concurrent: BTreeMap<String, usize>,
+    /// The worker-local run policy (`agents.policy`, v7, ADR-132). None
+    /// means no gate: every enabled adapter runs, under any directory the
+    /// daemon can reach, up to the timeout it was given.
+    pub policy: Option<RunPolicy>,
+}
+
+/// The worker-local run policy (`agents.policy`, v7, ADR-132).
+///
+/// Every field is optional and every rule narrows: it can remove an adapter
+/// from the closed vocabulary, restrict which directories a run may name and
+/// lower the timeout ceiling. It can never add an adapter, widen a root or
+/// raise a ceiling, and it never rewrites a request — a run that breaks it is
+/// refused, not repaired.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunPolicy {
+    /// Adapters this worker accepts runs for. Empty means every enabled
+    /// adapter.
+    pub allow: Vec<AgentKind>,
+    /// Canonical roots a run cwd must resolve under. Empty means no root
+    /// restriction. Canonicalized once at startup, so a symlink cannot walk
+    /// a later run out of them.
+    pub cwd_roots: Vec<std::path::PathBuf>,
+    /// Ceiling on one run's effective timeout. None means the kernel
+    /// ceiling.
+    pub max_timeout_ms: Option<u64>,
+}
+
+impl RunPolicy {
+    /// Evaluate this policy for one command: Some(refusal) when the worker
+    /// declines the run, None when it may proceed. `timeout_ms` is the
+    /// effective (already clamped) timeout the worker computed, so a
+    /// request above `max_timeout_ms` is refused rather than shortened.
+    #[must_use]
+    pub fn refusal(
+        &self,
+        kind: Option<AgentKind>,
+        cmd: &AgentCommand,
+        timeout_ms: u64,
+    ) -> Option<AgentRefusal> {
+        if !self.allow.is_empty() && !kind.is_some_and(|kind| self.allow.contains(&kind)) {
+            return Some(AgentRefusal {
+                code: AgentRefusalCode::AgentNotAllowed,
+                message: format!(
+                    "agent {:?} is not in this worker's agents.policy.allow list",
+                    cmd.agent
+                ),
+            });
+        }
+        if let Some(max) = self.max_timeout_ms
+            && timeout_ms > max
+        {
+            return Some(AgentRefusal {
+                code: AgentRefusalCode::TimeoutAbovePolicy,
+                message: format!(
+                    "requested timeout {timeout_ms} ms exceeds this worker's agents.policy.max_timeout_ms ({max} ms)"
+                ),
+            });
+        }
+        if self.cwd_roots.is_empty() {
+            return None;
+        }
+        let Some(cwd) = cmd.cwd.as_deref() else {
+            return Some(AgentRefusal {
+                code: AgentRefusalCode::CwdMissing,
+                message: "this worker's agents.policy.cwd_roots requires a run cwd; none was named"
+                    .to_string(),
+            });
+        };
+        if !resolves_under(&self.cwd_roots, cwd) {
+            return Some(AgentRefusal {
+                code: AgentRefusalCode::CwdOutsideRoots,
+                message: format!(
+                    "cwd {cwd:?} does not resolve under a root in this worker's agents.policy.cwd_roots"
+                ),
+            });
+        }
+        None
+    }
+}
+
+/// Whether `cwd` (resolved the way the adapter resolves it: absolute as
+/// given, relative against the daemon cwd) canonicalizes under one of the
+/// configured roots. A cwd that does not exist is not provably inside a
+/// root, so it is refused (fail closed).
+fn resolves_under(roots: &[std::path::PathBuf], cwd: &str) -> bool {
+    let path = Path::new(cwd);
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        match std::env::current_dir() {
+            Ok(base) => base.join(path),
+            Err(_) => return false,
+        }
+    };
+    let Ok(resolved) = std::fs::canonicalize(&absolute) else {
+        return false;
+    };
+    roots.iter().any(|root| resolved.starts_with(root))
 }
 
 impl Default for AgentSettings {
@@ -335,6 +433,7 @@ impl Default for AgentSettings {
             env_passthrough: Vec::new(),
             models: BTreeMap::new(),
             max_concurrent: BTreeMap::new(),
+            policy: None,
         }
     }
 }
@@ -609,6 +708,7 @@ pub async fn run_with_progress(
         usage,
         partial,
         cancelled,
+        refused: None,
     })
 }
 
@@ -934,6 +1034,113 @@ mod tests {
             timeout_ms: None,
             session_id: None,
             priority: 0,
+        }
+    }
+
+    fn policy(allow: &[AgentKind], roots: Vec<std::path::PathBuf>, max: Option<u64>) -> RunPolicy {
+        RunPolicy {
+            allow: allow.to_vec(),
+            cwd_roots: roots,
+            max_timeout_ms: max,
+        }
+    }
+
+    /// ADR-132: every rule narrows. An adapter outside the allow list and a
+    /// timeout above the ceiling are refused, never repaired.
+    #[test]
+    fn the_policy_narrows_and_never_rewrites() {
+        let cmd = command(AgentKind::Claude, None);
+        let allowed = policy(&[AgentKind::Claude], Vec::new(), None);
+        assert!(
+            allowed
+                .refusal(Some(AgentKind::Claude), &cmd, 60_000)
+                .is_none()
+        );
+        let refused = allowed
+            .refusal(Some(AgentKind::Codex), &cmd, 60_000)
+            .unwrap();
+        assert_eq!(refused.code, AgentRefusalCode::AgentNotAllowed);
+
+        let bounded = policy(&[], Vec::new(), Some(300_000));
+        assert!(
+            bounded
+                .refusal(Some(AgentKind::Claude), &cmd, 300_000)
+                .is_none()
+        );
+        let refused = bounded
+            .refusal(Some(AgentKind::Claude), &cmd, 300_001)
+            .unwrap();
+        assert_eq!(
+            refused.code,
+            AgentRefusalCode::TimeoutAbovePolicy,
+            "a request above the ceiling is refused, never shortened"
+        );
+    }
+
+    /// ADR-132: with roots configured, a run must name a cwd that resolves
+    /// inside one of them; a symlink cannot walk out.
+    #[test]
+    fn a_root_list_requires_a_cwd_inside_a_root() {
+        let dir = std::env::temp_dir().join(format!("kian-policy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("inside")).unwrap();
+        let root = std::fs::canonicalize(&dir).unwrap();
+        let outside = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let inside_path = root.join("inside");
+        let inside = inside_path.to_string_lossy().into_owned();
+        let outside = outside.to_string_lossy().into_owned();
+
+        let policy = policy(&[], vec![root.clone()], None);
+        assert!(
+            policy
+                .refusal(
+                    Some(AgentKind::Claude),
+                    &command(AgentKind::Claude, Some(inside.as_str())),
+                    1_000,
+                )
+                .is_none()
+        );
+        let refused = policy
+            .refusal(
+                Some(AgentKind::Claude),
+                &command(AgentKind::Claude, None),
+                1_000,
+            )
+            .unwrap();
+        assert_eq!(refused.code, AgentRefusalCode::CwdMissing);
+        let refused = policy
+            .refusal(
+                Some(AgentKind::Claude),
+                &command(AgentKind::Claude, Some(outside.as_str())),
+                1_000,
+            )
+            .unwrap();
+        assert_eq!(refused.code, AgentRefusalCode::CwdOutsideRoots);
+        // A cwd that does not exist is not provably inside a root.
+        let refused = policy
+            .refusal(
+                Some(AgentKind::Claude),
+                &command(AgentKind::Claude, Some("/nonexistent/kian/policy")),
+                1_000,
+            )
+            .unwrap();
+        assert_eq!(refused.code, AgentRefusalCode::CwdOutsideRoots);
+
+        #[cfg(unix)]
+        {
+            let link = root.join("escape");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            let refused = policy
+                .refusal(
+                    Some(AgentKind::Claude),
+                    &command(AgentKind::Claude, Some(link.to_str().unwrap())),
+                    1_000,
+                )
+                .unwrap();
+            assert_eq!(
+                refused.code,
+                AgentRefusalCode::CwdOutsideRoots,
+                "a symlink cannot walk out of a root"
+            );
         }
     }
 

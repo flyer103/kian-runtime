@@ -156,6 +156,33 @@ pub struct AgentsFile {
     /// runs of one adapter (default 1).
     #[serde(default)]
     pub max_concurrent: std::collections::BTreeMap<String, usize>,
+    /// ADR-132: a static, narrowing-only gate on delegated runs. Absent
+    /// means no gate (every enabled adapter, anywhere the daemon can
+    /// reach, up to the kernel timeout ceiling).
+    pub policy: Option<AgentsPolicyFile>,
+}
+
+/// The `agents.policy:` block of `kiand.yaml` (ADR-132).
+///
+/// The policy is static: it is validated once at startup and never
+/// reloaded, because a brake that can move while a run is in flight is not
+/// auditable. Every rule narrows; nothing here can add an adapter, widen a
+/// root or raise a ceiling.
+#[derive(Debug, Default, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentsPolicyFile {
+    /// Adapters this worker accepts runs for. Empty means every enabled
+    /// adapter.
+    #[serde(default)]
+    pub allow: Vec<String>,
+    /// Directories a run cwd must resolve under. Empty means no root
+    /// restriction. Each root must be an absolute, existing directory; it
+    /// is canonicalized here, once.
+    #[serde(default)]
+    pub cwd_roots: Vec<String>,
+    /// Ceiling on one run's timeout, within the kernel band and never
+    /// above the kernel ceiling.
+    pub max_timeout_ms: Option<u64>,
 }
 
 /// The resolved daemon configuration.
@@ -393,6 +420,7 @@ fn agents_from_file(file: AgentsFile) -> Result<kian_endpoint::AgentSettings, Co
             )));
         }
     }
+    let policy = file.policy.map(policy_from_file).transpose()?;
     Ok(kian_endpoint::AgentSettings {
         bins: file.bins,
         disabled: file.disabled,
@@ -401,6 +429,71 @@ fn agents_from_file(file: AgentsFile) -> Result<kian_endpoint::AgentSettings, Co
         env_passthrough: file.env_passthrough,
         models: file.models,
         max_concurrent: file.max_concurrent,
+        policy,
+    })
+}
+
+/// Translate the `agents.policy:` block (ADR-132) into the endpoint gate.
+/// Roots are canonicalized here, at startup, and a root that is relative,
+/// missing or not a directory fails closed — a policy that cannot be
+/// evaluated is a configuration error, never a silent pass.
+fn policy_from_file(file: AgentsPolicyFile) -> Result<kian_endpoint::RunPolicy, ConfigError> {
+    let mut allow = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for name in file.allow {
+        let Some(kind) = kian_core::agent::AgentKind::parse(&name) else {
+            return Err(ConfigError::Invalid(format!(
+                "agents.policy.allow: `{name}` is not a known adapter (use codex | claude | dsh | hermes | kimi)"
+            )));
+        };
+        if !seen.insert(name.clone()) {
+            return Err(ConfigError::Invalid(format!(
+                "agents.policy.allow: `{name}` is listed more than once"
+            )));
+        }
+        allow.push(kind);
+    }
+    let mut roots = Vec::new();
+    let mut seen_roots = std::collections::BTreeSet::new();
+    for root in file.cwd_roots {
+        let path = std::path::Path::new(&root);
+        if root.is_empty() || !path.is_absolute() {
+            return Err(ConfigError::Invalid(format!(
+                "agents.policy.cwd_roots: `{root}` must be a non-empty absolute path"
+            )));
+        }
+        let canonical = std::fs::canonicalize(path).map_err(|e| {
+            ConfigError::Invalid(format!(
+                "agents.policy.cwd_roots: `{root}` does not resolve: {e}"
+            ))
+        })?;
+        if !canonical.is_dir() {
+            return Err(ConfigError::Invalid(format!(
+                "agents.policy.cwd_roots: `{root}` is not a directory"
+            )));
+        }
+        if !seen_roots.insert(canonical.clone()) {
+            return Err(ConfigError::Invalid(format!(
+                "agents.policy.cwd_roots: `{root}` is listed more than once"
+            )));
+        }
+        roots.push(canonical);
+    }
+    let max_timeout_ms = file.max_timeout_ms;
+    if let Some(value) = max_timeout_ms
+        && !(kian_core::agent::AGENT_TIMEOUT_MIN_MS..=kian_core::agent::AGENT_TIMEOUT_MAX_MS)
+            .contains(&value)
+    {
+        return Err(ConfigError::Invalid(format!(
+            "agents.policy.max_timeout_ms must be within {}..={}",
+            kian_core::agent::AGENT_TIMEOUT_MIN_MS,
+            kian_core::agent::AGENT_TIMEOUT_MAX_MS
+        )));
+    }
+    Ok(kian_endpoint::RunPolicy {
+        allow,
+        cwd_roots: roots,
+        max_timeout_ms,
     })
 }
 
@@ -1033,6 +1126,75 @@ mod tests {
             1
         );
         assert_eq!(settings.env_passthrough, vec!["ANTHROPIC_AUTH_TOKEN"]);
+    }
+
+    /// ADR-132: an absent policy block is no gate (existing deployments
+    /// keep today's behaviour).
+    #[test]
+    fn an_absent_policy_is_no_gate() {
+        let file: AgentsFile = serde_yaml::from_str("disabled:\n  - kimi\n").unwrap();
+        let settings = agents_from_file(file).unwrap();
+        assert!(settings.policy.is_none());
+    }
+
+    /// ADR-132: a present policy resolves, and its roots are canonicalized
+    /// once at startup.
+    #[test]
+    fn a_policy_resolves_and_canonicalizes_roots() {
+        let dir = std::env::temp_dir().join(format!("kian-policy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let yaml = format!(
+            "policy:\n  allow: [claude, codex]\n  cwd_roots: [\"{}\"]\n  max_timeout_ms: 600000\n",
+            dir.display()
+        );
+        let file: AgentsFile = serde_yaml::from_str(&yaml).unwrap();
+        let settings = agents_from_file(file).unwrap();
+        let policy = settings.policy.expect("a present policy is a gate");
+        assert_eq!(
+            policy.allow,
+            vec![
+                kian_core::agent::AgentKind::Claude,
+                kian_core::agent::AgentKind::Codex
+            ]
+        );
+        assert_eq!(policy.max_timeout_ms, Some(600_000));
+        assert_eq!(policy.cwd_roots, vec![std::fs::canonicalize(&dir).unwrap()]);
+    }
+
+    /// ADR-132: a policy that cannot be evaluated is a startup error, never
+    /// a silent pass.
+    #[test]
+    fn a_policy_fails_closed() {
+        for (yaml, needle) in [
+            ("policy:\n  allow: [gpt]\n", "not a known adapter"),
+            (
+                "policy:\n  allow: [claude, claude]\n",
+                "listed more than once",
+            ),
+            ("policy:\n  cwd_roots: [relative/dir]\n", "absolute path"),
+            (
+                "policy:\n  cwd_roots: [\"/nonexistent/kian/root\"]\n",
+                "does not resolve",
+            ),
+            (
+                "policy:\n  max_timeout_ms: 999\n",
+                "max_timeout_ms must be within",
+            ),
+            (
+                "policy:\n  max_timeout_ms: 21600001\n",
+                "max_timeout_ms must be within",
+            ),
+        ] {
+            let file: AgentsFile = serde_yaml::from_str(yaml).unwrap();
+            let err = agents_from_file(file).unwrap_err();
+            assert!(err.to_string().contains(needle), "{yaml}: {err}");
+        }
+
+        // A field this policy does not define is rejected by the schema, not
+        // silently ignored.
+        let err =
+            serde_yaml::from_str::<AgentsFile>("policy:\n  allow_full_access: true\n").unwrap_err();
+        assert!(err.to_string().contains("unknown field"), "was: {err}");
     }
 
     #[test]

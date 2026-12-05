@@ -25,7 +25,7 @@ use kian_core::seams::{ExecCommand, ExecResult};
 /// Version of the KiandProto wire protocol implemented by this crate.
 /// Must equal `kian_endpoint::proto::PROTOCOL_VERSION` — asserted by the
 /// integration pairing tests.
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// Largest accepted frame line. Every legal v5 frame fits; a longer line
 /// is a transport error and closes the connection (ADR-128 T1).
@@ -533,7 +533,7 @@ mod tests {
                 "endpoint_id": "iphone",
                 "description": "iPhone worker",
                 "token": "t0ken-not-a-secret",
-                "version": 6,
+                "version": 7,
                 "max_concurrent": 1,
                 "capabilities": ["exec", "apple-calendar"],
                 "agents": [{"name": "codex", "version": "codex-cli 0.166.0"}]
@@ -756,6 +756,7 @@ mod tests {
                 }),
                 partial: false,
                 cancelled: false,
+                refused: None,
             },
         );
         assert_eq!(
@@ -958,6 +959,50 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<ServerFrame>(serde_json::to_value(&frame).unwrap()).unwrap(),
             frame
+        );
+    }
+    /// v7: a refusal is a settled result, not a command error. Every outcome
+    /// member stays at its "never ran" value and the reason is typed.
+    #[test]
+    fn v7_golden_agent_refusal_is_a_settled_result() {
+        let id = CommandId::nil();
+        let frame = EndpointFrame::agent_ok(
+            id,
+            kian_core::agent::AgentResult {
+                text: String::new(),
+                exit_code: None,
+                timed_out: false,
+                stderr_tail: None,
+                text_truncated: false,
+                session_id: None,
+                usage: None,
+                partial: false,
+                cancelled: false,
+                refused: Some(kian_core::agent::AgentRefusal {
+                    code: kian_core::agent::AgentRefusalCode::AgentNotAllowed,
+                    message: "agent is not allowed by this worker policy".into(),
+                }),
+            },
+        );
+        assert_eq!(
+            serde_json::to_value(&frame).unwrap(),
+            json!({
+                "type": "agent_result",
+                "id": "00000000-0000-0000-0000-000000000000",
+                "result": {
+                    "text": "",
+                    "exit_code": null,
+                    "timed_out": false,
+                    "stderr_tail": null,
+                    "text_truncated": false,
+                    "partial": false,
+                    "cancelled": false,
+                    "refused": {
+                        "code": "agent_not_allowed",
+                        "message": "agent is not allowed by this worker policy"
+                    }
+                }
+            })
         );
     }
 }

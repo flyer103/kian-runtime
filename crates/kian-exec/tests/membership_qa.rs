@@ -179,7 +179,7 @@ fn qa_ok_result() -> ExecResult {
 #[test]
 fn qa_frame_goldens_v1_value_equality_and_round_trip() {
     assert_eq!(
-        PROTOCOL_VERSION, 6,
+        PROTOCOL_VERSION, 7,
         "P1: server half is the current version"
     );
 
@@ -192,7 +192,7 @@ fn qa_frame_goldens_v1_value_equality_and_round_trip() {
             "endpoint_id": "builder-1",
             "description": "qa probe worker",
             "token": "t0ken-not-a-secret",
-            "version": 6,
+            "version": 7,
             "max_concurrent": 3,
         })
     );
@@ -213,7 +213,7 @@ fn qa_frame_goldens_v1_value_equality_and_round_trip() {
             "type": "register",
             "endpoint_id": "builder-1",
             "token": "t0ken-not-a-secret",
-            "version": 6,
+            "version": 7,
             "max_concurrent": 4,
         })
     );
@@ -278,7 +278,7 @@ fn qa_frame_goldens_v1_value_equality_and_round_trip() {
             heartbeat_ms: None,
         })
         .unwrap(),
-        serde_json::json!({"type": "welcome", "v": 6, "heartbeat_ms": null})
+        serde_json::json!({"type": "welcome", "v": 7, "heartbeat_ms": null})
     );
 
     // encode → decode line round-trip over every endpoint-frame variant.
