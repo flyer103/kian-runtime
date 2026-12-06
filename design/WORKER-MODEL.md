@@ -69,6 +69,29 @@ A route is tied to a live authenticated registration generation, not to computed
 
 Replacement is serialized per id; two registrations cannot create two live routes for one id. Membership transitions write no membership event history. Static pins and previously observed dynamic ids remain catalog rows. Known ids are never pruned: keeping them visible makes an offline-known binding honest, while pruning would turn a park into an apparent authority transfer.
 
+### 2.1 The live board read surface (serve only)
+
+The serving process exposes one read-only projection of the live directory at `GET /workers`
+([API-CONTRACT §5.6](API-CONTRACT.md), [ADR-134](decisions/ADR-134-worker-live-read-surface.md)).
+It is a display overlay:
+
+- `state` is the §2 predicate computed at the request's `now_ms`; a registry-only id is
+  `offline`, and after a serve restart every id is `offline` until a new registration.
+- Display fields come from the live accepted declaration when a member exists and from the
+  durable registry cache otherwise (`declaration_stale`).
+- It reads no event stream and writes no inbox row, event, wake or execution fact, and adds no
+  metrics key; its one durable read is the same indexed `endpoint_registry` projection
+  `list_workers` performs.
+- The route is always present; without an assembled `superagent:` bundle it answers 404
+  `worker_board_unavailable` (never an empty board), and a bundle with no worker surface answers
+  503 `worker_board_unconfigured`.
+- No authority moves with it: admission, routing, busy checks and release eligibility read the
+  live directory in-process, never this response.
+
+The `kian workers` CLI board stays the durable view (its process has no live connection, so its
+state is always `offline`), and `list_workers` stays the model view. `bound_session`/
+`bound_thread` appear only in those two; the HTTP board omits them in v1.
+
 ## 3. Binding and release
 
 ### 3.1 Binding is durable, derived, and immutable
@@ -540,9 +563,11 @@ to another worker.
   spawn legality, or release eligibility.
 - **No public listener by default.** Hosted multi-tenant identity is not claimed by the bearer-token
   boundary.
-- **No new event kind, membership table, HTTP route, or metrics key.** The durable model is the
+- **No new event kind, membership table, write route, or metrics key.** The durable model is the
   existing worker-session stream, command queue, and one registry row per known id. There is no
-  separate membership table.
+  separate membership table. The single additive HTTP surface is the display-only live board of
+  §2.1 ([ADR-134](decisions/ADR-134-worker-live-read-surface.md)); it carries no authority and
+  changes no durable shape.
 - **No new operational surface beyond release.** The worker domain defines `release_worker` and the
   configuration keys `workers.listen`, `workers.token_env`, `workers.tokens`,
   `workers.enrolled_only`, `workers.allow_public`, `workers.offline_after_ms`,

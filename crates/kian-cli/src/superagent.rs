@@ -746,6 +746,44 @@ impl StoreWorkerDirectory {
     }
 }
 
+/// The `GET /workers` body for one membership snapshot — a pure function
+/// of the rows the directory port returns (WORKER-MODEL §2.1, API-CONTRACT
+/// §5.6). The row is the `kian workers --json` row shape minus
+/// `bound_session`/`bound_thread` (those cost a store projection per
+/// request and stay CLI/Router-only), plus `declaration_stale`.
+///
+/// Display fields are nullable rather than absent so the shape stays
+/// stable: `protocol_version`/`description` are `null` until a worker
+/// declares them.
+#[must_use]
+pub fn worker_board_payload(
+    now_ms: u64,
+    offline_after_ms: u64,
+    members: Vec<MemberView>,
+) -> serde_json::Value {
+    let workers: Vec<serde_json::Value> = members
+        .into_iter()
+        .map(|member| {
+            serde_json::json!({
+                "id": member.id,
+                "state": member.state.as_str(),
+                "last_seen_ms": member.last_seen_ms,
+                "protocol_version": member.version,
+                "description": member.description,
+                "capabilities": member.capabilities,
+                "agents": member.agents,
+                "declaration_stale": member.declaration_stale,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "view": "live",
+        "now_ms": now_ms,
+        "offline_after_ms": offline_after_ms,
+        "workers": workers,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Per-worker routing selection (ADR-020, D8/D15/D16 — I2)
 // ---------------------------------------------------------------------------
@@ -2829,6 +2867,42 @@ impl crate::bundle::BundleRuntime for SuperAgentRuntime {
         Box::pin(self.metrics_report(store))
     }
 
+    /// The live worker board (WORKER-MODEL §2.1): the same read-only
+    /// directory port `list_workers` consults — static config ids, the live
+    /// runtime directory and the durable registry display cache — sampled
+    /// once. No write, no wake, no event.
+    fn worker_board<'a>(
+        &'a self,
+    ) -> BoxFuture<'a, Result<serde_json::Value, crate::bundle::WorkerBoardError>> {
+        Box::pin(async move {
+            let Some(remote) = self.remote.as_ref() else {
+                return Err(crate::bundle::WorkerBoardError::Unconfigured);
+            };
+            let offline_after_ms = remote
+                .workers
+                .as_ref()
+                .map(|workers| workers.offline_after_ms)
+                .unwrap_or(30_000);
+            let directory = remote
+                .workers
+                .as_ref()
+                .map(|workers| Arc::clone(&workers.directory))
+                .unwrap_or_else(kian_exec::WorkerDirectory::new);
+            let port: Arc<dyn kian_superagent::WorkerDirectoryPort> = StoreWorkerDirectory::new(
+                Arc::clone(&remote.backend),
+                directory,
+                remote.endpoints.clone(),
+                offline_after_ms,
+            );
+            let now_ms = wall_clock_ms();
+            let members = port
+                .members()
+                .await
+                .map_err(|error| crate::bundle::WorkerBoardError::Registry(error.to_string()))?;
+            Ok(worker_board_payload(now_ms, offline_after_ms, members))
+        })
+    }
+
     fn mock_channels(&self) -> Vec<String> {
         self.channels.keys().cloned().collect()
     }
@@ -2868,6 +2942,47 @@ impl crate::bundle::BundleRuntime for SuperAgentRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_worker_board_keeps_one_row_per_member_and_no_bound_fields() {
+        let live = MemberView {
+            id: "mac-mini".into(),
+            description: Some("the Mac".into()),
+            version: Some(7),
+            capabilities: vec!["fs".into()],
+            agents: Vec::new(),
+            declaration_stale: false,
+            state: kian_superagent::MemberState::Online,
+            last_seen_ms: 1_700_000_000_000,
+        };
+        let registry_only = MemberView {
+            id: "vultr-builder".into(),
+            description: None,
+            version: None,
+            capabilities: Vec::new(),
+            agents: Vec::new(),
+            declaration_stale: true,
+            state: kian_superagent::MemberState::Offline,
+            last_seen_ms: 0,
+        };
+        let board = worker_board_payload(1_700_000_000_100, 30_000, vec![live, registry_only]);
+        assert_eq!(board["view"], "live");
+        assert_eq!(board["now_ms"], 1_700_000_000_100u64);
+        assert_eq!(board["offline_after_ms"], 30_000u64);
+        let workers = board["workers"].as_array().expect("workers array");
+        assert_eq!(workers.len(), 2);
+        assert_eq!(workers[0]["id"], "mac-mini");
+        assert_eq!(workers[0]["state"], "online");
+        assert_eq!(workers[0]["last_seen_ms"], 1_700_000_000_000u64);
+        assert_eq!(workers[0]["protocol_version"], 7);
+        assert_eq!(workers[0]["declaration_stale"], false);
+        assert_eq!(workers[1]["state"], "offline");
+        assert_eq!(workers[1]["declaration_stale"], true);
+        assert!(workers[1]["description"].is_null());
+        assert!(workers[1]["protocol_version"].is_null());
+        assert!(workers[0].get("bound_session").is_none());
+        assert!(workers[0].get("bound_thread").is_none());
+    }
 
     #[test]
     fn an_unconsumable_media_envelope_is_stripped_before_admission() {

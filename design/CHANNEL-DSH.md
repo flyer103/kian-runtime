@@ -79,11 +79,12 @@ or the bridge queued it. Two consequences bind the design:
   URL, which is why §4 requires an explicit origin/header guard.
 - The client bundle is served same-origin from `/plugins`; it can `require` only the shell seed
   modules (React, the UI primitives, the slot registry). It cannot read files or secrets.
-- The app-wide panel is the root-scoped keyed slot `main`: the plugin opens it with
-  `ctx.layout.selectPanel(id)`, registers a `sidebar.panellist` entry carrying the same id, and
-  renders with `ctx.slots.inject('main', ...)` plus
-  `ctx.slots.register({name: 'main', key: id, locale, ...}, Component)`. The shipped plugin manager
-  renders its page exactly this way.
+- The app-wide panel is the root-scoped keyed slot `main`, rendered with
+  `ctx.slots.inject('main', ...)` plus `ctx.slots.register({name: 'main', key: id, locale, ...},
+  Component)` — the shape the shipped plugin manager uses. A `sidebar.panellist` entry carrying
+  the same id is what opens it: when the entry is chosen the sidebar selects the same-named keyed
+  `main` entry, so the bundle needs no `ctx.layout.selectPanel` call of its own (observed on
+  0.2.2-rc.5).
 - The right side is the `sidebarRightTabs` registry plus the `sidebar.right.pane.tab` slot
   (verified in `dsh-side-chat`). One bundle may contribute both mounts.
 - The plugin API has no version gate; a DSH upgrade may change it. This is a deployment risk, not
@@ -311,6 +312,7 @@ GET  /dsh-kian/api/health
 GET  /dsh-kian/api/history?since_seq=<u64>&wait_ms=<0..25000>
 GET  /dsh-kian/api/stream?since_seq=<u64>          (SSE)
 POST /dsh-kian/api/send                            {"text","client_id"}
+GET  /dsh-kian/api/workers                          (live board, ADR-134)
 ```
 
 - The host reads `~/.config/kian/dsh-kian.json` (`{"bridge_url":"http://127.0.0.1:7421",
@@ -322,6 +324,14 @@ POST /dsh-kian/api/send                            {"text","client_id"}
 - `stream` serves `text/event-stream`; each event is `id: <seq>` plus `data: <row JSON>`;
   a heartbeat comment is written every 15 s; the loop ends on client abort or on a bridge failure it
   cannot retry. The client reconnects with its last seen seq.
+- `workers` forwards to the kian deployment's `GET /workers` (API-CONTRACT §5.6) at `kian_url`
+  (default `http://127.0.0.1:7433`, a second SSH forward). It carries no bridge token and collapses
+  every non-200 kernel answer — 404 `worker_board_unavailable`, 503
+  `worker_board_unconfigured`, 500 `worker_board_unreadable`, and an unreachable tunnel — into one
+  `503 workers_unavailable` with `retry_safe: true` and no body echo, because the panel's only
+  honest rendering of all four is `unknown`, never a zero count. The kernel's status code is not
+  passed through: the panel has no use for the distinction and the plugin must not leak upstream
+  bodies.
 - The bridge token never reaches the browser: the client bundle talks only to `/dsh-kian/api/*`.
 
 ### 4.2 Request guard (CSRF and local exposure)
@@ -343,9 +353,9 @@ boundary (§8): it can read the token file or talk to the bridge directly.
 The plugin contributes **one** conversation view at **two** mount points, both inside the DSH
 app:
 
-- **Main panel** — the app-wide root-scoped `main` keyed slot, selected with
-  `ctx.layout.selectPanel('kian')` and opened from its `sidebar.panellist` entry (same id). The view
-  owns the full centre column, like the Plugins page.
+- **Main panel** — the app-wide root-scoped `main` keyed slot, opened from its
+  `sidebar.panellist` entry (same id; the sidebar selects the matching keyed `main` entry). The
+  view owns the full centre column, like the Plugins page.
 - **Right-sidebar tab** — the `sidebarRightTabs` registry with its body in
   `sidebar.right.pane.tab`, so kian sits beside the conversation like a chat drawer.
 
@@ -364,6 +374,10 @@ cross-instance coordination (rows are `seq`-ordered and deduplicated by `seq`). 
 - A failed send stays in the composer with a retry affordance that reuses the same `client_id`.
 - A bridge-unreachable banner is driven by `health` polled every 10 s; it never clears queued
   input and never pretends a message was delivered.
+- A worker badge in the panel header polls `workers` every 10 s and shows `online`/`draining`
+  counts plus the worker list on hover; it is display-only (no release, no interrupt), shows sample
+  age from the response's `now_ms`, and reads `unknown` — never zero — while the proxy or the
+  tunnel is down. A worker poll failure never changes the bridge status line.
 - New rows scroll into view only when the view is already at the bottom; a "jump to latest"
   affordance appears otherwise.
 - No editing, deleting, reactions, read receipts, typing indicators or attachments (§11).
@@ -543,7 +557,8 @@ the service user); both values must be identical.
 `~/.config/kian/dsh-kian.json`, mode `0600`:
 
 ```json
-{"bridge_url": "http://127.0.0.1:7421", "token_file": "~/.config/kian/dsh-bridge.token"}
+{"bridge_url": "http://127.0.0.1:7421", "token_file": "~/.config/kian/dsh-bridge.token",
+ "kian_url": "http://127.0.0.1:7433"}
 ```
 
 ### 7.4 CLI contract
@@ -577,6 +592,9 @@ Read-only preflight, mirroring `kian-ext-host imessage check`:
 - The panel can therefore issue owner-level asks (including confirmation answers); the kernel still
   owns what a trusted input may authorise. Contrast: WeChat/iMessage are untrusted because remote
   third parties can send to them; the dsh channel has no remote sender path.
+- The worker board (§4.1, ADR-134) crosses the same boundary: it exposes worker ids, descriptions,
+  capabilities and agents over the same loopback-plus-tunnel path, never a token or a prompt; the
+  kian route itself is unauthenticated inside v0's deployment boundary (API-CONTRACT §2.4).
 - Residual risks: DSH plugin API unversioned (§2.3); Electron `Origin` behaviour unverified
   (§13.3); a compromised DSH renderer would speak with owner authority unless the plugin route
   guard is enforced — it is, and it never exposes the token to the renderer.
@@ -684,29 +702,46 @@ HTTP, L3 = real Mac + real VPS.
 5. `kian-ext-host dsh check` reports healthy, then unauthorized after a token rotation;
 6. the panel shows the bridge-unreachable banner only while the bridge is actually down.
 
-**Status (2026-12-05).** Rows 1–5 passed at the transport level on a real Mac and a real VPS
-(details in `docs/runbook-dsh-kian.md` §7); the panel half of row 1 and all of row 6 wait on the
-first external-bundle load in the DSH app (§13.1). Test-level evidence:
+**Status (2026-12-05).** All six rows passed on a real Mac and a real VPS (details in
+`docs/runbook-dsh-kian.md` §7): rows 1–5 at the transport level with curl standing in for the panel,
+then the plugin was loaded into the DSH desktop profile and the panel halves of rows 1 and 6 were
+observed live — one composer round trip through the panel, the right-sidebar mount rendering the
+same rows, and the bridge-unreachable banner appearing while the bridge was stopped and clearing
+when it returned. Test-level evidence:
 `cargo test -p kian-ext-dsh-channel` (16 unit + 13 integration), `-p kian-ext-dsh-bridge` (47),
 `-p kian-ext-host` (35 lib + 14 assembly + 7 dsh-check), and `node --test` in `dsh-kian` (20).
+
+**Worker badge (S4, ADR-134).** Kernel: L1 row-shape test and status/code mapping tests, plus an L2
+kernel-only serve that answers `404 worker_board_unavailable` while `/healthz` and `/metrics` stay
+served (`cargo test -p kian-cli --lib worker_board`, `--test worker_board`). Deployed, on a real
+DSH 0.2.2-rc.5 window: the status bar showed `2 online`, matching the board rows of both members;
+stopping the `-L 7433` forward (the remote forward for chat left up) turned the badge to
+`workers unknown` with the conversation still rendering and the composer usable, and restoring the
+forward returned it to `2 online`. The board itself answered 200 through the tunnel at every
+sample of a serve restart (the restart is sub-second); immediately after it the rows were
+`state: online, declaration_stale: true` from the registry cache and flipped to
+`declaration_stale: false` once the workers re-registered — the live-vs-cache split observed
+rather than inferred, and the reason no all-offline window appeared (§13.11). Remaining gaps:
+the hover/focus member list was not exercised (macOS AX hover is unavailable for this web
+content), and no live `draining`/`offline` transition was produced (no draining worker).
+`node --test` in `dsh-kian` covers the proxy and badge helpers (29 tests).
 
 ## 13. UNVERIFIED and what the L3 run closed (must stay visible)
 
 The 2026-12-05 L3 run is the source of every *closed* claim below; each entry states its status so
 a reader can separate what was observed from what is still inference.
 
-1. **DSH plugin packaging on 0.2.2-rc.5** — *open.* The plugin is installed in the desktop profile
-   (`dsh plugin --profile desktop add`), but the app has not been restarted to load the client
-   bundle, so neither mount has been exercised by an external bundle yet. The shell require seed
-   and the bundle loader remain inferred from `dsh-side-chat` and the app bundle; the main panel
-   comes from `ui-layout`/`ui-plugin-manager` (`main` keyed slot, `sidebar.panellist` entry,
-   `ctx.layout.selectPanel`) and the right tab from `ui-sidebar-right`.
+1. **DSH plugin packaging on 0.2.2-rc.5** — *closed 2026-12-05.* The plugin installed into the
+   desktop profile is loaded as an external bundle: the Kian `sidebar.panellist` entry opens the
+   keyed `main` panel, the right-sidebar tab registers and renders the same rows, history backfills
+   and live rows stream, and a composer round trip completes. The shell require seed, the bundle
+   loader and both mount seams are observed, not inferred from `dsh-side-chat`.
 2. **Cross-compilation and VPS deploy** — *closed 2026-12-05.* `cargo zigbuild` produced both
    binaries; the bridge runs as a LaunchAgent on the Mac and `kian-ext-host` is installed on the
    VPS as `/opt/kian/bin/kian`, serving the `dsh` channel.
-3. **Electron `Origin` behaviour** — *open.* Whether the renderer's fetch to a same-origin plugin
-   route carries `Origin` (and what value) is unverified; the guard treats an absent `Origin` as
-   allowed only with the custom header, the conservative choice either way.
+3. **Electron `Origin` behaviour** — *closed 2026-12-05.* The renderer's same-origin fetches to
+   the plugin routes (`history`, `stream`, `send`, `health`) pass the guard's origin check, so the
+   renderer sends either no `Origin` or a matching one; a mismatching `Origin` stays forbidden.
 4. **Duplicate window on adapter crash** — *open, not observed.* A crash between the spool insert
    and the receipt return can duplicate one message. The 2026-12-05 crash run (`kill -9` with two
    spooled rows) produced no duplicate, so the window is untriggered, not closed; phase 1 has no
@@ -725,6 +760,15 @@ a reader can separate what was observed from what is still inference.
 10. **Cross-direction cursor exhaustion** — *closed.* The shared-seq cursor rule (§3.2) is covered
     by `a_row_of_the_other_direction_does_not_fake_a_gap` (plus the pruning/gap store tests), and
     the deployed build's journal shows no repeating `cursor gap` audit lines.
+11. **Worker badge rendering and its transitions** — *closed 2026-12-05 for the badge rows,* with
+    three stated caveats. Observed live: `2 online` matching the board, `workers unknown` with the
+    `-L 7433` forward down while chat kept working, and the count returning after the forward came
+    back. Not observed: (a) the hover/focus member list — macOS accessibility hover is unavailable
+    for this web content and the check would need a physical pointer, so only the collapsed text
+    is proven; (b) an all-offline window after a serve restart — the restart is sub-second and the
+    registry cache answers `online` with a fresh heartbeat, so the honest states are
+    `declaration_stale: true` then `false`, never a fabricated offline; (c) a live
+    `online -> draining -> offline` transition, because no worker was draining during the run.
 
 ## 14. Delivery slices
 
@@ -741,6 +785,9 @@ and deployable in this order:
   first, then config); config entries; plugin install; L3 runs; `docs/runbook-dsh-kian.md`,
   `docs/advanced.md` channels section, README pointers, this document and ADR-133 final.
   Exit: L3 rows pass and the runbook records them.
+- **S4 — worker badge (ADR-134).** The kernel's `GET /workers` read surface, the plugin's
+  `/dsh-kian/api/workers` proxy and the panel badge, plus the second SSH forward. Shares the S3
+  deployment; exit: the §12 worker-badge rows pass.
 
 Rollback: remove the `dsh` channel and subscription from `kian.yaml` and restart (the channel
 disappears; kernel-owned state is unaffected), unload the two LaunchAgents, uninstall the plugin.
@@ -752,7 +799,8 @@ The spool and bridge DB are inert files.
   only when both sides tolerate their absence in the same change; a renamed, removed or re-typed
   field, or a changed route meaning, bumps the protocol and the adapter refuses the old bridge.
 - A change to §4, §5 or §6 updates this document and the ADR in the same change; a kernel-seam
-  change follows ADR-100/103.
+  change follows ADR-100/103. The worker board (§4.1) is additionally owned by API-CONTRACT §5.6 and
+  ADR-134: a change to its route or row shape updates those two in the same change.
 - The bridge and the adapter each carry the ABI's sample fixtures as JSON files, and each side
   asserts against its copy, so a renamed field fails a test on both sides.
 - This document is the single home for the dsh transport's semantics; the runbook is procedure,
