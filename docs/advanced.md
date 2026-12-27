@@ -497,6 +497,16 @@ For an operator-visible long run, a worker starts work with `agent_start` and fo
 `wait_ms` is bounded by 30000 and returns early when the job's status or progress object changes.
 Each call is an ordinary tool result in the worker's session stream, so a read surface such as the
 DSH panel can display the progress phase and text without exposing the worker's private reasoning.
+Set `timeout_ms` on `agent_start` for long implementations: it is the worker-side kill bound and
+also lets the server size the async execution wait to the run. When omitted, the server allows the
+agent default (30 minutes) instead of deriving the wait from `workers.queue_timeout_ms`.
+
+A worker with a live `agent_start` job does not become terminal when its loop settles or stops:
+it parks as `awaiting_input` (resumable) without writing `thread/completed` or a parent report.
+The arrived `async_result` input resumes the same worker session and wakes it to continue, so a
+multi-step implementation need not complete inside the iteration that started the job. Keep
+`drain.max_iterations` high enough for the worker's research and implementation turns (the default
+is 32; a long multi-step delegation can exhaust it before the result arrives).
 
 A worker that sets `agents.policy` refuses a run before starting anything: the adapter is not
 allowed, the working directory is missing or outside the roots, or the requested bound exceeds the

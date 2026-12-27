@@ -240,6 +240,11 @@ pub enum LoopOutcome {
     /// the projection the gate evaluated (`limit`, `raised`, `spent`,
     /// `estimate`), carried for the end-of-drain audit line.
     AwaitingBudget { budget: Value },
+    /// A worker still has live async jobs. The drain ends
+    /// `awaiting_input` (resumable, running -> idle) without writing the
+    /// completion pair or parent report; the async completion admits to
+    /// the same session and wakes it to continue.
+    AwaitingAsync,
 }
 
 /// Stop reason prefix a resident loop (the Router, the watchdog) emits

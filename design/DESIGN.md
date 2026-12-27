@@ -1253,7 +1253,10 @@ graph LR
  (invariant 1); the completion is promoted at the next safe boundary as a normal message.
  `stop` marks the job `cancelled` and kills best-effort (the v0 wire has no kill frame); the
  cancelled completion still lands, labeled `cancelled`. Completions to terminal sessions drop
- with an audit line. The pair mounts on the Router/Worker profiles config-gated
+ with an audit line. A worker with a live async job parks as `awaiting_input` instead of ending
+ terminally, so the completion resumes the same worker stream; the job's `timeout_ms` (or the
+ 30-minute agent default when absent) sizes the async execution wait. The pair mounts on the
+ Router/Worker profiles config-gated
  (`superagent.async_tools`, default off).
 - **Watchdog Session v2 **: the article's §6 progress judge — a *model-in-the-loop* resident
  session, not a health poll. It is a worker-template agent (own strong `main` slot) whose tools

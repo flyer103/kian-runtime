@@ -1300,6 +1300,8 @@ enum Supervised {
     },
     /// The token budget gate refused the next provider request (ADR-055).
     AwaitingBudget,
+    /// A worker still has live async jobs; park the session resumably.
+    AwaitingAsync,
     /// The driver stream ended without a terminal outcome — treated as
     /// an honest failure, never `completed` (constraint 7).
     StreamEnded,
@@ -2855,6 +2857,17 @@ where
                     end_reason = EndReason::AwaitingBudget;
                     break 'episodes;
                 }
+                Supervised::AwaitingAsync => {
+                    if ctx.has_eligible_inputs().await? {
+                        continue 'episodes;
+                    }
+                    tracing::info!(
+                        session = %session.0,
+                        "worker awaiting async job completion: ending awaiting_input"
+                    );
+                    end_reason = EndReason::AwaitingInput;
+                    break 'episodes;
+                }
                 Supervised::StreamEnded => {
                     tracing::warn!(session = %session.0, "driver stream ended without settling");
                     end_reason = EndReason::Failed;
@@ -2968,6 +2981,13 @@ where
                         Supervised::Interrupted
                     } else {
                         Supervised::AwaitingBudget
+                    }
+                }
+                LoopOutcome::AwaitingAsync => {
+                    if interrupted() {
+                        Supervised::Interrupted
+                    } else {
+                        Supervised::AwaitingAsync
                     }
                 }
             };
@@ -7429,6 +7449,54 @@ mod tests {
                 reason: EndReason::Completed
             }
         ));
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn awaiting_async_is_resumable_by_a_completion_input() {
+        let (store, path) = open_store().await;
+        let driver = Arc::new(ScriptedDriver::scripted(vec![
+            vec![
+                Step::BeginTurn,
+                Step::EndTurn,
+                Step::Outcome(LoopOutcome::AwaitingAsync),
+            ],
+            vec![Step::Outcome(LoopOutcome::Settled)],
+        ]));
+        let eng = engine(&store, Arc::clone(&driver));
+        let sid = eng.create_session().await.expect("session");
+        eng.admit(sid, json!("long implementation"), Some("k1".into()))
+            .await
+            .expect("admit");
+        assert!(
+            wait_for(5_000, || async {
+                events_of(&store, sid).await.last().is_some_and(|e| {
+                    matches!(
+                        e.kind,
+                        EventKind::SessionEnded {
+                            reason: EndReason::AwaitingInput
+                        }
+                    )
+                })
+            })
+            .await,
+            "the worker parks awaiting the async completion"
+        );
+        assert_eq!(projection_of(&store, sid).await, SessionState::Idle);
+        eng.admit(
+            sid,
+            json!({"kian": {"type": "async_result", "job_id": "job-1", "status": "done"}}),
+            Some("async-result:job-1".into()),
+        )
+        .await
+        .expect("completion admit");
+        assert!(
+            wait_for(5_000, || async {
+                projection_of(&store, sid).await == SessionState::Completed
+            })
+            .await,
+            "the completion input resumes the same worker session"
+        );
         cleanup(&path);
     }
 

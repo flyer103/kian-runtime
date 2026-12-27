@@ -1726,6 +1726,71 @@ pub fn thread_liveness(worker_events: &[Event]) -> ThreadLiveness {
     liveness
 }
 
+/// Counts agent jobs started by this stream (`agent_start` tool results)
+/// whose `async_result` completion input has not been admitted yet. The
+/// completion envelope's `job_id` is the same id the `agent_start` result
+/// carried, so the stream itself is the source of truth — no process state
+/// or execution-store dependency is needed here.
+#[must_use]
+pub fn pending_async_jobs(events: &[Event]) -> usize {
+    let mut calls: BTreeMap<String, String> = BTreeMap::new();
+    let mut pending: BTreeMap<String, ()> = BTreeMap::new();
+    for event in events {
+        match &event.kind {
+            EventKind::ToolCall => {
+                let Some(content) = event.bytes.get("content") else {
+                    continue;
+                };
+                let (Some(id), Some(name)) = (
+                    content.get("id").and_then(Value::as_str),
+                    content.get("name").and_then(Value::as_str),
+                ) else {
+                    continue;
+                };
+                calls.insert(id.to_string(), name.to_string());
+            }
+            EventKind::ToolResult => {
+                let Some(content) = event.bytes.get("content") else {
+                    continue;
+                };
+                if content.get("is_error").and_then(Value::as_bool) == Some(true) {
+                    continue;
+                }
+                let Some(call_id) = content.get("call_id").and_then(Value::as_str) else {
+                    continue;
+                };
+                if calls.get(call_id).map(String::as_str) != Some("agent_start") {
+                    continue;
+                }
+                if let Some(job_id) = content
+                    .get("output")
+                    .and_then(|output| output.get("job_id"))
+                    .and_then(Value::as_str)
+                {
+                    pending.insert(job_id.to_string(), ());
+                }
+            }
+            EventKind::InputAdmitted => {
+                let Some(kian) = event
+                    .bytes
+                    .get("content")
+                    .and_then(|content| content.get("kian"))
+                else {
+                    continue;
+                };
+                if kian.get("type").and_then(Value::as_str) != Some("async_result") {
+                    continue;
+                }
+                if let Some(job_id) = kian.get("job_id").and_then(Value::as_str) {
+                    pending.remove(job_id);
+                }
+            }
+            _ => {}
+        }
+    }
+    pending.len()
+}
+
 /// The live owner a busy refusal names (I3): the owning worker
 /// session, its thread, and why it holds the worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2047,6 +2112,32 @@ where
                                                 .is_empty()
                                         {
                                             return Some((outcome, Phase::Done));
+                                        }
+                                        // A worker with live async jobs parks
+                                        // resumably (`awaiting_input`) instead
+                                        // of writing a terminal completion. The
+                                        // async completion admits to the same
+                                        // non-terminal session and wakes it to
+                                        // continue; a terminal worker would have
+                                        // its completion dropped by the bridge.
+                                        let parks_for_async = matches!(
+                                            &outcome,
+                                            LoopOutcome::Settled
+                                        ) || matches!(
+                                            &outcome,
+                                            LoopOutcome::Stopped { reason }
+                                                if reason
+                                                    != kian_core::seams::TERMINAL_CANCEL_STOP_REASON
+                                        );
+                                        if parks_for_async
+                                            && let Ok(events) = port.read_stream().await
+                                            && pending_async_jobs(&events) > 0
+                                        {
+                                            tracing::info!(
+                                                session = %port.session().0,
+                                                "worker parked awaiting async job completion"
+                                            );
+                                            return Some((LoopOutcome::AwaitingAsync, Phase::Done));
                                         }
                                         // Port (e) — `settle/pre`
                                         // (§4.6 step 2): consulted ONLY
@@ -4612,6 +4703,70 @@ mod tests {
             });
         }
 
+        /// Seeds one completed `agent_start` tool call whose job has not
+        /// delivered its `async_result` input yet.
+        fn seed_async_start(&self, job_id: &str) {
+            let mut events = self.events.lock().unwrap();
+            let seq = events.len() as u64 + 1;
+            events.push(Event {
+                seq,
+                session: self.session,
+                epoch: Epoch(1),
+                ts: seq,
+                kind: EventKind::ToolCall,
+                bytes: json!({
+                    "role": "assistant",
+                    "content": {
+                        "id": "call-agent-start",
+                        "name": "agent_start",
+                        "arguments": {"agent": "pi", "prompt": "implement it"},
+                    },
+                }),
+                version: 0,
+            });
+            events.push(Event {
+                seq: seq + 1,
+                session: self.session,
+                epoch: Epoch(1),
+                ts: seq + 1,
+                kind: EventKind::ToolResult,
+                bytes: json!({
+                    "role": "assistant",
+                    "content": {
+                        "call_id": "call-agent-start",
+                        "is_error": false,
+                        "output": {"job_id": job_id, "status": "started"},
+                    },
+                }),
+                version: 0,
+            });
+        }
+
+        fn seed_async_result(&self, job_id: &str) {
+            let mut events = self.events.lock().unwrap();
+            let seq = events.len() as u64 + 1;
+            events.push(Event {
+                seq,
+                session: self.session,
+                epoch: Epoch(1),
+                ts: seq,
+                kind: EventKind::InputAdmitted,
+                bytes: json!({
+                    "role": "user",
+                    "content": {
+                        "kian": {
+                            "type": "async_result",
+                            "job_id": job_id,
+                            "status": "done",
+                            "result": {"text": "finished"},
+                        },
+                        "text": "async job finished",
+                    },
+                }),
+                version: 0,
+            });
+        }
+
         /// A **bound** delegation (D4): the wrapper carries the additive
         /// `exec_worker` key naming `exec_worker` — the durable binding
         /// §7.3/§8.2 frames derive.
@@ -5226,6 +5381,54 @@ mod tests {
                 .iter()
                 .all(|ev| ev.kind != EventKind::ThreadCompleted),
             "a waiting worker writes no thread/completed"
+        );
+    }
+
+    #[test]
+    fn pending_async_jobs_tracks_start_until_the_completion_input() {
+        let worker_session = sid(0x89);
+        let port = FakePort::new(worker_session);
+        port.seed_delegation();
+        port.seed_async_start("job-1");
+        let events = port.events.lock().unwrap().clone();
+        assert_eq!(super::pending_async_jobs(&events), 1);
+        port.seed_async_result("job-1");
+        let events = port.events.lock().unwrap().clone();
+        assert_eq!(super::pending_async_jobs(&events), 0);
+    }
+
+    #[tokio::test]
+    async fn a_worker_with_a_live_async_job_parks_without_completion_pair() {
+        let worker_session = sid(0x8a);
+        let port = FakePort::new(worker_session);
+        port.seed_delegation();
+        port.seed_async_start("job-park");
+        let inbox = CapturingInbox::shared();
+        let port_for = {
+            let port = port.clone();
+            Arc::new(move |_: &()| Arc::new(port.clone()) as Arc<dyn super::StreamPort>)
+                as Arc<dyn Fn(&()) -> Arc<dyn super::StreamPort> + Send + Sync>
+        };
+        let driver = super::WorkerLoopDriver::new(
+            Arc::new(SettledDriver),
+            inbox.clone(),
+            gate_config(),
+            port_for,
+        );
+
+        let outcomes: Vec<LoopOutcome> = driver.drive(()).collect().await;
+        assert_eq!(outcomes, vec![LoopOutcome::AwaitingAsync], "{outcomes:?}");
+        assert!(
+            inbox.admits.lock().unwrap().is_empty(),
+            "a parked worker writes no parent completion report"
+        );
+        assert!(
+            port.events
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|ev| ev.kind != EventKind::ThreadCompleted),
+            "a parked worker writes no thread/completed"
         );
     }
 }
