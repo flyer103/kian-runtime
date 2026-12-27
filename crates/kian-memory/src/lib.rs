@@ -70,7 +70,7 @@ pub use config::{
     DEFAULT_INJECT_MAX_BYTES, DEFAULT_INJECT_MAX_ITEMS, DEFAULT_MAX_BYTES_READ, DEFAULT_MAX_NOTES,
     MemoryConfig, MemoryConfigError, MemoryIndexConfig,
 };
-pub use driver::{DreamCounters, DreamDriver, dream_request_in};
+pub use driver::{DreamCounters, DreamDriver, PredecessorNotes, dream_request_in};
 pub use index::{
     EXCERPT_MAX_CHARS, INDEX_HEADER, RenderedIndex, eligible_notes, render_memory_index,
     render_memory_index_with,

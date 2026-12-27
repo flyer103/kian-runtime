@@ -121,6 +121,8 @@ const USAGE: &str = "usage:
                                          demo channel injection via ops
   kian memory create [--config <path>] [--json]
                                          operator-owned memory session (via createSession)
+  kian memory rotate [--config <path>] [--json]
+                                         open the active memory-session head (ADR-136)
   kian memory dream --session <uuid> --source <uuid> --from <seq> --to <seq>
                                  [--url <base>] [--config <path>] [--json]
                                          one dream request via the memory_dream ops method
@@ -1323,17 +1325,43 @@ fn mock_channel_send(args: &[String]) -> ExitCode {
     )
 }
 
-/// `kian memory create|dream|list|show|verify …` — the memory verbs
+/// `kian memory create|rotate|dream|list|show|verify …` — the memory verbs
 /// (round-8 plan, kian-87).
 fn memory(args: &[String]) -> ExitCode {
     let Some(sub) = args.first().map(String::as_str) else {
         eprintln!(
-            "kian: `memory` requires a subcommand (create, dream, list, search, map, show, verify)\n{USAGE}"
+            "kian: `memory` requires a subcommand (create, rotate, dream, list, search, map, show, verify)\n{USAGE}"
         );
         return ExitCode::from(2);
     };
     let usage_for = format!("kian memory {sub}");
     let rest = &args[1..];
+
+    if sub == "rotate" {
+        let mut config = std::path::PathBuf::from("kian.yaml");
+        let mut json = false;
+        let mut iter = rest.iter();
+        while let Some(arg) = iter.next() {
+            match arg.as_str() {
+                "--config" => match iter.next() {
+                    Some(p) => config = p.into(),
+                    None => {
+                        eprintln!("kian: --config requires a path\n{USAGE}");
+                        return ExitCode::from(2);
+                    }
+                },
+                "--json" => json = true,
+                other => {
+                    eprintln!("kian: unknown memory rotate option `{other}`\n{USAGE}");
+                    return ExitCode::from(2);
+                }
+            }
+        }
+        return run_command(
+            kian_cli::commands::run_memory_rotate(&config, json),
+            "memory rotate",
+        );
+    }
 
     // `create` has no session flag.
     if sub == "create" {

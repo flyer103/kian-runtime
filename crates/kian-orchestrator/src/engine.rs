@@ -1457,8 +1457,9 @@ where
     }
 
     /// Appends `session/created` for `sid` with a caller payload — the BEGIN-only metadata a
-    /// bridge marker needs (HARNESS-BRIDGE §4.7). Idempotent for a retried spawn: a stream that
-    /// already exists is left untouched, so a replayed spawn never rewrites its first event.
+    /// bridge marker needs (HARNESS-BRIDGE §4.7). Idempotent for a retried or concurrent
+    /// creator: the first successful append wins and a stream that already exists is left
+    /// untouched, so a replayed spawn never rewrites its first event.
     pub async fn create_session_with(
         &self,
         sid: SessionId,
@@ -1478,7 +1479,8 @@ where
             bytes: payload,
             version: SCHEMA_VERSION,
         };
-        self.store
+        let appended = self
+            .store
             .append(
                 sid,
                 event,
@@ -1487,8 +1489,23 @@ where
                     expected_seq: head.next_seq,
                 },
             )
-            .await?;
-        self.metrics.on_state_transition();
+            .await;
+        let created = match appended {
+            Ok(()) => true,
+            Err(error) => {
+                // A concurrent creator may have won the same deterministic id
+                // between the version check and this append. The first event
+                // now exists, so the creation converged; a failed append with
+                // no session is still reported.
+                if self.store.version(sid).await? == 0 {
+                    return Err(error.into());
+                }
+                false
+            }
+        };
+        if created {
+            self.metrics.on_state_transition();
+        }
         Ok(sid)
     }
 

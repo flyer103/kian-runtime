@@ -38,7 +38,8 @@ use crate::config::ServeConfig;
 use crate::host::HostChannels;
 use crate::memory::{MemoryAssembly, MemoryLoopDriver, render_transcript};
 use crate::ops::{
-    DreamAdmitReceipt, MockSendReceipt, OpsError, OpsPlane, ResetReceipt, WakeReceipt,
+    DreamAdmitReceipt, MemoryRotateReceipt, MockSendReceipt, OpsError, OpsPlane, ResetReceipt,
+    WakeReceipt,
 };
 use crate::plugins::{LocalToolsPlugin, OpenAiCompatPlugin, ReActPlugin, RemoteExecPlugin};
 use crate::superagent::ServeLoopDriver;
@@ -729,6 +730,7 @@ impl Server {
                     &ctx,
                     Arc::clone(&policy),
                     memory_redactor.clone(),
+                    store.clone(),
                 )?;
                 let caps = section.dreamer.caps();
                 let scope = section.scope.clone();
@@ -1645,32 +1647,21 @@ async fn inject_memory_index_with(
         return;
     }
 
-    // The source snapshot (I7): rendered from the stream alone —
-    // but the fold only ever consumed the `memory/note` events
-    // (`project_notes` ignores non-note events by contract), so
-    // P3b-1 (kian-117) reads exactly those via the index-
-    // accelerated `scan_kind` (READ-MODEL §6) instead of loading
-    // the whole stream. The stream stays the sole truth; the read
-    // is narrower, the fold and the injected payload are
-    // byte-identical.
-    let source_note_events = match store.scan_kind(*plan.source(), EventKind::MemoryNote).await {
-        Ok(events) => events,
-        Err(e) => {
-            skip(&format!("source stream unreadable: {e}"));
-            return;
-        }
-    };
-    if source_note_events.is_empty() {
-        // The pre-change distinction, kept without loading the
-        // stream: an empty note set is an unknown source only when
-        // the stream itself is empty (`head()` — one indexed
-        // lookup, no rows read).
-        let known = matches!(store.head(*plan.source()).await, Ok(h) if h.next_seq > 1);
-        if !known {
-            skip("unknown source memory session (no events)");
-            return;
-        }
-    }
+    // The source snapshot (I7): resolve the memory chain anchor to the
+    // latest segment that carries notes, then read exactly that segment's
+    // memory/note events through the index-accelerated `scan_kind`
+    // (ADR-136; READ-MODEL §6). The stream stays the sole truth; the fold
+    // and injected payload are byte-identical to reading that segment.
+    let (source_session, source_note_events) =
+        match crate::memory::resolve_memory_snapshot(store, *plan.source(), Some(memory.scope()))
+            .await
+        {
+            Ok(snapshot) => snapshot,
+            Err(e) => {
+                skip(&format!("source memory chain unreadable: {e}"));
+                return;
+            }
+        };
     let notes = kian_core::memory::project_notes(&source_note_events);
     let eligible = kian_memory::eligible_notes(&notes);
     let Some(rendered) =
@@ -1683,7 +1674,7 @@ async fn inject_memory_index_with(
     };
     let payload = crate::memory::injection_admit_payload(
         memory.scope(),
-        *plan.source(),
+        source_session,
         &rendered,
         &eligible,
     );
@@ -1693,7 +1684,7 @@ async fn inject_memory_index_with(
             plan.counters().record_injected(&rendered);
             tracing::info!(
                 session = %session.0,
-                source = %plan.source().0,
+                source = %source_session.0,
                 deduplicated = outcome.deduplicated,
                 items = rendered.items,
                 bytes = rendered.bytes,
@@ -2321,6 +2312,64 @@ impl OpsPlane for Server {
             })
         })
     }
+    fn memory_rotate(&self) -> BoxFuture<'_, Result<MemoryRotateReceipt, OpsError>> {
+        Box::pin(async move {
+            let memory = self.memory.as_ref().ok_or(OpsError::MemoryNotConfigured)?;
+            let Some(plan) = memory.inject() else {
+                return Err(OpsError::MemoryNotConfigured);
+            };
+            let anchor = *plan.source();
+            if self
+                .store
+                .version(anchor)
+                .await
+                .map_err(|e| OpsError::Internal(format!("memory_rotate anchor read: {e}")))?
+                == 0
+            {
+                return Err(OpsError::UnknownSession { session: anchor });
+            }
+            let chain = crate::memory::memory_chain(&self.store, anchor, Some(memory.scope()))
+                .await
+                .map_err(OpsError::Internal)?;
+            let tail = *chain.last().expect("memory chain has an anchor");
+            let events = self
+                .store
+                .rebuild(tail)
+                .await
+                .map_err(|e| OpsError::Internal(format!("memory_rotate tail read: {e}")))?;
+            let state = kian_core::state::project(&events)
+                .map_err(|e| OpsError::Internal(format!("memory_rotate state: {e}")))?;
+            let (session, rotated) = if state.is_terminal() {
+                let successor = crate::memory::memory_successor(tail);
+                let marker = serde_json::json!({
+                    "memory": {
+                        "scope": memory.scope(),
+                        "predecessor": tail.0.to_string(),
+                    }
+                });
+                self.engine
+                    .create_session_with(successor, marker)
+                    .await
+                    .map_err(|e| OpsError::Internal(format!("memory_rotate create: {e}")))?;
+                (successor, true)
+            } else {
+                (tail, false)
+            };
+            let predecessor = if rotated {
+                Some(tail)
+            } else if chain.len() >= 2 {
+                Some(chain[chain.len() - 2])
+            } else {
+                None
+            };
+            Ok(MemoryRotateReceipt {
+                session,
+                rotated,
+                predecessor,
+            })
+        })
+    }
+
     fn memory_dream(
         &self,
         session: SessionId,
@@ -2341,6 +2390,54 @@ impl OpsPlane for Server {
                 .map_err(|e| OpsError::Internal(format!("memory_dream: {e}")))?;
             if events.is_empty() {
                 return Err(OpsError::UnknownSession { session });
+            }
+
+            if let Some(plan) = memory.inject() {
+                let chain =
+                    crate::memory::memory_chain(&self.store, *plan.source(), Some(memory.scope()))
+                        .await
+                        .map_err(|error| {
+                            OpsError::Internal(format!("memory_dream chain scan: {error}"))
+                        })?;
+                if chain.contains(&session) {
+                    for segment in chain {
+                        if segment == session {
+                            continue;
+                        }
+                        let admitted = self
+                            .store
+                            .scan_kind(segment, EventKind::InputAdmitted)
+                            .await
+                            .map_err(|e| {
+                                OpsError::Internal(format!(
+                                    "memory_dream chain scan {}: {e}",
+                                    segment.0
+                                ))
+                            })?;
+                        for ev in &admitted {
+                            if let Some(header) = dream_header_of_stream(ev)
+                                && header.source_session == source
+                                && header.start_seq == from_seq
+                                && header.end_seq == to_seq
+                            {
+                                tracing::info!(
+                                    session = %session.0,
+                                    source = %source.0,
+                                    "dream request already in the memory chain — no-op"
+                                );
+                                return Ok(DreamAdmitReceipt {
+                                    session,
+                                    source,
+                                    from_seq,
+                                    to_seq,
+                                    deduplicated: true,
+                                    bytes_read: 0,
+                                    prompt_bytes: 0,
+                                });
+                            }
+                        }
+                    }
+                }
             }
 
             // Idempotency, first window: the dream prompt's
@@ -2507,6 +2604,7 @@ fn build_dream_driver(
     ctx: &kian_plugin::Ctx,
     policy: Arc<kian_orchestrator::recovery::PolicyTable>,
     redactor: kian_core::secrets::SecretRedactor,
+    store: EventStore,
 ) -> Result<Arc<kian_memory::DreamDriver>, ServeError> {
     let registry = ctx
         .resolve::<kian_llm::turn::ProviderRegistry>()
@@ -2553,8 +2651,11 @@ fn build_dream_driver(
         },
         agent_cfg.evidence_gate.clone(),
     );
+    let carry = Arc::new(crate::memory::StorePredecessorNotes::new(store));
     Ok(Arc::new(
-        kian_memory::DreamDriver::new(react, section.dreamer.caps()).with_redactor(redactor),
+        kian_memory::DreamDriver::new(react, section.dreamer.caps())
+            .with_redactor(redactor)
+            .with_predecessor_notes(carry),
     ))
 }
 

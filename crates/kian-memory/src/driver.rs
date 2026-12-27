@@ -34,9 +34,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use futures::future::BoxFuture;
 use futures::stream::{BoxStream, StreamExt};
 use kian_core::events::{Event, EventKind};
 use kian_core::memory::{self, DerivedRange};
+use kian_core::model::SessionId;
 use kian_core::seams::{LoopDriver, LoopOutcome};
 use kian_core::secrets::SecretRedactor;
 use kian_loop::ReActLoop;
@@ -115,6 +117,21 @@ pub struct DreamDriver {
     /// MEMORY-MODEL N4): a note is a durable claim, so the same
     /// [`kian_core::secrets`] hygiene exec output passes applies to it.
     redactor: SecretRedactor,
+    /// The assembly-owned reader for a rotated memory session's
+    /// nearest non-empty predecessor snapshot (ADR-136). `None` in standalone tests or
+    /// memory-off assemblies; a rotated stream then logs the missing port
+    /// and carries nothing.
+    predecessor_notes: Option<Arc<dyn PredecessorNotes>>,
+}
+
+/// Reads the effective note payloads of a rotated memory session's
+/// nearest non-empty predecessor snapshot. Implemented by the assembly over the store; kept as
+/// a narrow port so `kian-memory` does not depend on `kian-store`.
+pub trait PredecessorNotes: Send + Sync {
+    fn effective_notes(
+        &self,
+        predecessor: SessionId,
+    ) -> BoxFuture<'static, Result<Vec<Value>, String>>;
 }
 
 impl DreamDriver {
@@ -129,6 +146,7 @@ impl DreamDriver {
             config,
             counters: Arc::new(DreamCounters::default()),
             redactor: SecretRedactor::patterns_only(),
+            predecessor_notes: None,
         }
     }
 
@@ -137,6 +155,14 @@ impl DreamDriver {
     #[must_use]
     pub fn with_redactor(mut self, redactor: SecretRedactor) -> Self {
         self.redactor = redactor;
+        self
+    }
+
+    /// Installs the predecessor-snapshot reader used when this memory session
+    /// is a rotated successor (ADR-136).
+    #[must_use]
+    pub fn with_predecessor_notes(mut self, port: Arc<dyn PredecessorNotes>) -> Self {
+        self.predecessor_notes = Some(port);
         self
     }
 
@@ -186,6 +212,62 @@ impl DreamDriver {
         };
         self.counters.bump(&self.counters.dreams);
 
+        let mut existing = existing_note_keys(&events);
+        if let Some(predecessor) = predecessor_of(&events) {
+            if let Some(port) = &self.predecessor_notes {
+                match port.effective_notes(predecessor).await {
+                    Ok(payloads) => {
+                        for payload in payloads {
+                            let Some(note) = memory::parse_note(EventKind::MemoryNote, &payload)
+                            else {
+                                tracing::warn!(
+                                    session = %ctx.session().0,
+                                    "dream carry: invalid memory/note payload skipped"
+                                );
+                                continue;
+                            };
+                            let key = (note.subject.clone(), note.derived_from.clone());
+                            if existing.contains(&key) {
+                                self.counters.bump(&self.counters.notes_deduped);
+                                continue;
+                            }
+                            match ctx.append(EventKind::MemoryNote, payload).await {
+                                Ok(_) => {
+                                    self.counters.bump(&self.counters.notes_appended);
+                                    existing.insert(key);
+                                }
+                                Err(error) => {
+                                    tracing::warn!(
+                                        session = %ctx.session().0,
+                                        subject = %note.subject,
+                                        %error,
+                                        "dream carry: note append failed"
+                                    );
+                                    self.counters.bump(&self.counters.append_failures);
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            session = %ctx.session().0,
+                            predecessor = %predecessor.0,
+                            %error,
+                            "dream carry: predecessor snapshot unreadable"
+                        );
+                        self.counters.bump(&self.counters.read_failures);
+                        return;
+                    }
+                }
+            } else {
+                tracing::warn!(
+                    session = %ctx.session().0,
+                    "dream carry: no predecessor-notes port installed"
+                );
+            }
+        }
+
         let Some(answer) = last_answer_after(&events, header_seq) else {
             tracing::warn!(
                 session = %ctx.session().0,
@@ -222,7 +304,6 @@ impl DreamDriver {
         // already exists in the stream is a note this session already
         // carries — a re-driven dream (takeover, folded wake) appends
         // it exactly once.
-        let mut existing = existing_note_keys(&events);
         for draft in drafts {
             let key = (draft.subject.clone(), draft.derived_from.clone());
             if existing.contains(&key) {
@@ -397,6 +478,17 @@ fn existing_note_keys(events: &[Event]) -> HashSet<(String, Vec<DerivedRange>)> 
         .collect()
 }
 
+/// The predecessor named by a rotated memory session's additive
+/// `session/created.memory` marker, if any.
+fn predecessor_of(events: &[Event]) -> Option<SessionId> {
+    events
+        .iter()
+        .find(|event| matches!(event.kind, EventKind::SessionCreated))
+        .and_then(|event| event.bytes.pointer("/memory/predecessor")?.as_str())
+        .and_then(|raw| uuid::Uuid::parse_str(raw).ok())
+        .map(SessionId)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -524,7 +616,7 @@ mod tests {
 
     /// Opens a store, bootstraps a memory session (session/created at
     /// genesis) and returns (store, session, ctx under epoch 1, path).
-    async fn memory_session() -> (EventStore, SessionId, DrainCtx, PathBuf) {
+    async fn memory_session_created(created: Value) -> (EventStore, SessionId, DrainCtx, PathBuf) {
         let path = temp_db_path();
         let store = EventStore::open(&path).await.expect("open store");
         let sid = SessionId::new();
@@ -537,7 +629,7 @@ mod tests {
                     epoch: Epoch::GENESIS,
                     ts: T0,
                     kind: EventKind::SessionCreated,
-                    bytes: json!({}),
+                    bytes: created,
                     version: core_events::SCHEMA_VERSION,
                 },
                 kian_store::AppendGuard {
@@ -560,6 +652,24 @@ mod tests {
             .await
             .expect("claim");
         (store, sid, ctx, path)
+    }
+
+    async fn memory_session() -> (EventStore, SessionId, DrainCtx, PathBuf) {
+        memory_session_created(json!({})).await
+    }
+
+    struct FixedPredecessorNotes {
+        payloads: Vec<Value>,
+    }
+
+    impl PredecessorNotes for FixedPredecessorNotes {
+        fn effective_notes(
+            &self,
+            _predecessor: SessionId,
+        ) -> futures::future::BoxFuture<'static, Result<Vec<Value>, String>> {
+            let payloads = self.payloads.clone();
+            Box::pin(async move { Ok(payloads) })
+        }
     }
 
     fn dream_row(sid: SessionId, from: u64, to: u64, prompt: String) -> InputRow {
@@ -641,6 +751,152 @@ mod tests {
         );
         assert_eq!(driver.counters().notes_appended(), 2);
         assert_eq!(driver.counters().parse_failures(), 0);
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn rotated_dream_carries_predecessor_notes_and_lets_new_drafts_override() {
+        let predecessor = SessionId::new();
+        let (store, sid, ctx, path) = memory_session_created(json!({
+            "memory": {
+                "scope": "ops-agent",
+                "predecessor": predecessor.0.to_string(),
+            }
+        }))
+        .await;
+        store
+            .admit(dream_row(sid, 1, 4, prompt(TRANSCRIPT)))
+            .await
+            .expect("admit dream row");
+
+        let carried = json!({
+            "subject": "inherited claim",
+            "text": "old text",
+            "status": "candidate",
+            "derived_from": [{
+                "session": source_id().0.to_string(),
+                "start_seq": 1,
+                "end_seq": 3,
+            }],
+            "redactions": [{"kind": "pattern", "name": "token", "count": 1}],
+        });
+        let answer = r#"[
+            {"subject": "inherited claim", "text": "new text"},
+            {"subject": "new subject", "text": "new claim"}
+        ]"#;
+        let driver = dream_driver(ScriptedModel::text_turns(&[answer])).with_predecessor_notes(
+            Arc::new(FixedPredecessorNotes {
+                payloads: vec![carried.clone()],
+            }),
+        );
+
+        let outcomes = drive_to_end(&driver, ctx).await;
+        assert_eq!(outcomes, [LoopOutcome::Settled]);
+        let events = store.rebuild(sid).await.expect("rebuild");
+        let notes = note_events(&events);
+        assert_eq!(notes.len(), 3, "one carried + two new drafts");
+        assert_eq!(notes[0].bytes, carried, "carry copies raw payload bytes");
+        let projected = core_memory::project_notes(&events);
+        assert_eq!(projected.len(), 2);
+        let inherited = projected
+            .iter()
+            .find(|note| note.subject == "inherited claim")
+            .expect("carried subject");
+        assert_eq!(inherited.text, "new text", "later draft wins");
+        assert!(projected.iter().any(|note| note.subject == "new subject"));
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn unparsable_rotated_dream_still_carries_from_a_fresh_session() {
+        let predecessor = SessionId::new();
+        let (store, sid, ctx, path) = memory_session_created(json!({
+            "memory": {
+                "scope": "ops-agent",
+                "predecessor": predecessor.0.to_string(),
+            }
+        }))
+        .await;
+        store
+            .admit(dream_row(sid, 1, 4, prompt(TRANSCRIPT)))
+            .await
+            .expect("admit dream row");
+
+        let carried = json!({
+            "subject": "inherited claim",
+            "text": "kept despite a bad answer",
+            "status": "candidate",
+            "derived_from": [{
+                "session": source_id().0.to_string(),
+                "start_seq": 1,
+                "end_seq": 4,
+            }],
+        });
+        let driver = dream_driver(ScriptedModel::text_turns(&["not a json array"]))
+            .with_predecessor_notes(Arc::new(FixedPredecessorNotes {
+                payloads: vec![carried.clone()],
+            }));
+
+        let outcomes = drive_to_end(&driver, ctx).await;
+        assert_eq!(outcomes, [LoopOutcome::Settled]);
+        let events = store.rebuild(sid).await.expect("rebuild");
+        let notes = note_events(&events);
+        assert_eq!(
+            notes.len(),
+            1,
+            "the carried note lands even when the answer does not parse"
+        );
+        assert_eq!(notes[0].bytes, carried);
+        assert_eq!(driver.counters().parse_failures(), 1);
+        assert_eq!(driver.counters().notes_deduped(), 0);
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn unparsable_rotated_dream_retry_dedupes_the_carried_note() {
+        let predecessor = SessionId::new();
+        let (store, sid, ctx, path) = memory_session_created(json!({
+            "memory": {
+                "scope": "ops-agent",
+                "predecessor": predecessor.0.to_string(),
+            }
+        }))
+        .await;
+        store
+            .admit(dream_row(sid, 1, 4, prompt(TRANSCRIPT)))
+            .await
+            .expect("admit dream row");
+
+        let carried = json!({
+            "subject": "inherited claim",
+            "text": "kept despite a bad answer",
+            "status": "candidate",
+            "derived_from": [{
+                "session": source_id().0.to_string(),
+                "start_seq": 1,
+                "end_seq": 4,
+            }],
+        });
+        ctx.append(EventKind::MemoryNote, carried.clone())
+            .await
+            .expect("pre-existing carried note");
+        let driver = dream_driver(ScriptedModel::text_turns(&["not a json array"]))
+            .with_predecessor_notes(Arc::new(FixedPredecessorNotes {
+                payloads: vec![carried.clone()],
+            }));
+
+        let outcomes = drive_to_end(&driver, ctx).await;
+        assert_eq!(outcomes, [LoopOutcome::Settled]);
+        let events = store.rebuild(sid).await.expect("rebuild");
+        let notes = note_events(&events);
+        assert_eq!(
+            notes.len(),
+            1,
+            "the retry does not duplicate the carried note"
+        );
+        assert_eq!(notes[0].bytes, carried);
+        assert_eq!(driver.counters().parse_failures(), 1);
+        assert_eq!(driver.counters().notes_deduped(), 1);
         cleanup(&path);
     }
 

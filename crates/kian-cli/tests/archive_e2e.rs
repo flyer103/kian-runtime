@@ -742,3 +742,132 @@ async fn import_refuses_an_existing_session() {
     let _ = std::fs::remove_dir_all(&archive_root);
     let _ = std::fs::remove_dir_all(&cfg_dir);
 }
+
+#[tokio::test]
+async fn retention_skips_memory_chain_segments() {
+    use kian_cli::memory::memory_successor;
+
+    let db = temp_db("memory-chain-protect");
+    let archive_root = temp_dir("memory-chain-protect-root");
+    let cfg_dir = temp_dir("memory-chain-protect-cfg");
+    let store = EventStore::open(&db).await.expect("open");
+    let anchor = seed_terminal(&store, false).await;
+    let successor = memory_successor(anchor);
+    store
+        .append(
+            successor,
+            Event {
+                seq: 1,
+                session: successor,
+                epoch: Epoch::GENESIS,
+                ts: 1_762_000_000_101,
+                kind: EventKind::SessionCreated,
+                bytes: json!({
+                    "memory": {
+                        "scope": "arch-agent",
+                        "predecessor": anchor.0.to_string(),
+                    }
+                }),
+                version: SCHEMA_VERSION,
+            },
+            AppendGuard {
+                epoch: Epoch::GENESIS,
+                expected_seq: 1,
+            },
+        )
+        .await
+        .expect("successor created");
+    push(&store, successor, 2, Epoch(1), EventKind::DrainClaimed).await;
+    store
+        .append_end(
+            successor,
+            Event {
+                seq: 3,
+                session: successor,
+                epoch: Epoch(1),
+                ts: 1_762_000_000_103,
+                kind: EventKind::SessionEnded {
+                    reason: EndReason::Completed,
+                },
+                bytes: json!({}),
+                version: SCHEMA_VERSION,
+            },
+            AppendGuard {
+                epoch: Epoch(1),
+                expected_seq: 3,
+            },
+        )
+        .await
+        .expect("successor end");
+    store.close().await;
+
+    let extra = format!(
+        "{}\nmemory:\n  scope: arch-agent\n  session: \"{}\"\n  dreamer:\n    agent: arch-agent\n",
+        retention_yaml(&archive_root, 1),
+        anchor.0
+    );
+    let config = write_config(&cfg_dir, &db, &extra);
+    let report: serde_json::Value = serde_json::from_str(
+        &kian_cli::archive::run_archive_run(&config, None, true)
+            .await
+            .expect("retention pass"),
+    )
+    .expect("report json");
+    assert_eq!(
+        report["archived"].as_array().expect("archived").len(),
+        0,
+        "{report}"
+    );
+    let skipped = report["skipped"].as_array().expect("skipped");
+    assert_eq!(skipped.len(), 2, "{report}");
+    assert!(
+        skipped
+            .iter()
+            .all(|item| item["reason"] == "memory chain segment"),
+        "{report}"
+    );
+
+    let store = EventStore::open(&db).await.expect("reopen");
+    assert!(
+        store
+            .archived_session(anchor)
+            .await
+            .expect("anchor marker")
+            .is_none()
+    );
+    assert!(
+        store
+            .archived_session(successor)
+            .await
+            .expect("successor marker")
+            .is_none()
+    );
+    store.close().await;
+    cleanup_db(&db);
+    let _ = std::fs::remove_dir_all(&archive_root);
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+}
+
+#[tokio::test]
+async fn retention_refuses_an_unknown_memory_anchor() {
+    let db = temp_db("memory-chain-unknown-anchor");
+    let archive_root = temp_dir("memory-chain-unknown-anchor-root");
+    let cfg_dir = temp_dir("memory-chain-unknown-anchor-cfg");
+    let store = EventStore::open(&db).await.expect("open");
+    let _session = seed_terminal(&store, false).await;
+    store.close().await;
+    let missing = SessionId::new();
+    let extra = format!(
+        "{}\nmemory:\n  scope: arch-agent\n  session: \"{}\"\n  dreamer:\n    agent: arch-agent\n",
+        retention_yaml(&archive_root, 1),
+        missing.0
+    );
+    let config = write_config(&cfg_dir, &db, &extra);
+    let error = kian_cli::archive::run_archive_run(&config, None, true)
+        .await
+        .expect_err("an unknown memory anchor must fail the sweep closed");
+    assert!(error.contains("unknown session"), "{error}");
+    cleanup_db(&db);
+    let _ = std::fs::remove_dir_all(&archive_root);
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+}

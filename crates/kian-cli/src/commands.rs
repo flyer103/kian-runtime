@@ -2807,6 +2807,31 @@ pub async fn run_memory_create(config_path: &Path, json: bool) -> CmdResult<Stri
     ))
 }
 
+/// `kian memory rotate [--config <path>] [--json]`: open the active memory
+/// session head (ADR-136) via the `memory_rotate` ops method.
+pub async fn run_memory_rotate(config_path: &Path, json: bool) -> CmdResult<String> {
+    let client = KianClient::new(resolve_url(None, config_path)?);
+    let result = client
+        .ops("memory_rotate", json!({}))
+        .await
+        .map_err(|e| format!("memory rotate: {e}"))?;
+    if json {
+        return serde_json::to_string_pretty(&result).map_err(|e| e.to_string());
+    }
+    let rotated = result
+        .get("rotated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let predecessor = result
+        .get("predecessor")
+        .and_then(Value::as_str)
+        .unwrap_or("-");
+    Ok(format!(
+        "session             {}\nrotated             {rotated}\npredecessor         {predecessor}\n",
+        result.get("session").and_then(Value::as_str).unwrap_or("?")
+    ))
+}
+
 /// `kian memory dream --session <uuid> --source <uuid> --from <n>
 /// --to <n>`: one dream request via the `memory_dream` ops method on
 /// the running server.
@@ -2869,21 +2894,18 @@ pub async fn run_memory_dream(
 /// from a note-less memory session: `head()` reports an empty stream
 /// (`next_seq <= 1`) exactly when the old full rebuild came back empty,
 /// so the error strings are preserved verbatim.
-async fn memory_note_events(store: &EventStore, session: SessionId) -> CmdResult<Vec<Event>> {
-    let events = store
-        .scan_kind(session, EventKind::MemoryNote)
-        .await
-        .map_err(|e| format!("read events for {session:?}: {e}"))?;
-    if events.is_empty() {
-        let head = store
-            .head(session)
-            .await
-            .map_err(|e| format!("read events for {session:?}: {e}"))?;
-        if head.next_seq <= 1 {
-            return Err(format!("unknown session {}", session.0));
-        }
-    }
-    Ok(events)
+async fn memory_note_events(
+    store: &EventStore,
+    session: SessionId,
+    scope: Option<&str>,
+) -> CmdResult<(SessionId, Vec<Event>)> {
+    crate::memory::resolve_memory_snapshot(store, session, scope).await
+}
+
+fn memory_scope(config_path: &Path) -> Option<String> {
+    crate::config::ServeConfig::load(config_path)
+        .ok()
+        .and_then(|config| config.memory.map(|memory| memory.scope))
 }
 
 /// The projected note set of a memory session (the read side of
@@ -2892,11 +2914,12 @@ async fn memory_notes(
     config_path: &Path,
     db: Option<&Path>,
     session: SessionId,
-) -> CmdResult<(EventStore, Vec<kian_core::memory::Note>)> {
+) -> CmdResult<(EventStore, SessionId, Vec<kian_core::memory::Note>)> {
     let db = resolve_db(db, config_path)?;
     let store = open_reader(&db).await?;
-    let events = memory_note_events(&store, session).await?;
-    Ok((store, kian_core::memory::project_notes(&events)))
+    let scope = memory_scope(config_path);
+    let (resolved, events) = memory_note_events(&store, session, scope.as_deref()).await?;
+    Ok((store, resolved, kian_core::memory::project_notes(&events)))
 }
 
 /// `kian memory list --session <uuid>`: the projected notes, subject
@@ -2907,7 +2930,7 @@ pub async fn run_memory_list(
     session: SessionId,
     json: bool,
 ) -> CmdResult<String> {
-    let (store, notes) = memory_notes(config_path, db, session).await?;
+    let (store, session, notes) = memory_notes(config_path, db, session).await?;
     store.close().await;
     if json {
         return serde_json::to_string_pretty(&json!({
@@ -2986,7 +3009,7 @@ pub async fn run_memory_search(
     query: &str,
     json: bool,
 ) -> CmdResult<String> {
-    let (store, notes) = memory_notes(config_path, db, session).await?;
+    let (store, session, notes) = memory_notes(config_path, db, session).await?;
     store.close().await;
     let view = kian_memory::search_notes(&notes, query, &kian_memory::ViewCaps::default())
         .map_err(|e| format!("memory search: {e}"))?;
@@ -3047,7 +3070,7 @@ pub async fn run_memory_map(
     session: SessionId,
     json: bool,
 ) -> CmdResult<String> {
-    let (store, notes) = memory_notes(config_path, db, session).await?;
+    let (store, session, notes) = memory_notes(config_path, db, session).await?;
     store.close().await;
     let view = kian_memory::build_note_map(&notes, &kian_memory::MapCaps::default());
     if json {
@@ -3084,7 +3107,8 @@ pub async fn run_memory_show(
 ) -> CmdResult<String> {
     let db_path = resolve_db(db, config_path)?;
     let store = open_reader(&db_path).await?;
-    let events = memory_note_events(&store, session).await?;
+    let scope = memory_scope(config_path);
+    let (session, events) = memory_note_events(&store, session, scope.as_deref()).await?;
 
     // (a) a derived event id names the exact carrying event.
     let mut found: Option<(String, kian_core::memory::Note)> = None;
@@ -3175,7 +3199,7 @@ pub async fn run_memory_verify(
     session: SessionId,
     json: bool,
 ) -> CmdResult<String> {
-    let (store, notes) = memory_notes(config_path, db, session).await?;
+    let (store, session, notes) = memory_notes(config_path, db, session).await?;
     let mut results = Vec::with_capacity(notes.len());
     for note in &notes {
         // verify_note checks one note against ONE source stream; a
@@ -4364,7 +4388,8 @@ mod tests {
         assert_eq!(expected.len(), 4);
 
         // The narrow read: exactly the notes, byte-identical envelopes.
-        let got = memory_note_events(&store, memory_sid).await.unwrap();
+        let (resolved, got) = memory_note_events(&store, memory_sid, None).await.unwrap();
+        assert_eq!(resolved, memory_sid, "a single segment resolves to itself");
         assert!(
             got.iter()
                 .all(|ev| matches!(ev.kind, EventKind::MemoryNote)),

@@ -59,7 +59,10 @@ async fn scripted_answer_provider(answer: &'static str) -> String {
 use kian_cli::api::ControlPlane;
 use kian_cli::ops::{OpsError, OpsPlane};
 use kian_cli::server::Server;
-use kian_core::events::EventKind;
+use kian_core::events::{EndReason, Event, EventKind, SCHEMA_VERSION};
+use kian_core::model::{Epoch, SessionId};
+use kian_store::{AppendGuard, EventStore};
+use serde_json::json;
 
 /// Polls `cond` every 25 ms until it holds or `timeout_ms` elapses
 /// (the async twin of `common::wait_for`).
@@ -88,6 +91,19 @@ fn memory_config(
     provider_base: &str,
     max_bytes_read: u64,
 ) -> std::path::PathBuf {
+    memory_config_with_anchor(dir, sqlite, provider_base, max_bytes_read, None)
+}
+
+fn memory_config_with_anchor(
+    dir: &std::path::Path,
+    sqlite: &std::path::Path,
+    provider_base: &str,
+    max_bytes_read: u64,
+    anchor: Option<kian_core::model::SessionId>,
+) -> std::path::PathBuf {
+    let session_line = anchor
+        .map(|session| format!("  session: \"{}\"\n", session.0))
+        .unwrap_or_default();
     let yaml = format!(
         r#"listen: "127.0.0.1:0"
 storage:
@@ -113,7 +129,7 @@ drain:
   max_iterations: 8
 memory:
   scope: e2e-agent
-  dreamer:
+{session_line}  dreamer:
     agent: dreamer
     max_bytes_read: {max_bytes_read}
 recovery:
@@ -193,6 +209,108 @@ async fn settled_session(
         .await,
         "the session must settle"
     );
+    session
+}
+
+async fn injected_memory_text(control: &Arc<dyn ControlPlane>) -> String {
+    let probe = control.create_session().await.expect("probe session");
+    control
+        .submit(probe, json!("hello"), None)
+        .await
+        .expect("probe submit");
+    assert!(
+        wait_for_async(10_000, || {
+            let result = control.projection(probe);
+            async move { matches!(result.await, Ok(kian_core::state::SessionState::Completed)) }
+        })
+        .await,
+        "probe session must settle"
+    );
+    let events = control.session_events(probe).await.expect("probe events");
+    let injected = events
+        .iter()
+        .find(|event| {
+            matches!(event.kind, EventKind::InputAdmitted) && event.bytes.get("memory").is_some()
+        })
+        .expect("creation-time memory injection");
+    injected
+        .bytes
+        .get("content")
+        .and_then(serde_json::Value::as_str)
+        .expect("injected index text")
+        .to_string()
+}
+
+async fn seed_terminal_memory_anchor(sqlite: &std::path::Path, subject: &str) -> SessionId {
+    let store = EventStore::open(sqlite).await.expect("open seed store");
+    let session = SessionId::new();
+    let epoch = Epoch(1);
+    let event = |seq: u64, kind: EventKind, bytes: serde_json::Value| Event {
+        seq,
+        session,
+        epoch,
+        ts: 1_761_900_000_000 + seq,
+        kind,
+        bytes,
+        version: SCHEMA_VERSION,
+    };
+    let guard = |seq: u64| AppendGuard {
+        epoch,
+        expected_seq: seq,
+    };
+    store
+        .append(
+            session,
+            event(1, EventKind::SessionCreated, json!({})),
+            guard(1),
+        )
+        .await
+        .expect("seed created");
+    store
+        .append(
+            session,
+            event(2, EventKind::DrainClaimed, json!({"holder": "seed"})),
+            guard(2),
+        )
+        .await
+        .expect("seed claim");
+    store
+        .append(
+            session,
+            event(
+                3,
+                EventKind::MemoryNote,
+                json!({
+                    "subject": subject,
+                    "text": "Legacy anchor claim.",
+                    "status": "verified",
+                    "derived_from": [{
+                        "session": session.0.to_string(),
+                        "start_seq": 1,
+                        "end_seq": 2,
+                    }],
+                    "verified_by": {"method": "transcript", "ref": "1"},
+                }),
+            ),
+            guard(3),
+        )
+        .await
+        .expect("seed note");
+    store
+        .append_end(
+            session,
+            event(
+                4,
+                EventKind::SessionEnded {
+                    reason: EndReason::Completed,
+                },
+                json!({}),
+            ),
+            guard(4),
+        )
+        .await
+        .expect("seed end");
+    store.close().await;
     session
 }
 
@@ -321,6 +439,557 @@ async fn memory_dream_is_idempotent_refuses_over_cap_and_lands_notes() {
         "{verified}"
     );
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn memory_rotate_carries_notes_across_segments_and_chain_dedupes_dreams() {
+    common::force_no_proxy();
+    let dir = common::temp_dir("memory-rotate");
+    let sqlite = dir.join("kian.sqlite");
+    let provider_base = scripted_answer_provider(DREAM_ANSWER).await;
+    let anchor = seed_terminal_memory_anchor(&sqlite, "legacy anchor subject").await;
+    let config_path =
+        memory_config_with_anchor(&dir, &sqlite, &provider_base, 262_144, Some(anchor));
+    let config = kian_cli::config::ServeConfig::load(&config_path).expect("config");
+    let server = Arc::new(Server::from_config(config).await.expect("server"));
+    let control: Arc<dyn ControlPlane> = server.clone();
+    let ops: Arc<dyn OpsPlane> = server.clone();
+
+    let source1 = settled_session(&control, "first source: deploys broke on staging").await;
+    let source2 = settled_session(&control, "second source: incidents use INC-NN").await;
+    let end1 = control
+        .session_events(source1)
+        .await
+        .expect("source1 events")
+        .last()
+        .expect("source1 tail")
+        .seq
+        + 1;
+    let end2 = control
+        .session_events(source2)
+        .await
+        .expect("source2 events")
+        .last()
+        .expect("source2 tail")
+        .seq
+        + 1;
+
+    let head1 = ops.memory_rotate().await.expect("first rotate");
+    assert!(head1.rotated);
+    assert_eq!(head1.predecessor, Some(anchor));
+    assert_eq!(
+        head1.session,
+        kian_cli::memory::memory_successor(anchor),
+        "successor is the deterministic uuid5 of the predecessor"
+    );
+    let created = control
+        .session_events(head1.session)
+        .await
+        .expect("head1 events");
+    let marker = created
+        .iter()
+        .find(|event| matches!(event.kind, EventKind::SessionCreated))
+        .expect("head1 session/created");
+    assert_eq!(marker.bytes["memory"]["scope"], "e2e-agent");
+    assert_eq!(marker.bytes["memory"]["predecessor"], anchor.0.to_string());
+
+    let same = ops.memory_rotate().await.expect("idempotent rotate");
+    assert_eq!(same.session, head1.session);
+    assert!(!same.rotated, "a non-terminal head is returned unchanged");
+
+    let first_dream = ops
+        .memory_dream(head1.session, source1, 1, end1)
+        .await
+        .expect("first dream");
+    assert!(!first_dream.deduplicated);
+    assert!(
+        wait_for_async(10_000, || {
+            let result = control.projection(head1.session);
+            async move { matches!(result.await, Ok(kian_core::state::SessionState::Completed)) }
+        })
+        .await,
+        "first rotated memory session must settle"
+    );
+    let head1_events = control
+        .session_events(head1.session)
+        .await
+        .expect("head1 events");
+    assert_eq!(
+        head1_events
+            .iter()
+            .filter(|event| matches!(event.kind, EventKind::MemoryNote))
+            .count(),
+        3,
+        "legacy note carried + two new drafts"
+    );
+
+    let head2 = ops.memory_rotate().await.expect("second rotate");
+    assert!(head2.rotated);
+    assert_eq!(head2.predecessor, Some(head1.session));
+    assert_eq!(
+        head2.session,
+        kian_cli::memory::memory_successor(head1.session)
+    );
+
+    let reader = EventStore::open_read_only(&sqlite)
+        .await
+        .expect("read-only store");
+    let (resolved_empty, fallback_events) =
+        kian_cli::memory::resolve_memory_snapshot(&reader, anchor, Some("e2e-agent"))
+            .await
+            .expect("snapshot during empty head");
+    reader.close().await;
+    assert_eq!(
+        resolved_empty, head1.session,
+        "an empty rotated head falls back to the last non-empty predecessor"
+    );
+    assert!(!fallback_events.is_empty());
+
+    let during_empty_head = injected_memory_text(&control).await;
+    assert!(
+        during_empty_head.contains("legacy anchor subject"),
+        "injection during the empty-head window must fall back: {during_empty_head}"
+    );
+    assert!(
+        during_empty_head.contains("deploys via dsh bridge"),
+        "the fallback snapshot includes the first dream's notes: {during_empty_head}"
+    );
+
+    let duplicate = ops
+        .memory_dream(head2.session, source1, 1, end1)
+        .await
+        .expect("same range on a new segment");
+    assert!(
+        duplicate.deduplicated,
+        "chain-wide idempotency must catch the earlier segment"
+    );
+    let second_dream = ops
+        .memory_dream(head2.session, source2, 1, end2)
+        .await
+        .expect("second dream");
+    assert!(!second_dream.deduplicated);
+    assert!(
+        wait_for_async(10_000, || {
+            let result = control.projection(head2.session);
+            async move { matches!(result.await, Ok(kian_core::state::SessionState::Completed)) }
+        })
+        .await,
+        "second rotated memory session must settle"
+    );
+    let head2_events = control
+        .session_events(head2.session)
+        .await
+        .expect("head2 events");
+    assert_eq!(
+        head2_events
+            .iter()
+            .filter(|event| matches!(event.kind, EventKind::MemoryNote))
+            .count(),
+        5,
+        "three carried notes + two new drafts"
+    );
+    let projected = kian_core::memory::project_notes(&head2_events);
+    assert_eq!(projected.len(), 3, "legacy subject plus two dream subjects");
+    let deploys = projected
+        .iter()
+        .find(|note| note.subject == "deploys via dsh bridge")
+        .expect("deploys note");
+    assert_eq!(
+        deploys.derived_from[0].session, source2,
+        "the later segment's revision must win"
+    );
+    let listed = kian_cli::commands::run_memory_list(&config_path, None, anchor, true)
+        .await
+        .expect("memory list resolves the chain");
+    let listed: serde_json::Value = serde_json::from_str(&listed).expect("list json");
+    assert_eq!(listed["session"], head2.session.0.to_string());
+    assert_eq!(
+        listed["notes"].as_array().expect("notes").len(),
+        3,
+        "the read verb reports the resolved snapshot"
+    );
+
+    let content = injected_memory_text(&control).await;
+    assert!(
+        content.contains("legacy anchor subject"),
+        "old notes must survive rotation: {content}"
+    );
+    assert!(
+        content.contains("deploys via dsh bridge"),
+        "new verified notes must be injected: {content}"
+    );
+
+    let independent = control.create_session().await.expect("independent session");
+    let independent_dream = ops
+        .memory_dream(independent, source1, 1, end1)
+        .await
+        .expect("an independent target is not deduplicated by the configured chain");
+    assert!(
+        !independent_dream.deduplicated,
+        "a target outside the chain keeps per-session idempotency"
+    );
+    assert!(
+        wait_for_async(10_000, || {
+            let result = control.projection(independent);
+            async move { matches!(result.await, Ok(kian_core::state::SessionState::Completed)) }
+        })
+        .await,
+        "independent memory session must settle"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn memory_rotate_concurrent_callers_converge_on_one_successor() {
+    common::force_no_proxy();
+    let dir = common::temp_dir("memory-rotate-concurrent");
+    let sqlite = dir.join("kian.sqlite");
+    let provider_base = scripted_answer_provider(DREAM_ANSWER).await;
+    let anchor = seed_terminal_memory_anchor(&sqlite, "legacy anchor subject").await;
+    let config_path =
+        memory_config_with_anchor(&dir, &sqlite, &provider_base, 262_144, Some(anchor));
+    let config = kian_cli::config::ServeConfig::load(&config_path).expect("config");
+    let server = Arc::new(Server::from_config(config).await.expect("server"));
+    let control: Arc<dyn ControlPlane> = server.clone();
+    let ops: Arc<dyn OpsPlane> = server.clone();
+    let other_ops = ops.clone();
+
+    let (first, second) = tokio::join!(ops.memory_rotate(), other_ops.memory_rotate());
+    let first = first.expect("first concurrent rotate");
+    let second = second.expect("second concurrent rotate");
+    let successor = kian_cli::memory::memory_successor(anchor);
+    assert_eq!(first.session, successor);
+    assert_eq!(second.session, successor);
+    assert!(first.rotated || second.rotated);
+    let created = control
+        .session_events(successor)
+        .await
+        .expect("successor events")
+        .into_iter()
+        .filter(|event| matches!(event.kind, EventKind::SessionCreated))
+        .count();
+    assert_eq!(created, 1, "the race creates the successor event once");
+
+    let after = ops.memory_rotate().await.expect("rotate after the race");
+    assert_eq!(after.session, successor);
+    assert!(!after.rotated, "the converged head is non-terminal");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn memory_rotate_refuses_without_anchor_and_on_unknown_anchor() {
+    common::force_no_proxy();
+    let provider_base = scripted_answer_provider(DREAM_ANSWER).await;
+
+    let plain_dir = common::temp_dir("memory-rotate-plain");
+    let plain_sqlite = plain_dir.join("kian.sqlite");
+    let plain_path = plain_config(&plain_dir, &plain_sqlite, &provider_base);
+    let plain_config = kian_cli::config::ServeConfig::load(&plain_path).expect("plain config");
+    let plain = Arc::new(
+        Server::from_config(plain_config)
+            .await
+            .expect("plain server"),
+    );
+    match plain.memory_rotate().await {
+        Err(OpsError::MemoryNotConfigured) => {}
+        other => panic!("memory off must refuse rotate, got {other:?}"),
+    }
+
+    let no_session_dir = common::temp_dir("memory-rotate-no-session");
+    let no_session_sqlite = no_session_dir.join("kian.sqlite");
+    let no_session_path =
+        memory_config(&no_session_dir, &no_session_sqlite, &provider_base, 262_144);
+    let no_session_config =
+        kian_cli::config::ServeConfig::load(&no_session_path).expect("no-session config");
+    let no_session = Arc::new(
+        Server::from_config(no_session_config)
+            .await
+            .expect("no-session server"),
+    );
+    match no_session.memory_rotate().await {
+        Err(OpsError::MemoryNotConfigured) => {}
+        other => {
+            panic!("a memory section without memory.session must refuse rotate, got {other:?}")
+        }
+    }
+
+    let unknown_dir = common::temp_dir("memory-rotate-unknown-anchor");
+    let unknown_sqlite = unknown_dir.join("kian.sqlite");
+    let anchor = SessionId::new();
+    let unknown_path = memory_config_with_anchor(
+        &unknown_dir,
+        &unknown_sqlite,
+        &provider_base,
+        262_144,
+        Some(anchor),
+    );
+    let unknown_config =
+        kian_cli::config::ServeConfig::load(&unknown_path).expect("unknown-anchor config");
+    let unknown = Arc::new(
+        Server::from_config(unknown_config)
+            .await
+            .expect("unknown-anchor server"),
+    );
+    match unknown.memory_rotate().await {
+        Err(OpsError::UnknownSession { session }) => assert_eq!(session, anchor),
+        other => panic!("an unknown anchor must refuse rotate, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&plain_dir);
+    let _ = std::fs::remove_dir_all(&no_session_dir);
+    let _ = std::fs::remove_dir_all(&unknown_dir);
+}
+
+#[tokio::test]
+async fn memory_rotate_carries_from_the_nearest_non_empty_predecessor() {
+    common::force_no_proxy();
+    let dir = common::temp_dir("memory-rotate-empty-predecessor");
+    let sqlite = dir.join("kian.sqlite");
+    let provider_base = scripted_answer_provider(DREAM_ANSWER).await;
+    let anchor = seed_terminal_memory_anchor(&sqlite, "legacy anchor subject").await;
+    let middle = kian_cli::memory::memory_successor(anchor);
+    let epoch = Epoch(1);
+    let event = |seq: u64, kind: EventKind, bytes: serde_json::Value| Event {
+        seq,
+        session: middle,
+        epoch,
+        ts: 1_761_900_000_100 + seq,
+        kind,
+        bytes,
+        version: SCHEMA_VERSION,
+    };
+    let store = EventStore::open(&sqlite).await.expect("open seed store");
+    store
+        .append(
+            middle,
+            event(
+                1,
+                EventKind::SessionCreated,
+                json!({
+                    "memory": {
+                        "scope": "e2e-agent",
+                        "predecessor": anchor.0.to_string(),
+                    }
+                }),
+            ),
+            AppendGuard {
+                epoch,
+                expected_seq: 1,
+            },
+        )
+        .await
+        .expect("middle created");
+    store
+        .append(
+            middle,
+            event(2, EventKind::DrainClaimed, json!({"holder": "seed"})),
+            AppendGuard {
+                epoch,
+                expected_seq: 2,
+            },
+        )
+        .await
+        .expect("middle claim");
+    store
+        .append_end(
+            middle,
+            event(
+                3,
+                EventKind::SessionEnded {
+                    reason: EndReason::Completed,
+                },
+                json!({}),
+            ),
+            AppendGuard {
+                epoch,
+                expected_seq: 3,
+            },
+        )
+        .await
+        .expect("middle end");
+    store.close().await;
+
+    let config_path =
+        memory_config_with_anchor(&dir, &sqlite, &provider_base, 262_144, Some(anchor));
+    let config = kian_cli::config::ServeConfig::load(&config_path).expect("config");
+    let server = Arc::new(Server::from_config(config).await.expect("server"));
+    let control: Arc<dyn ControlPlane> = server.clone();
+    let ops: Arc<dyn OpsPlane> = server.clone();
+    let source = settled_session(&control, "first source: deploys broke on staging").await;
+    let end = control
+        .session_events(source)
+        .await
+        .expect("source events")
+        .last()
+        .expect("source tail")
+        .seq
+        + 1;
+
+    let head = ops
+        .memory_rotate()
+        .await
+        .expect("rotate past the empty tail");
+    assert!(head.rotated);
+    assert_eq!(head.session, kian_cli::memory::memory_successor(middle));
+    assert_eq!(head.predecessor, Some(middle));
+    let dream = ops
+        .memory_dream(head.session, source, 1, end)
+        .await
+        .expect("dream on the new head");
+    assert!(!dream.deduplicated);
+    assert!(
+        wait_for_async(10_000, || {
+            let result = control.projection(head.session);
+            async move { matches!(result.await, Ok(kian_core::state::SessionState::Completed)) }
+        })
+        .await,
+        "head must settle"
+    );
+    let events = control
+        .session_events(head.session)
+        .await
+        .expect("head events");
+    let notes = events
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::MemoryNote))
+        .count();
+    assert_eq!(
+        notes, 3,
+        "the anchor note is carried across the empty segment"
+    );
+    assert!(
+        kian_core::memory::project_notes(&events)
+            .iter()
+            .any(|note| note.subject == "legacy anchor subject")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn memory_chain_fails_closed_on_a_scope_mismatch() {
+    let dir = common::temp_dir("memory-chain-mismatch");
+    let sqlite = dir.join("kian.sqlite");
+    let anchor = seed_terminal_memory_anchor(&sqlite, "anchor subject").await;
+    let successor = kian_cli::memory::memory_successor(anchor);
+    let store = EventStore::open(&sqlite).await.expect("open");
+    store
+        .append(
+            successor,
+            Event {
+                seq: 1,
+                session: successor,
+                epoch: Epoch(1),
+                ts: 1_761_900_000_010,
+                kind: EventKind::SessionCreated,
+                bytes: json!({
+                    "memory": {
+                        "scope": "another-scope",
+                        "predecessor": anchor.0.to_string(),
+                    }
+                }),
+                version: SCHEMA_VERSION,
+            },
+            AppendGuard {
+                epoch: Epoch(1),
+                expected_seq: 1,
+            },
+        )
+        .await
+        .expect("rogue successor created");
+    let error = kian_cli::memory::memory_chain(&store, anchor, Some("e2e-agent"))
+        .await
+        .expect_err("scope mismatch must fail closed");
+    assert!(error.contains("scope"), "{error}");
+    store.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn memory_chain_fails_closed_on_a_predecessor_mismatch() {
+    let dir = common::temp_dir("memory-chain-predecessor-mismatch");
+    let sqlite = dir.join("kian.sqlite");
+    let anchor = seed_terminal_memory_anchor(&sqlite, "anchor subject").await;
+    let successor = kian_cli::memory::memory_successor(anchor);
+    let store = EventStore::open(&sqlite).await.expect("open");
+    store
+        .append(
+            successor,
+            Event {
+                seq: 1,
+                session: successor,
+                epoch: Epoch(1),
+                ts: 1_761_900_000_010,
+                kind: EventKind::SessionCreated,
+                bytes: json!({
+                    "memory": {
+                        "scope": "e2e-agent",
+                        "predecessor": SessionId::new().0.to_string(),
+                    }
+                }),
+                version: SCHEMA_VERSION,
+            },
+            AppendGuard {
+                epoch: Epoch(1),
+                expected_seq: 1,
+            },
+        )
+        .await
+        .expect("rogue successor created");
+    let error = kian_cli::memory::memory_chain(&store, anchor, Some("e2e-agent"))
+        .await
+        .expect_err("predecessor mismatch must fail closed");
+    assert!(error.contains("predecessor"), "{error}");
+    store.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn memory_dream_refuses_when_the_chain_is_unreadable() {
+    common::force_no_proxy();
+    let dir = common::temp_dir("memory-dream-chain-unreadable");
+    let sqlite = dir.join("kian.sqlite");
+    let provider_base = scripted_answer_provider(DREAM_ANSWER).await;
+    let anchor = seed_terminal_memory_anchor(&sqlite, "anchor subject").await;
+    let rogue = kian_cli::memory::memory_successor(anchor);
+    let store = EventStore::open(&sqlite).await.expect("open");
+    store
+        .append(
+            rogue,
+            Event {
+                seq: 1,
+                session: rogue,
+                epoch: Epoch(1),
+                ts: 1_761_900_000_010,
+                kind: EventKind::SessionCreated,
+                bytes: json!({
+                    "memory": {
+                        "scope": "another-scope",
+                        "predecessor": anchor.0.to_string(),
+                    }
+                }),
+                version: SCHEMA_VERSION,
+            },
+            AppendGuard {
+                epoch: Epoch(1),
+                expected_seq: 1,
+            },
+        )
+        .await
+        .expect("rogue successor created");
+    store.close().await;
+    let config_path =
+        memory_config_with_anchor(&dir, &sqlite, &provider_base, 262_144, Some(anchor));
+    let config = kian_cli::config::ServeConfig::load(&config_path).expect("config");
+    let server = Arc::new(Server::from_config(config).await.expect("server"));
+    let source = SessionId::new();
+    match server.memory_dream(rogue, source, 1, 2).await {
+        Err(OpsError::Internal(message)) => {
+            assert!(message.contains("chain scan"), "{message}");
+        }
+        other => panic!("a broken chain must refuse the dream, got {other:?}"),
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

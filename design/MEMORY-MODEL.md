@@ -1,9 +1,9 @@
 # Kian — Memory Model (normative)
 
 > **Status: accepted; Phase 1 (notes + dreaming) landed; Phase 2 (creation-time injection, §6)
-> landed; Phase 3a (read-time retrieval + representations, §7) landed.** Persisted representations
-> (§7 R3) remain designed;
-> SPEC §5 records P1/P2/P3a as `landed` and P3b as `designed`.
+> landed; Phase 3a (read-time retrieval + representations, §7) landed; P3b-2 (memory session
+> chain, §5.1) landed.** Persisted representations (§7 R3) remain designed; SPEC §5 records
+> P1/P2/P3a/P3b-1/P3b-2 as `landed` and the P3b remainder as `designed`.
 >
 > **Change protocol:** any memory semantic change starts here. The event payload bytes are
 > normative in [design/EVENT-MODEL.md](EVENT-MODEL.md); the external wire (RPC, CLI, SSE, metrics)
@@ -175,6 +175,71 @@ only by dreaming runs (§2: it never receives channel inputs).
 - **D8** One writer: only a drain of the memory session appends notes — there is no shared mutable
   page (this is why the article's concurrent-write data loss cannot occur here).
 - **D9** Dreaming never injects; injection is a separate read at session creation (§6).
+
+### 5.1 Memory session chain P3b-2
+
+> **Status: landed (P3b-2).**
+
+A completed dream settles its memory session (`Settled` → `session/ended{completed}`).
+Starting a new empty session then loses every earlier note from injection, because
+`memory.session` is the only source. This first slice makes the memory a
+deterministic chain of sessions and carries the effective notes forward:
+
+- **R1 Chain anchor and successor.** `memory.session` is the chain anchor and stays
+  configured as that anchor. The successor of a predecessor is
+  `SessionId(uuid5(predecessor.0, "kian:memory:successor"))`. A rotated session's
+  `session/created` carries the additive key
+  `{"memory":{"scope":<str>,"predecessor":<uuid-str>}}`; a legacy anchor carries no
+  such key and is segment zero. Chain walking stops fail-closed on a metadata scope
+  or predecessor mismatch.
+- **R2 Explicit rotation.** The `memory_rotate {}` ops method requires the `memory:`
+  section and configured `memory.session` (otherwise `-32005`), walks from the anchor
+  to the chain tail, and returns the active head. A non-terminal tail is returned
+  with `rotated:false`; a terminal tail gets one deterministic successor through
+  `Engine::create_session_with` with `rotated:true`. Retries and concurrent callers
+  converge on the same session. The successor starts empty and is not awakened.
+  `memory_dream` does not implicitly rotate: a terminal target still answers
+  `-32003`. The CLI verb is `kian memory rotate`.
+- **R3 Chain-wide dream idempotency.** For a target on the configured memory chain,
+  `memory_dream` checks every segment reachable from the configured anchor for an
+  existing dream header with the same `(source_session, from_seq, to_seq)`. A range
+  dreamed in any segment is a no-op before admission, preserving D6 across rotation.
+  A target outside the chain keeps per-session idempotency; an unwalkable chain
+  refuses the request instead of falling back to a partial scan.
+- **R4 Carry-forward on the first successor dream.** On `Settled`, DreamDriver copies
+  the nearest non-empty predecessor snapshot's effective payloads (latest
+  `memory/note` event per subject; the immediate predecessor when it has notes,
+  otherwise walking back through `memory.predecessor` markers) into the new segment
+  before appending the current dream's drafts, even when the current answer parses
+  to zero drafts. Copies are raw payload bytes, so
+  `derived_from`, `verified_by` and additive redaction reports survive; they ride the
+  same fenced drain append path (D8). Dedupe on `(subject, derived_from)` makes
+  crash/retry resume without duplicates. Later seqs still win, so new revisions
+  override carried claims. An unreadable predecessor snapshot is an honest zero,
+  counted through the existing read-failure counter; metadata mismatches are
+  refused before rotation.
+- **R5 Snapshot resolution.** Reads resolve from the given session (or the configured
+  anchor for injection) forward along the deterministic chain and select the latest
+  segment with at least one `memory/note`; if none has notes, select the tail. They
+  read that single segment through the existing `scan_kind` index, fold, renderer and
+  provenance marker — no synthetic seq or cross-session note fold. An empty
+  successor therefore falls back to its predecessor until its first dream completes.
+  `kian memory list|show|search|map|verify` use the same resolution and report the
+  resolved session id.
+- **R6 Retention.** The archive sweep does not archive a session in the configured
+  memory chain; successor discovery relies on every segment existing. It resolves
+  the chain before sweeping and refuses the run when `memory.session` is malformed,
+  unknown, archived, or the chain metadata is inconsistent; an unresolvable chain is
+  never treated as empty. A deployment whose anchor is already archived points
+  `memory.session` at an online chain member before enabling rotation.
+- **R7 Dormant and backwards compatible.** With no successor present, reads, dreams
+  and injection are unchanged. The new `session/created.memory` key is additive and
+  emitted only by rotation. The deterministic helper lives beside the memory
+  assembly; `kian-memory` gains only a narrow predecessor-payload port supplied by
+  the assembly, keeping its existing dependency waist.
+
+The full decision record, adversarial table and rollback are
+[ADR-136](decisions/ADR-136-memory-session-rotation.md).
 
 ## 6. The injection contract (P2 landed 2026-11-08)
 

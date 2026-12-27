@@ -23,14 +23,19 @@
 //! With no `memory:` section none of this is assembled (memory off,
 //! byte-identical behavior).
 
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use futures::StreamExt;
+use futures::future::BoxFuture;
 use futures::stream::BoxStream;
-use kian_core::events::Event;
+use kian_core::events::{Event, EventKind};
+use kian_core::model::SessionId;
 use kian_core::seams::{LoopDriver, LoopOutcome};
 use kian_memory::{DreamDriver, MemoryConfig, dream_request_in};
 use kian_orchestrator::DrainCtx;
+use kian_store::EventStore;
+use serde_json::Value;
 
 /// The dream-routing driver: every ordinary session keeps the plain
 /// loop; the memory session (a stream carrying a `dream`-marked
@@ -347,6 +352,181 @@ pub fn injection_admit_payload(
                 .unwrap_or(serde_json::Value::Array(Vec::new())),
         }
     })
+}
+
+// ---------------------------------------------------------------------------
+// Memory session chain (MEMORY-MODEL §5.1, ADR-136)
+// ---------------------------------------------------------------------------
+
+/// The deterministic successor of one memory-session segment.
+#[must_use]
+pub fn memory_successor(session: SessionId) -> SessionId {
+    SessionId(uuid::Uuid::new_v5(&session.0, b"kian:memory:successor"))
+}
+
+/// Walks the deterministic chain from `anchor` while each successor exists
+/// and its additive `session/created.memory` marker names the expected
+/// predecessor (and scope, when known). The anchor itself is segment zero and
+/// may be a legacy session with no marker.
+pub async fn memory_chain(
+    store: &EventStore,
+    anchor: SessionId,
+    scope: Option<&str>,
+) -> Result<Vec<SessionId>, String> {
+    let version = store
+        .version(anchor)
+        .await
+        .map_err(|e| format!("read memory anchor {}: {e}", anchor.0))?;
+    if version == 0 {
+        return Err(format!("unknown session {}", anchor.0));
+    }
+    let mut chain = vec![anchor];
+    loop {
+        let previous = *chain.last().expect("chain has an anchor");
+        let next = memory_successor(previous);
+        let version = store
+            .version(next)
+            .await
+            .map_err(|e| format!("read memory successor {}: {e}", next.0))?;
+        if version == 0 {
+            if store
+                .archived_session(next)
+                .await
+                .map_err(|e| format!("read memory archive marker {}: {e}", next.0))?
+                .is_some()
+            {
+                return Err(format!(
+                    "memory chain successor {} has been archived — point memory.session at an online segment",
+                    next.0
+                ));
+            }
+            break;
+        }
+        let created = store
+            .scan_kind(next, EventKind::SessionCreated)
+            .await
+            .map_err(|e| format!("read memory successor created event {}: {e}", next.0))?;
+        let Some(created) = created.first() else {
+            return Err(format!(
+                "memory chain successor {} has no session/created event",
+                next.0
+            ));
+        };
+        let marker = created.bytes.get("memory");
+        let predecessor = marker
+            .and_then(|m| m.get("predecessor"))
+            .and_then(Value::as_str);
+        if predecessor != Some(previous.0.to_string().as_str()) {
+            return Err(format!(
+                "memory chain successor {} does not name predecessor {}",
+                next.0, previous.0
+            ));
+        }
+        if let Some(expected) = scope {
+            let actual = marker.and_then(|m| m.get("scope")).and_then(Value::as_str);
+            if actual != Some(expected) {
+                return Err(format!(
+                    "memory chain successor {} has scope {:?}, expected {expected:?}",
+                    next.0, actual
+                ));
+            }
+        }
+        chain.push(next);
+    }
+    Ok(chain)
+}
+
+/// Resolves `start` forward along its memory chain and returns the latest
+/// segment that has at least one `memory/note` (or the tail when none has
+/// notes) together with that segment's note events.
+pub async fn resolve_memory_snapshot(
+    store: &EventStore,
+    start: SessionId,
+    scope: Option<&str>,
+) -> Result<(SessionId, Vec<Event>), String> {
+    let chain = memory_chain(store, start, scope).await?;
+    for segment in chain.iter().rev() {
+        let events = store
+            .scan_kind(*segment, EventKind::MemoryNote)
+            .await
+            .map_err(|e| format!("read memory notes for {}: {e}", segment.0))?;
+        if !events.is_empty() {
+            return Ok((*segment, events));
+        }
+    }
+    Ok((*chain.last().expect("chain has an anchor"), Vec::new()))
+}
+
+/// The raw payload bytes of the latest `memory/note` event for each subject,
+/// in subject order. Used by the carry-forward port so additive fields such as
+/// `redactions` survive the copy unchanged.
+#[must_use]
+pub fn effective_note_payloads(events: &[Event]) -> Vec<Value> {
+    let mut latest: BTreeMap<String, (u64, Value)> = BTreeMap::new();
+    for event in events {
+        if !matches!(event.kind, EventKind::MemoryNote) {
+            continue;
+        }
+        let Some(note) = kian_core::memory::parse_note(event.kind, &event.bytes) else {
+            continue;
+        };
+        let replace = match latest.get(&note.subject) {
+            Some((seq, _)) => *seq < event.seq,
+            None => true,
+        };
+        if replace {
+            latest.insert(note.subject, (event.seq, event.bytes.clone()));
+        }
+    }
+    latest.into_values().map(|(_, payload)| payload).collect()
+}
+
+/// The assembly's predecessor-snapshot port for `DreamDriver` (ADR-136).
+pub struct StorePredecessorNotes {
+    store: EventStore,
+}
+
+impl StorePredecessorNotes {
+    #[must_use]
+    pub fn new(store: EventStore) -> Self {
+        Self { store }
+    }
+}
+
+impl kian_memory::PredecessorNotes for StorePredecessorNotes {
+    fn effective_notes(
+        &self,
+        predecessor: SessionId,
+    ) -> BoxFuture<'static, Result<Vec<Value>, String>> {
+        let store = self.store.clone();
+        Box::pin(async move {
+            let mut current = Some(predecessor);
+            let mut seen = HashSet::new();
+            while let Some(session) = current {
+                if !seen.insert(session) {
+                    return Err(format!("memory predecessor chain cycles at {}", session.0));
+                }
+                let events = store
+                    .scan_kind(session, EventKind::MemoryNote)
+                    .await
+                    .map_err(|e| format!("read predecessor memory notes {}: {e}", session.0))?;
+                if !events.is_empty() {
+                    return Ok(effective_note_payloads(&events));
+                }
+                let created = store
+                    .scan_kind(session, EventKind::SessionCreated)
+                    .await
+                    .map_err(|e| format!("read predecessor created event {}: {e}", session.0))?;
+                current = created
+                    .first()
+                    .and_then(|event| event.bytes.pointer("/memory/predecessor"))
+                    .and_then(Value::as_str)
+                    .and_then(|raw| uuid::Uuid::parse_str(raw).ok())
+                    .map(SessionId);
+            }
+            Ok(Vec::new())
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -872,5 +1052,51 @@ mod tests {
         assert_eq!(report["injected_bytes"], json!(2 * rendered.bytes));
         assert_eq!(report["injected_truncations"], json!(0));
         assert_eq!(report["injected_skips"], json!(1));
+    }
+
+    #[test]
+    fn memory_successor_is_deterministic_distinct_and_chainable() {
+        let root = SessionId(Uuid::from_u128(7));
+        let first = super::memory_successor(root);
+        assert_eq!(first, super::memory_successor(root));
+        assert_ne!(first, root);
+        let second = super::memory_successor(first);
+        assert_ne!(second, first);
+        assert_ne!(second, root);
+    }
+
+    #[test]
+    fn effective_note_payloads_preserve_the_latest_payload_bytes_per_subject() {
+        let derived = json!([{
+            "session": Uuid::nil().to_string(),
+            "start_seq": 1,
+            "end_seq": 2,
+        }]);
+        let old = json!({
+            "subject": "alpha",
+            "text": "old claim",
+            "status": "candidate",
+            "derived_from": derived,
+        });
+        let latest = json!({
+            "subject": "alpha",
+            "text": "new claim",
+            "status": "candidate",
+            "derived_from": derived,
+            "redactions": [{"kind": "pattern", "name": "token", "count": 1}],
+        });
+        let beta = json!({
+            "subject": "beta",
+            "text": "beta claim",
+            "status": "candidate",
+            "derived_from": derived,
+        });
+        let events = vec![
+            ev(1, EventKind::MemoryNote, old),
+            ev(2, EventKind::MemoryNote, latest.clone()),
+            ev(3, EventKind::MemoryNote, beta.clone()),
+        ];
+        let payloads = super::effective_note_payloads(&events);
+        assert_eq!(payloads, vec![latest, beta]);
     }
 }
