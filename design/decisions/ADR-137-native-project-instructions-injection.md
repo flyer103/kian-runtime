@@ -68,15 +68,20 @@ Per directory `d` the collector reads:
 | skills | `d/.agents/skills/<name>/SKILL.md`, then `d/.pi/skills/<name>/SKILL.md` | `u/skills/<name>/SKILL.md` |
 
 Regular files only, and strictly contained: a symlink to a file is followed when — and only when
-— its canonical target lies inside **the discovery directory it was found under** (so
-`app/AGENTS.md -> ../AGENTS.md` is `escapes_root`, even though the target is inside the root the
-walk started from), and a skills directory is enumerated only when its own canonical target does.
-The bytes are read from the handle opened once on that validated canonical target, never from a
-path reopened after the validation: on Linux the open handle itself must resolve (through
-`/proc/self/fd`) to a path inside the canonicalized discovery directory, so a swap of the
-candidate between the check and the open is `escapes_root` and is never read; a skills directory
-whose path no longer resolves to the validated canonical target after its listing is opened is
-`escapes_root` and contributes no child. A skills directory's children are visited in byte order
+— its canonical target lies inside **the discovery directory it was found under**, judged by
+where that target lands and never by the link's text: `app/AGENTS.md -> ../app/docs/AGENTS.md`
+climbs with `..` but lands back inside `app`, so it is followed, while `app/AGENTS.md ->
+../AGENTS.md` lands in the parent — a different discovery directory — so it is `escapes_root`
+(the parent's own file is still injected when the walk reaches that directory). A skills
+directory is enumerated only when its own canonical target does. The bytes are read from the
+handle opened once on that validated canonical target, never from a path reopened after the
+validation: on Linux the open handle itself must resolve (through `/proc/self/fd`) to a path
+inside the discovery directory as the walk received it — canonicalized once at assembly and
+never re-resolved at the open, since a re-resolution follows whatever symlink a swap has put in
+the path — so a swap of the candidate, of its parent or of the discovery directory itself between
+the check and the open is `escapes_root` and is never read; a skills directory whose path no
+longer resolves to the validated canonical target after its listing is opened is `escapes_root`
+and contributes no child. A skills directory's children are visited in byte order
 of their names so two runs over the same tree agree. A skill's name is its
 directory name. The supported names are exactly these: `AGENTS.md` is the one context-file name
 Pi, Codex, DSH and this repository's own convention share; `.agents/skills` is the Agent Skills
@@ -207,7 +212,7 @@ consumption arm, the public wire guard and the fork inverter — the same three 
 | crash during discovery (before the admit) | no row | creation proceeds without instructions; nothing partial exists on the stream |
 | a pending inbox row in the restart window (durable, not yet consumed, so no `input/admitted` to show) | the instructions row lands behind the user prompt and the drain consumes the prompt first | freshness also requires no unconsumed row (`has_unconsumed_inputs`): the session receives no injection at all |
 | a repository `AGENTS.md` is a symlink out of the tree (`/etc/passwd`, `~/.ssh/id_rsa`) | the target's bytes are read, injected and persisted | rejected as `escapes_root` before any read: the canonical target must lie inside the discovery directory the candidate was found under, and so must a skills directory before it is enumerated |
-| the candidate is swapped to an out-of-tree symlink between the containment check and the read | the validated path is trusted, the swapped target is read | the read comes from the handle opened once on the validated canonical target, and on Linux the open handle is proved (through `/proc/self/fd`) to lie inside the canonicalized discovery directory before a byte is read; a skills directory whose path no longer resolves to its validated canonical target contributes no child |
+| the candidate, its parent or the discovery directory itself is swapped to an out-of-tree symlink between the containment check and the read | the validated path is trusted, the swapped target is read | the read comes from the handle opened once on the validated canonical target, and on Linux the open handle is proved (through `/proc/self/fd`) to lie inside the discovery directory as the walk received it — resolved at assembly, never re-resolved — before a byte is read; a skills directory whose path no longer resolves to its validated canonical target contributes no child |
 | the walk reaches `/` (no `.git` above the root) and `/AGENTS.md` is a symlink to `/etc/passwd` | containment in `/` is vacuous, so the host's root file is read | `/` is never a discovery directory: the ancestor walk stops before it and a root that resolves to `/` discovers nothing |
 | a tree of thousands of one-byte skills with long paths, across a deep ancestor chain | an unbounded enumeration, render, event and marker | `MAX_SKILL_SCAN` bounds the children one discovery reads to 4096 in total across every skills directory (an over-budget directory contributes no candidate), `MAX_SKILL_CANDIDATES` bounds the candidates retained to the byte-order-smallest 1024, and `MAX_ENTRIES` stops injection at 64 reads (a later real file is `entry_ceiling`, never read); the framing budget omits what does not fit, every path is cut to `MAX_PATH_BYTES`, the lists name 16 each and `counts` is exact |
 | two creators bootstrap the same derived id concurrently | two rows? | one idempotency key (`instructions-inject:<session>`): the second admit dedupes at the store |

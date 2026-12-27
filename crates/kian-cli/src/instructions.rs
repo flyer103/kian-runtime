@@ -16,7 +16,10 @@
 //! the bytes come from a handle, never from a path reopened after validation:
 //! the validated canonical target is opened once and, on Linux, the open
 //! handle itself is proved to lie inside that directory (its real path is
-//! resolved through `/proc/self/fd`) before a byte is read from it. A skills
+//! resolved through `/proc/self/fd`) before a byte is read from it; the
+//! directory is the one resolved at assembly and is never re-resolved, so a
+//! swap of the candidate, its parent or the directory itself after the
+//! validation is refused. A skills
 //! directory is listed only while its path still resolves to the validated
 //! canonical target, and the listing of one discovery shares two budgets: a
 //! scan budget ([`MAX_SKILL_SCAN`]) over the children read from every skills
@@ -678,13 +681,16 @@ impl Collector<'_> {
 
 /// Opens the validated canonical target once and returns the handle the
 /// entry is read from — after proving, through the handle itself, that the
-/// inode it would read lies inside the canonicalized discovery directory
-/// `dir`: on Linux the kernel's own path for the open file is resolved
-/// through `/proc/self/fd`, so a path swapped to an out-of-tree symlink
-/// between the validation and the open is `escapes_root` and is never read,
-/// whatever the path says now. The handle must be a regular file (anything
-/// else is `io`: the stat a moment ago said regular). An unverifiable handle
-/// is never read.
+/// inode it would read lies inside the discovery directory `dir`: on Linux
+/// the kernel's own path for the open file is resolved through
+/// `/proc/self/fd` and must lie under `dir` as the walk received it — the
+/// canonical directory resolved at assembly, never re-resolved here, since
+/// a path re-resolved after the validation follows whatever symlink the
+/// swap put in its place. A swap of the candidate, of its parent or of the
+/// discovery directory itself between the validation and the open is
+/// `escapes_root` and is never read, whatever the path says now. The
+/// handle must be a regular file (anything else is `io`: the stat a moment
+/// ago said regular). An unverifiable handle is never read.
 #[cfg(target_os = "linux")]
 fn open_contained(canonical: &Path, dir: &Path) -> Result<std::fs::File, SkipReason> {
     use std::os::unix::io::AsRawFd;
@@ -695,8 +701,7 @@ fn open_contained(canonical: &Path, dir: &Path) -> Result<std::fs::File, SkipRea
     }
     let opened = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
         .map_err(|e| SkipReason::of(&e))?;
-    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    if !contained(&dir, &opened) {
+    if !contained(dir, &opened) {
         return Err(SkipReason::EscapesRoot);
     }
     Ok(file)
@@ -2353,6 +2358,56 @@ mod tests {
         )));
     }
 
+    /// A relative link is judged by where its canonical target lies, never
+    /// by its text: `app/AGENTS.md -> ../app/docs/AGENTS.md` climbs with `..`
+    /// but lands back inside `app`, the discovery directory it was found
+    /// under, so it is followed (and so is a skill link written the same
+    /// way); `app/AGENTS.md -> ../AGENTS.md` lands in the parent, a different
+    /// discovery directory, so it is `escapes_root` — and the parent's own
+    /// file is still injected when the walk reaches that directory.
+    #[test]
+    fn a_relative_symlink_is_judged_by_its_canonical_target_not_by_its_text() {
+        let base = tree("relative-link");
+        let repo = base.join("repo");
+        let app = repo.join("app");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        write(&app.join("docs/AGENTS.md"), b"in-dir");
+        write(&app.join("real/TEXT.md"), b"in-dir skill");
+        std::fs::create_dir_all(app.join(".agents/skills/s")).unwrap();
+        std::os::unix::fs::symlink(
+            "../../../real/TEXT.md",
+            app.join(".agents/skills/s/SKILL.md"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("../app/docs/AGENTS.md", app.join("AGENTS.md")).unwrap();
+        let root = canon(&app);
+        let found = discover(&plan(Some(&root), None, Caps::default())).unwrap();
+        assert_eq!(labels(&found), ["AGENTS.md:in-dir", "s:in-dir skill"]);
+        assert!(found.skipped.is_empty(), "{:?}", found.skipped);
+        assert_eq!(
+            found.entries[0].path,
+            root.join("AGENTS.md"),
+            "attributed by its own path"
+        );
+
+        write(&repo.join("AGENTS.md"), b"parent");
+        std::fs::remove_file(app.join("AGENTS.md")).unwrap();
+        std::os::unix::fs::symlink("../AGENTS.md", app.join("AGENTS.md")).unwrap();
+        let found = discover(&plan(Some(&root), None, Caps::default())).unwrap();
+        assert_eq!(
+            labels(&found),
+            ["s:in-dir skill", "AGENTS.md:parent"],
+            "the parent's file comes from the parent, in discovery order"
+        );
+        assert_eq!(
+            found.skipped,
+            vec![Skipped {
+                path: root.join("AGENTS.md"),
+                reason: SkipReason::EscapesRoot,
+            }]
+        );
+    }
+
     /// The check-then-use race on a file: the candidate symlink is swapped to
     /// point out of the tree after its target was validated and before the
     /// read — the bytes injected are still the validated target's, never the
@@ -2478,6 +2533,69 @@ mod tests {
                 path: root.join("AGENTS.md"),
                 reason: SkipReason::EscapesRoot,
             }]
+        );
+    }
+
+    /// The same race on the discovery directory itself: after the root's
+    /// `AGENTS.md` was validated, the root directory is renamed away and a
+    /// symlink to a directory outside the tree is put in its place, so the
+    /// open lands on that directory's `AGENTS.md`. The containment of the
+    /// handle is decided against the discovery directory the walk started
+    /// from — the one already canonicalized, never re-resolved from a path
+    /// the swap now controls — so the file is `escapes_root` and nothing is
+    /// read. Re-resolving the directory would accept whatever the swapped
+    /// path points at.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_discovery_directory_swapped_out_of_the_tree_is_never_read_through() {
+        let base = tree("swap-dir-root");
+        let root = base.join("root");
+        write(&root.join("AGENTS.md"), b"validated target");
+        write(&base.join("outside/AGENTS.md"), b"SWAPPED SECRET");
+        let root = canon(&root);
+        let candidate = root.join("AGENTS.md");
+        let expected = candidate.clone();
+        let outside = canon(&base.join("outside"));
+        let _hook = CanonicalHook::install({
+            let (root, outside, expected) = (root.clone(), outside.clone(), expected);
+            move |canonical| {
+                if canonical == expected {
+                    std::fs::rename(&root, root.with_file_name("root-moved")).unwrap();
+                    std::os::unix::fs::symlink(&outside, &root).unwrap();
+                }
+            }
+        });
+        let found = discover(&plan(Some(&root), None, Caps::default())).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(&root).unwrap(),
+            outside,
+            "the swap really happened before the open"
+        );
+        assert!(found.entries.is_empty(), "{:?}", labels(&found));
+        let escapes: Vec<Skipped> = found
+            .skipped
+            .iter()
+            .filter(|s| s.reason == SkipReason::EscapesRoot)
+            .cloned()
+            .collect();
+        assert_eq!(
+            escapes,
+            vec![Skipped {
+                path: candidate,
+                reason: SkipReason::EscapesRoot,
+            }]
+        );
+        assert!(
+            found.skipped.iter().all(|s| !s.path.starts_with(&outside)),
+            "no path of the swapped target is named: {:?}",
+            found.skipped
+        );
+        let rendered = render(&found, Caps::default());
+        assert!(
+            rendered.is_none_or(
+                |r| !r.text.contains("SWAPPED") && !r.marker.to_string().contains("SWAPPED")
+            ),
+            "no byte of the swapped target reaches the render or the marker"
         );
     }
 

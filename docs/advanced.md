@@ -850,10 +850,10 @@ view
 New sessions open with the conventions that live beside the code: the nearest `AGENTS.md`, its
 ancestors' up to the repository boundary (the walk stops before `/`), the user's own, and a bounded
 excerpt of the `SKILL.md` files under `.agents/skills` / `.pi/skills` — at most 4096 children read
-and 1024 skills retained per discovery, in byte order. A file whose canonical target leaves the
-directory it was found under (a symlink out of the tree) is never read, and what is read comes
-from the handle proved to lie inside that directory. Nothing to copy into an agent definition —
-the discovery root is the same filesystem root the built-in tools are confined to.
+and 1024 skill candidates retained per discovery, in byte order. A file whose canonical target
+leaves the directory it was found under (a symlink out of the tree) is never read, and what is read
+comes from the handle proved to lie inside that directory. Nothing to copy into an agent
+definition — the discovery root is the same filesystem root the built-in tools are confined to.
 
 ```yaml
 instructions:
