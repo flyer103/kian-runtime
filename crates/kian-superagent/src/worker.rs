@@ -1036,6 +1036,41 @@ impl WorkerSpawner {
         }
     }
 
+    /// The read-only half of the binding check, for a caller that must
+    /// decide whether to commit its dispatch record at all: `Ok(Some)`
+    /// names the session that already owns the worker. A caller that
+    /// finds an owner can defer without writing a dispatch record; the
+    /// lock and the authoritative check in [`Self::admit`] still cover
+    /// the race between this check and admission.
+    pub async fn binding_owner(
+        &self,
+        worker: &str,
+        spawned: &SpawnedWorker,
+    ) -> Result<Option<BusyOwner>, SpawnError> {
+        let Some(port) = self.binding_admission.get() else {
+            return Ok(None);
+        };
+        let ttl_ms = self
+            .worker_queue_timeouts
+            .get()
+            .and_then(|timeouts| timeouts.get(worker))
+            .copied()
+            .or_else(|| self.worker_queue_timeout_default.get().copied())
+            .unwrap_or(crate::router::DEFAULT_WORKER_QUEUE_TIMEOUT_MS);
+        port.check_binding(
+            worker,
+            spawned.thread.id,
+            spawned.worker_session,
+            wall_now_ms(),
+            ttl_ms,
+        )
+        .await
+        .map_err(|error| SpawnError::BindingAdmission {
+            worker: worker.to_string(),
+            error,
+        })
+    }
+
     /// The durable half of a spawn (D10 step 7): admit the task row
     /// (idempotent per thread id — a retried dispatch never
     /// double-admits), then wake. Durable row first, wake strictly

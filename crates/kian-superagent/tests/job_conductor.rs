@@ -87,6 +87,13 @@ fn online(id: &str, capabilities: &[&str]) -> MemberView {
     }
 }
 
+fn offline(id: &str, capabilities: &[&str]) -> MemberView {
+    MemberView {
+        state: MemberState::Offline,
+        ..online(id, capabilities)
+    }
+}
+
 fn digest_plan() -> JobPlan {
     serde_json::from_value(json!({
         "id": JOB,
@@ -362,6 +369,32 @@ impl BindingAdmissionPort for AlwaysBound {
                 worker_session: SessionId(Uuid::from_u128(901)),
                 reason: "live worker session",
             }))
+        })
+    }
+}
+
+struct BoundAfterPrecheck(std::sync::atomic::AtomicUsize);
+
+impl BindingAdmissionPort for BoundAfterPrecheck {
+    fn check_binding(
+        &self,
+        _worker_id: &str,
+        _candidate_thread: Uuid,
+        _candidate_session: SessionId,
+        _now_ms: u64,
+        _ttl_ms: u64,
+    ) -> BoxFuture<'static, Result<Option<BusyOwner>, WorkerStreamsError>> {
+        let call = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
+            if call == 0 {
+                Ok(None)
+            } else {
+                Ok(Some(BusyOwner {
+                    thread_id: Uuid::from_u128(902),
+                    worker_session: SessionId(Uuid::from_u128(903)),
+                    reason: "lost a binding race",
+                }))
+            }
         })
     }
 }
@@ -4673,6 +4706,58 @@ async fn all_busy_defers_without_a_write_then_settles_no_candidate() {
 }
 
 #[tokio::test]
+async fn all_offline_defers_without_a_write_then_settles_no_candidate() {
+    let plan: JobPlan = serde_json::from_value(json!({
+        "id": JOB,
+        "limits": {"deadline_ms": 20_000, "defer_budget_ms": 50},
+        "steps": [{
+            "id": "fetch",
+            "prompt": "fetch",
+            "timeout_ms": 1_000,
+            "verify": [{"check": "final_message_present"}]
+        }]
+    }))
+    .expect("a valid offline-wait plan");
+    let harness = harness_for(plan, vec![offline(WORKER, &["net.unrestricted"])], None);
+    let admitted = harness.world.run_events().len();
+    let mut stream = harness.driver.drive(context(&harness));
+
+    assert!(matches!(
+        next_outcome(&mut stream).await,
+        LoopOutcome::TurnDone
+    ));
+    assert_eq!(
+        harness.world.run_events().len(),
+        admitted,
+        "a deferred offline placement writes nothing"
+    );
+    assert_eq!(dispatch_count(&harness), 0);
+
+    let due = harness.world.now_ms() + 51;
+    *harness.world.clock.lock().expect("clock") = due;
+    assert!(matches!(
+        next_outcome(&mut stream).await,
+        LoopOutcome::TurnDone
+    ));
+    let verdicts = status::verdicts(&harness.world.run_events());
+    assert_eq!(verdicts.len(), 1);
+    assert_eq!(verdicts[0].outcome, Some(AttemptOutcome::Failed));
+    let event = harness
+        .world
+        .run_events()
+        .into_iter()
+        .find(|event| event.kind == EventKind::EvidenceVerdict)
+        .expect("the no-candidate verdict");
+    assert_eq!(event.bytes["checks"][0]["name"], "no_candidate");
+    assert!(
+        event.bytes["checks"][0]["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.starts_with("all_offline:"))
+    );
+    assert_eq!(dispatch_count(&harness), 0);
+}
+
+#[tokio::test]
 async fn the_deadline_starts_at_the_first_job_input_not_session_creation() {
     let harness = harness_for(
         deadline_agent_plan("read"),
@@ -5056,15 +5141,54 @@ async fn child_cancel_port_converges_on_already_terminal_no_child_and_dedupe() {
 #[tokio::test]
 async fn a_typed_spawn_binding_refusal_is_recorded_as_binding_conflict() {
     let harness = harness(vec![online(WORKER, &["net.unrestricted"])], None);
-    harness
-        .deps
-        .spawner
-        .install_binding_admission(Arc::new(AlwaysBound), BTreeMap::new());
+    harness.deps.spawner.install_binding_admission(
+        Arc::new(BoundAfterPrecheck(std::sync::atomic::AtomicUsize::new(0))),
+        BTreeMap::new(),
+    );
     assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
     let events = harness.world.run_events();
     let step = verdict(&events, "step:fetch").expect("a refused dispatch verdict");
     assert_eq!(step.bytes["checks"][0]["name"], "binding_conflict");
     assert_eq!(step.bytes["job"]["outcome"], "failed");
+}
+
+#[tokio::test]
+async fn a_bound_worker_defers_before_committing_a_dispatch() {
+    let plan: JobPlan = serde_json::from_value(json!({
+        "id": JOB,
+        "limits": {"deadline_ms": 20_000, "defer_budget_ms": 50},
+        "steps": [{
+            "id": "fetch",
+            "prompt": "fetch",
+            "timeout_ms": 1_000,
+            "verify": [{"check": "final_message_present"}]
+        }]
+    }))
+    .expect("a valid deferral plan");
+    let harness = harness_for(plan, vec![online(WORKER, &["net.unrestricted"])], None);
+    harness
+        .deps
+        .spawner
+        .install_binding_admission(Arc::new(AlwaysBound), BTreeMap::new());
+    let admitted = harness.world.run_events().len();
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    assert_eq!(
+        harness.world.run_events().len(),
+        admitted,
+        "a bound worker is not committed and not settled by the conductor"
+    );
+    assert!(verdict(&harness.world.run_events(), "step:fetch").is_none());
+
+    *harness.world.clock.lock().expect("clock") = harness.world.now_ms() + 51;
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    let events = harness.world.run_events();
+    let step = verdict(&events, "step:fetch").expect("the no-candidate verdict");
+    assert_eq!(step.bytes["checks"][0]["name"], "no_candidate");
+    assert!(
+        step.bytes["checks"][0]["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.starts_with("all_busy:"))
+    );
 }
 
 #[tokio::test]

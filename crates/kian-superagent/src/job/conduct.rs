@@ -3798,6 +3798,32 @@ async fn dispatch_attempt(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn defer_unavailable_worker(
+    port: &Arc<dyn RunPort>,
+    deps: &JobDeps,
+    marker: &status::JobMarker,
+    step: &StepPlan,
+    attempt: u32,
+    events: &[Event],
+    facts: &[StepFacts],
+    reason: &str,
+    detail: String,
+) -> Tick {
+    let now = deps.clock.now_ms();
+    let due = defer_due_at(events, step, facts, attempt)
+        .saturating_add(marker.plan.limits.defer_budget_ms);
+    if now >= due {
+        let gate = failed_gate(
+            attempt,
+            NO_CANDIDATE_CHECK,
+            Some(format!("{reason}: {detail}")),
+        );
+        return settle_step(port, marker, step, attempt, gate, AttemptOutcome::Failed).await;
+    }
+    Tick::park(deps.clamp_wait(due - now))
+}
+
 /// Dispatch one agent attempt (§8.3): select a placement, commit the record,
 /// then create and admit the child. The record comes first, always.
 #[allow(clippy::too_many_arguments)]
@@ -3853,23 +3879,23 @@ async fn dispatch_agent(
         },
     ) {
         Ok(placement) => placement,
-        Err(PlacementRefusal::AllBusy { workers }) => {
-            let now = deps.clock.now_ms();
-            let due = defer_due_at(events, step, facts, attempt)
-                .saturating_add(marker.plan.limits.defer_budget_ms);
-            if now >= due {
-                let gate = failed_gate(
-                    attempt,
-                    NO_CANDIDATE_CHECK,
-                    Some(format!(
-                        "all_busy: every capable worker is busy: {}",
-                        workers.join(", ")
-                    )),
-                );
-                return settle_step(port, marker, step, attempt, gate, AttemptOutcome::Failed)
-                    .await;
-            }
-            return Tick::park(deps.clamp_wait(due - now));
+        Err(refusal @ (PlacementRefusal::AllBusy { .. } | PlacementRefusal::AllOffline { .. })) => {
+            let reason = match &refusal {
+                PlacementRefusal::AllOffline { .. } => "all_offline",
+                _ => "all_busy",
+            };
+            return defer_unavailable_worker(
+                port,
+                deps,
+                marker,
+                step,
+                attempt,
+                events,
+                facts,
+                reason,
+                refusal_detail(&refusal),
+            )
+            .await;
         }
         Err(refusal) => {
             let gate = failed_gate(attempt, NO_CANDIDATE_CHECK, Some(refusal_detail(&refusal)));
@@ -3902,6 +3928,29 @@ async fn dispatch_agent(
     };
     let spawned = deps.spawner.prepare(&request);
     let step_digest = step.digest();
+
+    match deps
+        .spawner
+        .binding_owner(&placement.worker, &spawned)
+        .await
+    {
+        Ok(None) => {}
+        Ok(Some(_)) => {
+            return defer_unavailable_worker(
+                port,
+                deps,
+                marker,
+                step,
+                attempt,
+                events,
+                facts,
+                "all_busy",
+                format!("every capable worker is busy: {}", placement.worker),
+            )
+            .await;
+        }
+        Err(err) => return settle_spawn_error(port, marker, step, attempt, err).await,
+    }
 
     if let Some(existing) = status::dispatches(events)
         .into_iter()

@@ -1402,20 +1402,30 @@ day. Stickiness is expressed explicitly with prefer; a plan that wants a machine
   worker whose child is still live. If every capable worker is busy, the step defers; it does not
   fail on the first tick. Work-slot accounting remains separate: a waiting candidate is not a work
   unit until it is dispatched.
-* **A deferral is not an attempt.** It has no attempt number, no dispatch record and no verdict. It
-  is recorded only as status next_due_ms. When a worker frees, the next tick dispatches.
+* **Capable but offline workers defer too.** When every worker that declares the step's `requires`
+  is offline and the step does not pin one, the step defers exactly like all-busy, bounded by the
+  same defer budget. This is what lets an elastic pool start workers on demand: a queued step stays
+  runnable while the pool scales a worker in. At expiry the attempt settles failed with
+  `no_candidate` and detail `all_offline`. A step that no known worker can satisfy still fails
+  `no_candidate` immediately, and `pin` naming an offline worker with `allow_offline` false is still
+  an instant `no_candidate`. With `allow_offline: true` the offline worker is admitted as the
+  last-ranked candidate and the dispatch proceeds.
 * **The defer budget is anchored to durable facts, not to process memory.** defer_started(step) is the
   later of the run input's timestamp and the latest dependency verdict's timestamp; for a retry it is
   the later of that and the retry's backoff due time. next_due_ms = defer_started + defer_budget_ms,
   computed from the stream. A takeover derives the same anchor, so a crash cannot reset the budget,
   and no event is written merely because a step is waiting.
 * **defer_budget_ms bounds the wait.** At expiry, the attempt settles failed with no_candidate and
-  detail all_busy; a retry, if budget remains, selects again. The run fails only when the step is
-  terminal. A plan that wants a longer wait raises the budget; a plan that wants an instant refusal
-  sets it to 0.
-* **A spawn refusal is authoritative.** If the spawner refuses binding_conflict, the attempt is
-  settled failed with that check. A retry selects again, preferring untried workers. The refused
-  worker is not blacklisted forever; it may be free on the next attempt.
+  detail all_busy or all_offline; a retry, if budget remains, selects again. The run fails only when
+  the step is terminal. A plan that wants a longer wait raises the budget; a plan that wants an
+  instant refusal sets it to 0.
+* **A known owner defers; a lost admission race fails.** After placement and before committing its
+  dispatch record, the conductor asks the binding authority whether another session already owns
+  the chosen worker. If so, the step defers like all-busy, bounded by the same defer budget, and
+  writes no dispatch record. If the worker becomes owned between that read and admission, the
+  spawner refuses binding_conflict and the attempt is settled failed with that check; a retry
+  selects again, preferring untried workers. The refused worker is not blacklisted forever; it
+  may be free on the next attempt.
 * **A pin is a hard constraint.** pin_unknown and pin_ineligible are instant no_candidate, never a
   defer. A pin that names an offline worker with allow_offline false is also instant no_candidate.
 * **A plan cannot select on health it cannot see.** The catalog's state is advisory; a worker that
@@ -1427,9 +1437,11 @@ day. Stickiness is expressed explicitly with prefer; a plan that wants a machine
 One worker has at most one live bound worker session. That exclusivity is session-level: a second
 spawn for the same worker is refused at admission, regardless of which conductor, CLI or trigger
 asked. Placement's live-binding exclusion is an optimisation and an observability surface, never
-the authority. Two conductors that both read an idle worker can both commit a dispatch record; the
-first spawn wins, the second is refused binding_conflict, and the second attempt settles failed.
-There is never a second binding.
+the authority. A conductor re-reads the binding authority before committing its dispatch record,
+so a worker already owned by another session is a deferral, not a failed attempt. Only when two
+conductors both pass that read before either admits can both commit a dispatch record; the first
+spawn wins, the second is refused binding_conflict, and the second attempt settles failed. There
+is never a second binding.
 
 ## 10. Effects and the retry gate
 

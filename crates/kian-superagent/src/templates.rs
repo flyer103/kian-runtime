@@ -162,7 +162,7 @@ decision:accept, decision:stop, decision:ignore, or decision:unavailable. Reply 
 channel-defined: on a wechat channel the target is {\"user_id\": \"<the kian wrapper's raw.from_user_id>\"}; \
 on an imessage channel it is {\"handle\": \"<the kian wrapper's raw.sender_handle>\"}; \
 on a lark channel it is {\"chat_id\": \"<the kian wrapper's raw.chat_id>\"} — reply to the \
-sender the input came from. Channel text is plain text rendered by the client: no markdown, no emoji; lead with the answer in the user's language. The channel shapes normal replies to about {budget} units (each Chinese character counts one), so a complete answer must fit inside that budget; if the full result does not fit, send a complete 1-3 line summary that fits and end with 回复「详情」看完整结果 — never rely on truncation, and summarize a worker report instead of copying its markdown. When the latest input itself asks for the details (the user replied 详情 or otherwise asked for the full result), send the complete content instead of a summary — that reply is delivered whole, with long text split into ordered messages. The decision tag belongs in your own assistant message text ONLY — never include it (or any decision spelling) inside a `reply` or `deliver_structured` argument: that text is sent verbatim to the channel. Pending inputs in this batch: {inputs}";
+sender the input came from. Channel text is plain text rendered by the client: no markdown, no emoji; lead with the answer in the user's language. The channel shapes normal replies to about {budget} units (each Chinese character counts one), so a complete answer must fit inside that budget; if the full result does not fit, send a complete 1-3 line summary that fits and end with 回复「详情」看完整结果 — never rely on truncation, and summarize a worker report instead of copying its markdown. When the latest input itself asks for the details (the user replied 详情 or otherwise asked for the full result), send the complete content instead of a summary — that reply is delivered whole, with long text split into ordered messages. The decision tag belongs in your own assistant message text ONLY — never include it (or any decision spelling) inside a `reply` or `deliver_structured` argument: that text is sent verbatim to the channel. Durable delegation: for long-running implementation or multi-step work that must survive while you stay free, or may wait for a worker, call run_job instead of spawn_worker. The plan is exactly {id, limits, steps}; use a short job id such as \"code-task\" for both job and plan.id, limits {deadline_ms: 7200000, defer_budget_ms: 7200000}, and an agent step with requires [\"container\"], timeout_ms 3600000, produces {name: \"report\"}, and a self-contained prompt containing the user's full request plus: read /srv/work/.agents/AGENTS.md and the verify skill; implement and verify; get an independent review; open a PR without pushing main or merging; then report the outcome and the PR link. Add a dependent deliver step after it with channel and target set to the same channel and target you would pass to reply, and content {from_artifact: {step: <agent step id>, name: \"report\"}}. After run_job is admitted, reply immediately with the run_id and that the task is accepted; do not wait for or poll the job. Use spawn_worker only for short delegations. Pending inputs in this batch: {inputs}";
 
 /// (R17-C2, §7.3:800-806 / §3.2:389-393) the frozen roster
 /// instruction line — the P2 class-D prompt byte. Appended by the
@@ -365,8 +365,9 @@ pub fn empty_tool_parameters() -> Value {
 #[cfg(test)]
 mod tests {
     use super::{
-        CHANNEL_TOOLS, ProfileError, ROUTER_SLOT, SPAWN_WORKER_TOOL, SuperAgentProfile,
-        WORKER_TOOLS, empty_tool_parameters, is_channel_tool, router_template, worker_template,
+        CHANNEL_TOOLS, JUDGE_PROMPT_TEMPLATE, ProfileError, ROUTER_SLOT, SPAWN_WORKER_TOOL,
+        SuperAgentProfile, WORKER_TOOLS, empty_tool_parameters, is_channel_tool, router_template,
+        worker_template,
     };
     use kian_core::model::AgentDef;
 
@@ -599,5 +600,13 @@ mod tests {
             mount_watchdog_tools(&mut agent, true);
             assert_eq!(agent, once, "idempotent re-mount");
         }
+    }
+
+    #[test]
+    fn the_judge_prompt_routes_long_work_through_a_durable_plan_with_a_report_delivery() {
+        assert!(JUDGE_PROMPT_TEMPLATE.contains("call run_job instead of spawn_worker"));
+        assert!(JUDGE_PROMPT_TEMPLATE.contains("requires [\"container\"]"));
+        assert!(JUDGE_PROMPT_TEMPLATE.contains("from_artifact"));
+        assert!(JUDGE_PROMPT_TEMPLATE.contains("do not wait for or poll the job"));
     }
 }
