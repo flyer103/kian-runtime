@@ -847,10 +847,10 @@ fn open_contained(_: &Path, _: &Path, _: Handle) -> Result<std::fs::File, SkipRe
 /// never from a path reopened after the proof. `.` and `..` are not
 /// children; the end of the directory is the end of the listing, and a read
 /// error is an error, never the end.
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 struct Listing(*mut libc::DIR);
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 impl Listing {
     /// Takes ownership of the proved handle. `fdopendir` takes the
     /// descriptor over only when it succeeds: a NULL return leaves it open
@@ -891,48 +891,45 @@ impl Listing {
     }
 }
 
-/// The thread's `errno` slot, by platform.
-#[cfg(all(
-    unix,
-    not(any(
-        target_vendor = "apple",
-        target_os = "android",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd"
-    ))
-))]
+/// The thread's `errno` slot, on the platforms whose symbol is verified
+/// against the pinned `libc`: Linux, Android and Apple.
+#[cfg(target_os = "linux")]
 fn errno_slot() -> *mut libc::c_int {
     unsafe { libc::__errno_location() }
 }
 
-#[cfg(any(target_vendor = "apple", target_os = "android", target_os = "freebsd"))]
-fn errno_slot() -> *mut libc::c_int {
-    unsafe { libc::__error() }
-}
-
-#[cfg(any(target_os = "openbsd", target_os = "netbsd"))]
+#[cfg(target_os = "android")]
 fn errno_slot() -> *mut libc::c_int {
     unsafe { libc::__errno() }
 }
 
-#[cfg(unix)]
+#[cfg(target_vendor = "apple")]
+fn errno_slot() -> *mut libc::c_int {
+    unsafe { libc::__error() }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 impl Drop for Listing {
     fn drop(&mut self) {
         let _ = unsafe { libc::closedir(self.0) };
     }
 }
 
-/// Platform limitation: off Unix no listing is ever reached.
-#[cfg(not(unix))]
+/// Platform limitation: off Linux, Android and Apple the thread's `errno`
+/// slot has no accessor verified against the pinned `libc`, and `readdir`
+/// reports its end and an error alike as NULL — only `errno` tells them
+/// apart. The listing fails closed — every candidate is `io` and nothing is
+/// listed — rather than guess a symbol per platform and risk reading an
+/// error as a clean end.
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
 struct Listing;
 
-#[cfg(not(unix))]
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
 impl Listing {
     fn open(_: std::fs::File) -> std::io::Result<Self> {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
-            "no handle proof off unix",
+            "no handle listing on this platform",
         ))
     }
 
