@@ -613,11 +613,15 @@ work (READ-MODEL). Normative contract: [MEMORY-MODEL.md](MEMORY-MODEL.md) §6.
 **Project-instructions injection (ADR-137 — landed):** the same creation seam and the same quiet
 admit carry the project's own conventions. `kian-cli::instructions` discovers `AGENTS.md` and
 skills from `instructions.root` (default `tools.root`), walking the root then its ancestors
-nearest-first up to the repository boundary (a directory holding a `.git` entry), then one
-user-level directory (`instructions.user_dir`, default `$HOME/.agents`); it renders one frozen,
-path-attributed, redacted block bounded by three caps (`max_file_bytes`, `max_skill_bytes`,
-`max_total_bytes`) with every cut marked inline and every withheld path counted (the trailer names
-at most 16 per list, then how many more; the marker carries the exact counts).
+nearest-first up to the repository boundary (a directory holding a `.git` entry) and stopping
+before the filesystem root, then one user-level directory (`instructions.user_dir`, default
+`$HOME/.agents`); containment is strict (a target outside the discovery directory the candidate
+was found under is `escapes_root`, and the bytes come from a handle proved to lie inside it, never
+from a path reopened after the check); it renders one frozen, path-attributed, redacted block
+bounded by three caps (`max_file_bytes`, `max_skill_bytes`, `max_total_bytes`) and two shared
+skill budgets (`MAX_SKILL_SCAN` children read, `MAX_SKILL_CANDIDATES` candidates retained, both
+summed over the walk) with every cut marked inline and every withheld path counted (the trailer
+names at most 16 per list, then how many more; the marker carries the exact counts).
 The server admits it as one quiet row under the reserved exact-two-key `{content,instructions}`
 envelope (idempotency key `instructions-inject:<session>`), which the drain consumes into one
 `input/admitted` system message carrying the additive non-context `instructions` marker. It is

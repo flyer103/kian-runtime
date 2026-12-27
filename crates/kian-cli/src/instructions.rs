@@ -3,13 +3,27 @@
 //! its own, so the project's instructions are *discovered* from the filesystem
 //! root the built-in fs tools are confined to (`tools.root`, or
 //! `instructions.root`): the root, its ancestors up to the repository boundary
-//! (a directory holding a `.git` entry), then one user-level directory.
+//! (a directory holding a `.git` entry) and stopping before the filesystem
+//! root, then one user-level directory.
 //!
 //! Discovery and rendering are a pure function of the tree and the caps: the
-//! same tree yields the same bytes. Discovery never reads outside the
-//! directory a candidate was found in (a symlink whose target lies elsewhere
-//! is `escapes_root`, never read), and what it opens is the validated
-//! canonical target, never the path it started from. Every file is attributed
+//! same tree yields the same bytes. The filesystem root is never a discovery
+//! directory — containment in `/` would be vacuous — so the ancestor walk
+//! stops before it, and a root (or a user directory) that resolves to `/`
+//! discovers nothing. Containment is strict: a candidate's canonical target
+//! must lie inside the canonicalized discovery directory it was found under (a
+//! symlink whose target lies elsewhere is `escapes_root`, never opened), and
+//! the bytes come from a handle, never from a path reopened after validation:
+//! the validated canonical target is opened once and, on Linux, the open
+//! handle itself is proved to lie inside that directory (its real path is
+//! resolved through `/proc/self/fd`) before a byte is read from it. A skills
+//! directory is listed only while its path still resolves to the validated
+//! canonical target, and the listing of one discovery shares two budgets: a
+//! scan budget ([`MAX_SKILL_SCAN`]) over the children read from every skills
+//! directory, and a candidate budget ([`MAX_SKILL_CANDIDATES`]) over the
+//! smallest names retained. A directory the scan budget cuts before its end
+//! contributes nothing at all, so the outcome depends on the tree alone, never
+//! on `read_dir` order. Every file is attributed
 //! by path, bounded by three caps
 //! (`max_file_bytes`, `max_skill_bytes`, `max_total_bytes`) and by hard
 //! ceilings on the entry count, the framing and the path length, redacted
@@ -63,18 +77,19 @@ pub const MARKER_LIST_MAX: usize = 16;
 /// is not recorded — the trailer never names a path that is not there.
 pub const MAX_ENTRIES: usize = 64;
 /// The most skill candidates one discovery retains across every skills
-/// directory, and so the most any one directory contributes: the smallest
-/// names in byte order among the children listed, whatever the directory's
-/// listing order. A directory with more children than its remaining share is
-/// cut — one `entry_ceiling` skip naming the directory, with every dropped
-/// name counted in `skipped_total`.
+/// directory, and so the most any one directory contributes: the byte-order
+/// smallest names among the children read, whatever the directory's listing
+/// order. A fully scanned directory with more children than the remaining
+/// budget is cut — one `entry_ceiling` skip naming the directory, with every
+/// dropped name counted in `skipped_total` and under the reason.
 pub const MAX_SKILL_CANDIDATES: usize = 1024;
-/// The most children one skills directory is listed to, whatever the
-/// candidate budget: the candidates are the smallest names among them. A
-/// directory with more children is cut without listing the rest — the
-/// children never listed are in no count (their number is unknowable without
-/// listing them); the directory's `entry_ceiling` record says it was cut.
-pub const MAX_SKILL_LISTING: usize = 4 * MAX_SKILL_CANDIDATES;
+/// The most children one discovery reads, summed over every skills directory:
+/// the shared scan budget. Once it is spent no further skills directory is
+/// listed at all — one that exists is one `entry_ceiling` skip naming it. A
+/// directory the budget cuts before its end contributes no candidate (every
+/// child read from it is a dropped name) and is one `entry_ceiling` skip
+/// naming it; the children never read are in no count.
+pub const MAX_SKILL_SCAN: usize = 4 * MAX_SKILL_CANDIDATES;
 /// The most bytes one attributed path carries in the render and in the
 /// marker; a longer path is cut on a character boundary and suffixed `…`.
 pub const MAX_PATH_BYTES: usize = 512;
@@ -187,6 +202,13 @@ impl InstructionsPlan {
                 "instructions root is unresolvable; project instructions discover nothing"
             );
         }
+        if root.as_deref().is_some_and(is_filesystem_root) {
+            tracing::warn!(
+                root = %root_input,
+                "instructions root is the filesystem root; containment there is vacuous, so \
+                 project instructions discover nothing"
+            );
+        }
         let user_dir = match section.user_dir.as_deref() {
             Some("") => None,
             Some(dir) => {
@@ -203,6 +225,16 @@ impl InstructionsPlan {
                 .map(|home| PathBuf::from(home).join(".agents"))
                 .and_then(|dir| std::fs::canonicalize(dir).ok()),
         };
+        let user_dir = user_dir.filter(|dir| {
+            let kept = !is_filesystem_root(dir);
+            if !kept {
+                tracing::warn!(
+                    "instructions.user_dir is the filesystem root; containment there is \
+                     vacuous, so user-level discovery is off"
+                );
+            }
+            kept
+        });
         Some(Self {
             root,
             user_dir,
@@ -336,21 +368,35 @@ impl Discovered {
     }
 }
 
+/// Whether a path is the filesystem root: never a discovery directory, since
+/// containment in `/` would be vacuous.
+fn is_filesystem_root(path: &Path) -> bool {
+    path == Path::new("/")
+}
+
 /// The discovery directories, in order: the root, each ancestor nearest
 /// first, stopping after a directory that holds a `.git` entry (the
-/// repository boundary) or at the filesystem root; then the user directory.
+/// repository boundary) and before the filesystem root; then the user
+/// directory. A root that is the filesystem root discovers nothing at all —
+/// not even the user directory — and a user directory that is the filesystem
+/// root is no discovery directory.
 #[must_use]
 pub fn discovery_dirs(root: &Path, user_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
+    if is_filesystem_root(root) {
+        return dirs;
+    }
     let mut next = Some(root);
     while let Some(dir) = next {
         dirs.push(dir.to_path_buf());
         if std::fs::symlink_metadata(dir.join(".git")).is_ok() {
             break;
         }
-        next = dir.parent();
+        next = dir.parent().filter(|parent| !is_filesystem_root(parent));
     }
-    if let Some(user_dir) = user_dir {
+    if let Some(user_dir) = user_dir
+        && !is_filesystem_root(user_dir)
+    {
         dirs.push(user_dir.to_path_buf());
     }
     dirs
@@ -358,11 +404,15 @@ pub fn discovery_dirs(root: &Path, user_dir: Option<&Path>) -> Vec<PathBuf> {
 
 /// The bounded, synchronous filesystem walk. `None` when the root is
 /// unresolvable (nothing is discovered). A candidate or a skills directory
-/// is contained in the project directory it was found under: a canonical
-/// target outside it is `escapes_root` and is never read, and what is read
-/// or listed is that canonical target itself. Past [`MAX_ENTRIES`] every
-/// further candidate is still stat-ed but never canonicalized or read, and
-/// only a real regular file is recorded as `entry_ceiling`.
+/// is contained in the canonicalized project directory it was found under: a
+/// canonical target outside it is `escapes_root` and is never opened, and the
+/// bytes read come from the handle opened on that canonical target once its
+/// own real path was proved to lie inside the directory. Every skills
+/// directory shares one scan budget ([`MAX_SKILL_SCAN`] children read in
+/// total) and one candidate budget ([`MAX_SKILL_CANDIDATES`]). Past
+/// [`MAX_ENTRIES`] every further candidate is still stat-ed but never
+/// canonicalized or read, and only a real regular file is recorded as
+/// `entry_ceiling`.
 pub fn discover(plan: &InstructionsPlan) -> Option<Discovered> {
     let root = plan.root.as_ref()?;
     let user_dir = plan.user_dir.as_deref();
@@ -377,6 +427,7 @@ pub fn discover(plan: &InstructionsPlan) -> Option<Discovered> {
         shadowed_total: 0,
         seen: HashSet::new(),
         skill_names: HashMap::new(),
+        skill_scan: MAX_SKILL_SCAN,
         skill_budget: MAX_SKILL_CANDIDATES,
     };
     for dir in &dirs {
@@ -410,21 +461,35 @@ struct Collector<'a> {
     shadowed_total: usize,
     seen: HashSet<PathBuf>,
     skill_names: HashMap<String, PathBuf>,
-    /// The candidate budget every skills directory of this discovery shares.
+    /// The children every skills directory of this discovery may still read.
+    skill_scan: usize,
+    /// The candidates every skills directory of this discovery may still
+    /// retain.
     skill_budget: usize,
 }
 
-/// A canonical target is contained in the project directory it was found
-/// under (`d`): the root and the user directory are each their own `d`, and
-/// so is every ancestor the walk reaches — a target anywhere else is out.
+/// Strict containment: a canonical target lies inside the canonicalized
+/// discovery directory it was found under (`d`) — the root and the user
+/// directory are each their own `d`, and so is every ancestor the walk
+/// reaches. A target anywhere else is out, even one the root of the tree
+/// could claim.
 fn contained(dir: &Path, canonical: &Path) -> bool {
     canonical.starts_with(dir)
 }
 
 impl Collector<'_> {
     fn skip(&mut self, path: &Path, reason: SkipReason) {
-        self.skipped_total += 1;
-        *self.skipped_by_reason.entry(reason).or_default() += 1;
+        self.skip_many(path, reason, 1);
+    }
+
+    /// `n` skips of one reason at one path: both exact counts grow by `n`,
+    /// the capped marker list gains at most one entry.
+    fn skip_many(&mut self, path: &Path, reason: SkipReason, n: usize) {
+        if n == 0 {
+            return;
+        }
+        self.skipped_total += n;
+        *self.skipped_by_reason.entry(reason).or_default() += n;
         if self.skipped.len() < MARKER_LIST_MAX {
             self.skipped.push(Skipped {
                 path: path.to_path_buf(),
@@ -437,15 +502,20 @@ impl Collector<'_> {
         self.file(dir, &dir.join(INSTRUCTION_FILE), EntryKind::Agents, None);
     }
 
-    /// A skills directory under `dir`: listed (the canonical target, at most
-    /// [`MAX_SKILL_LISTING`] children) and its candidates are the smallest
-    /// names in byte order within the discovery's remaining candidate budget
-    /// ([`MAX_SKILL_CANDIDATES`], shared by every skills directory). An
-    /// absent directory is no skills; an unreadable one is a skip. A
-    /// directory whose canonical target lies outside `dir` is never listed.
-    /// A cut — more children than listed or than the budget retains — is one
-    /// `entry_ceiling` skip naming the directory, with every dropped name
-    /// read in the exact count; children never listed are in no count.
+    /// A skills directory under `dir`. An absent directory is no skills; an
+    /// unreadable one is a skip; one whose canonical target lies outside
+    /// `dir` is `escapes_root` and is never listed. Once the discovery's scan
+    /// budget is spent no further directory is listed — one that exists is one
+    /// `entry_ceiling` skip naming it. The directory is listed from its
+    /// canonical target and, once the listing is open, its path must still
+    /// resolve to that target, else it is `escapes_root` and no child is
+    /// used. The listing runs to the directory's end or until the shared scan
+    /// budget ([`MAX_SKILL_SCAN`]) is spent; a directory the budget cuts
+    /// before its end contributes no candidate — every child read from it is
+    /// a dropped name. A fully scanned directory contributes its
+    /// byte-order-smallest names within the remaining candidate budget
+    /// ([`MAX_SKILL_CANDIDATES`]); a cut is one `entry_ceiling` skip naming
+    /// the directory, every dropped name counted.
     fn skills(&mut self, dir: &Path, skills_dir: &Path) {
         let canonical = match std::fs::canonicalize(skills_dir) {
             Ok(canonical) => canonical,
@@ -459,8 +529,12 @@ impl Collector<'_> {
             self.skip(skills_dir, SkipReason::EscapesRoot);
             return;
         }
+        if self.skill_scan == 0 {
+            self.skip(skills_dir, SkipReason::EntryCeiling);
+            return;
+        }
         after_canonicalize(&canonical);
-        let children = match std::fs::read_dir(&canonical) {
+        let mut children = match std::fs::read_dir(&canonical) {
             Ok(children) => children,
             Err(e) if is_absent(&e) => return,
             Err(e) => {
@@ -468,13 +542,22 @@ impl Collector<'_> {
                 return;
             }
         };
+        if std::fs::canonicalize(skills_dir).ok().as_deref() != Some(canonical.as_path()) {
+            self.skip(skills_dir, SkipReason::EscapesRoot);
+            return;
+        }
+        let scan = self.skill_scan;
         let budget = self.skill_budget;
         let mut names: BTreeSet<OsString> = BTreeSet::new();
         let mut dropped = 0usize;
-        for (i, child) in children.enumerate() {
-            if i >= MAX_SKILL_LISTING {
+        let mut read = 0usize;
+        let mut complete = false;
+        while read < scan {
+            let Some(child) = children.next() else {
+                complete = true;
                 break;
-            }
+            };
+            read += 1;
             let Ok(child) = child else { continue };
             let name = child.file_name();
             if budget == 0 {
@@ -489,6 +572,11 @@ impl Collector<'_> {
                 dropped += 1;
             }
         }
+        self.skill_scan -= read;
+        if !complete {
+            self.skip_many(skills_dir, SkipReason::EntryCeiling, dropped + names.len());
+            return;
+        }
         for name in &names {
             let Some(name) = name.to_str() else { continue };
             self.file(
@@ -500,15 +588,15 @@ impl Collector<'_> {
         }
         self.skill_budget -= names.len();
         if dropped > 0 {
-            self.skipped_total += dropped - 1;
-            self.skip(skills_dir, SkipReason::EntryCeiling);
+            self.skip_many(skills_dir, SkipReason::EntryCeiling, dropped);
         }
     }
 
     /// One candidate file under `dir`. Regular files only (a symlink to a
     /// file is followed when its canonical target lies inside `dir`), and
-    /// the file read is that canonical target, never the candidate path; a
-    /// path that does not exist or is not a regular file is not an entry at
+    /// the bytes come from the handle opened on that canonical target — never
+    /// from the candidate path, never from a path reopened after validation;
+    /// a path that does not exist or is not a regular file is not an entry at
     /// all. Past the entry ceiling a candidate is still stat-ed but never
     /// canonicalized or read: a real regular file is `entry_ceiling`, an
     /// absent one is not recorded. The first file reached under a canonical
@@ -545,6 +633,14 @@ impl Collector<'_> {
                 return;
             }
         }
+        after_canonicalize(&canonical);
+        let mut file = match open_contained(&canonical, dir) {
+            Ok(file) => file,
+            Err(reason) => {
+                self.skip(candidate, reason);
+                return;
+            }
+        };
         if !self.seen.insert(canonical.clone()) {
             self.skip(candidate, SkipReason::Duplicate);
             return;
@@ -564,8 +660,7 @@ impl Collector<'_> {
         if let Some(name) = name {
             self.skill_names.insert(name.to_string(), canonical.clone());
         }
-        after_canonicalize(&canonical);
-        match read_whole(&canonical) {
+        match read_from(&mut file) {
             Ok(raw) => {
                 let (text, redactions) = self.redactor.redact_with_report(&raw);
                 self.entries.push(Entry {
@@ -581,9 +676,49 @@ impl Collector<'_> {
     }
 }
 
+/// Opens the validated canonical target once and returns the handle the
+/// entry is read from — after proving, through the handle itself, that the
+/// inode it would read lies inside the canonicalized discovery directory
+/// `dir`: on Linux the kernel's own path for the open file is resolved
+/// through `/proc/self/fd`, so a path swapped to an out-of-tree symlink
+/// between the validation and the open is `escapes_root` and is never read,
+/// whatever the path says now. The handle must be a regular file (anything
+/// else is `io`: the stat a moment ago said regular). An unverifiable handle
+/// is never read.
+#[cfg(target_os = "linux")]
+fn open_contained(canonical: &Path, dir: &Path) -> Result<std::fs::File, SkipReason> {
+    use std::os::unix::io::AsRawFd;
+
+    let file = std::fs::File::open(canonical).map_err(|e| SkipReason::of(&e))?;
+    if !file.metadata().map_err(|e| SkipReason::of(&e))?.is_file() {
+        return Err(SkipReason::Io);
+    }
+    let opened = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+        .map_err(|e| SkipReason::of(&e))?;
+    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if !contained(&dir, &opened) {
+        return Err(SkipReason::EscapesRoot);
+    }
+    Ok(file)
+}
+
+/// The portable open: the validated canonical target is opened once, the
+/// handle must be a regular file, and the entry is read from that handle —
+/// never from a path reopened after validation. The handle's own path
+/// cannot be resolved here, so a swap of the validated path between the
+/// validation and the open is not detected on these platforms.
+#[cfg(not(target_os = "linux"))]
+fn open_contained(canonical: &Path, _dir: &Path) -> Result<std::fs::File, SkipReason> {
+    let file = std::fs::File::open(canonical).map_err(|e| SkipReason::of(&e))?;
+    if !file.metadata().map_err(|e| SkipReason::of(&e))?.is_file() {
+        return Err(SkipReason::Io);
+    }
+    Ok(file)
+}
+
 /// Runs the test hooks between the validation of a canonical target and its
-/// open — the worst point for a swap of the original path. A no-op outside
-/// tests.
+/// open — the worst point for a swap of the path discovery resolved. A
+/// no-op outside tests.
 #[cfg(test)]
 fn after_canonicalize(canonical: &Path) {
     AFTER_CANONICALIZE.with(|hooks| {
@@ -612,11 +747,12 @@ fn is_absent(error: &std::io::Error) -> bool {
     )
 }
 
-/// Reads a file whole, never more than [`MAX_READ_BYTES`] bytes.
-fn read_whole(path: &Path) -> Result<String, SkipReason> {
-    let file = std::fs::File::open(path).map_err(|e| SkipReason::of(&e))?;
+/// Reads the entry from the open handle, never more than [`MAX_READ_BYTES`]
+/// bytes.
+fn read_from(reader: impl Read) -> Result<String, SkipReason> {
     let mut bytes = Vec::new();
-    file.take(MAX_READ_BYTES + 1)
+    reader
+        .take(MAX_READ_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| SkipReason::of(&e))?;
     if bytes.len() as u64 > MAX_READ_BYTES {
@@ -1303,18 +1439,45 @@ mod tests {
         );
     }
 
-    /// With no repository enclosing the root the walk reaches the filesystem
-    /// root, nearest ancestor first.
+    /// With no repository enclosing the root the walk climbs the ancestors,
+    /// nearest first, and stops before the filesystem root: `/` is never a
+    /// discovery directory, since containment in it would be vacuous.
     #[test]
-    fn walk_without_git_reaches_the_filesystem_root() {
+    fn walk_without_git_stops_before_the_filesystem_root() {
         let base = tree("no-git");
         std::fs::create_dir_all(base.join("a/b")).unwrap();
         let root = canon(&base.join("a/b"));
         let dirs = discovery_dirs(&root, None);
         assert_eq!(dirs[0], root);
         assert_eq!(dirs[1], canon(&base.join("a")));
-        assert_eq!(dirs.last().unwrap(), Path::new("/"));
-        assert_eq!(dirs.len(), root.ancestors().count());
+        let last = dirs.last().unwrap();
+        assert_ne!(last, Path::new("/"), "the filesystem root is out");
+        assert_eq!(last.parent(), Some(Path::new("/")));
+        assert!(!dirs.contains(&PathBuf::from("/")));
+        assert_eq!(dirs.len(), root.ancestors().count() - 1);
+    }
+
+    /// A root that resolves to the filesystem root discovers nothing at
+    /// all — not even the user directory: containment in `/` is vacuous, so
+    /// `/AGENTS.md` linked to `/etc/passwd` could never be refused. A user
+    /// directory that is the filesystem root is dropped on its own.
+    #[test]
+    fn a_root_at_the_filesystem_root_discovers_nothing() {
+        let base = tree("root-is-slash");
+        let home = base.join("home");
+        write(&home.join("AGENTS.md"), b"home");
+        skills(&home, "", "u", "u");
+        assert!(discovery_dirs(Path::new("/"), Some(&home)).is_empty());
+        let found = discover(&plan(Some(Path::new("/")), Some(&home), Caps::default())).unwrap();
+        assert!(found.entries.is_empty() && found.skipped.is_empty());
+        assert!(render(&found, Caps::default()).is_none());
+
+        let dirs = discovery_dirs(&base, Some(Path::new("/")));
+        assert!(
+            !dirs.contains(&PathBuf::from("/")),
+            "a user dir of `/` is out"
+        );
+        assert!(dirs[0].starts_with(&base));
     }
 
     /// Priority: the root's `.agents/skills` shadows its `.pi/skills`, every
@@ -2121,13 +2284,13 @@ mod tests {
         }
     }
 
-    /// With no repository boundary the discovery directories reach the
-    /// filesystem root, so containment is decided per directory: a candidate
-    /// found under `d` must resolve inside `d` itself. A root `AGENTS.md`
-    /// symlinked to a file above the root, an ancestor's `AGENTS.md` symlinked
-    /// to the same file and a root skills directory symlinked above the root
-    /// are all `escapes_root` and never read, while a symlink whose target is
-    /// inside the root is still followed.
+    /// With no repository boundary the discovery directories climb to just
+    /// below the filesystem root, so containment is decided per directory: a
+    /// candidate found under `d` must resolve inside `d` itself. A root
+    /// `AGENTS.md` symlinked to a file above the root, an ancestor's
+    /// `AGENTS.md` symlinked to the same file and a root skills directory
+    /// symlinked above the root are all `escapes_root` and never read, while a
+    /// symlink whose target is inside the root is still followed.
     #[test]
     fn a_symlink_escaping_its_own_directory_is_never_read_without_a_git_boundary() {
         let base = tree("escape-per-dir");
@@ -2136,8 +2299,12 @@ mod tests {
         std::fs::create_dir_all(root.join(".agents")).unwrap();
         std::fs::create_dir_all(root.join("real")).unwrap();
         assert!(
-            discovery_dirs(&canon(&root), None).last().unwrap() == Path::new("/"),
-            "no repository boundary: the walk reaches the filesystem root"
+            discovery_dirs(&canon(&root), None).len() > 2,
+            "no repository boundary: the walk climbs the ancestors"
+        );
+        assert!(
+            !discovery_dirs(&canon(&root), None).contains(&PathBuf::from("/")),
+            "and never reaches the filesystem root"
         );
         write(&base.join("outside/SECRET"), b"TOP SECRET");
         write(&base.join("outside/skills/x/SKILL.md"), b"LEAKED");
@@ -2224,17 +2391,110 @@ mod tests {
         );
     }
 
-    /// The check-then-use race on a skills directory: the directory symlink
-    /// is swapped to point out of the tree after its target was validated and
-    /// before the listing — the listing and the candidates come from the
-    /// validated target, never from the swapped link's.
+    /// The check-then-use race on a validated path: the candidate — here a
+    /// regular file whose canonical path is itself — is replaced by a symlink
+    /// out of the tree after validation and before the open. The open follows
+    /// the swapped link, the handle's own path (resolved through
+    /// `/proc/self/fd`) betrays it, and the file is `escapes_root`: its bytes
+    /// reach neither the entries, the render nor the marker.
+    #[cfg(target_os = "linux")]
     #[test]
-    fn a_skills_directory_swapped_after_validation_is_listed_from_its_canonical_target() {
+    fn a_candidate_swapped_to_an_out_of_tree_symlink_after_validation_is_never_read() {
+        let base = tree("swap-out");
+        let root = base.join("root");
+        std::fs::create_dir_all(root.join(".agents")).unwrap();
+        write(&root.join("AGENTS.md"), b"validated target");
+        write(&base.join("outside/SECRET"), b"SWAPPED SECRET");
+        skills(&root, ".agents", "ok", "ok");
+        let candidate = root.join("AGENTS.md");
+        let expected = canon(&candidate);
+        let secret = canon(&base.join("outside/SECRET"));
+        let _hook = CanonicalHook::install({
+            let (candidate, secret, expected) = (candidate.clone(), secret.clone(), expected);
+            move |canonical| {
+                if canonical == expected {
+                    std::fs::remove_file(&candidate).unwrap();
+                    std::os::unix::fs::symlink(&secret, &candidate).unwrap();
+                }
+            }
+        });
+        let found = discover(&plan(Some(&root), None, Caps::default())).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(&candidate).unwrap(),
+            secret,
+            "the swap really happened before the open"
+        );
+        assert_eq!(labels(&found), ["ok:ok"], "the swapped file is no entry");
+        assert_eq!(
+            found.skipped,
+            vec![Skipped {
+                path: candidate.clone(),
+                reason: SkipReason::EscapesRoot,
+            }]
+        );
+        assert_eq!(found.skipped_total, 1);
+        let rendered = render(&found, Caps::default()).unwrap();
+        assert!(
+            !rendered.text.contains("SWAPPED SECRET")
+                && !rendered.text.contains("validated target"),
+            "{}",
+            rendered.text
+        );
+        assert!(!rendered.marker.to_string().contains("SWAPPED SECRET"));
+        assert_eq!(
+            rendered.marker["skipped"][0]["reason"],
+            json!("escapes_root")
+        );
+    }
+
+    /// The same race on a validated path whose parent directory is swapped:
+    /// `real/` is replaced by a symlink out of the tree after validation, so
+    /// the open of `real/TEXT.md` lands outside — the handle's own path says
+    /// so and nothing is read.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_candidate_whose_parent_is_swapped_out_of_the_tree_is_never_read() {
+        let base = tree("swap-parent");
+        let root = base.join("root");
+        write(&root.join("real/TEXT.md"), b"validated target");
+        write(&base.join("outside/TEXT.md"), b"SWAPPED SECRET");
+        std::os::unix::fs::symlink(root.join("real/TEXT.md"), root.join("AGENTS.md")).unwrap();
+        let expected = canon(&root.join("real/TEXT.md"));
+        let secret_dir = canon(&base.join("outside"));
+        let _hook = CanonicalHook::install({
+            let (real, secret_dir, expected) = (root.join("real"), secret_dir, expected);
+            move |canonical| {
+                if canonical == expected {
+                    std::fs::rename(&real, real.with_file_name("gone")).unwrap();
+                    std::os::unix::fs::symlink(&secret_dir, &real).unwrap();
+                }
+            }
+        });
+        let found = discover(&plan(Some(&root), None, Caps::default())).unwrap();
+        assert!(found.entries.is_empty(), "{:?}", labels(&found));
+        assert_eq!(
+            found.skipped,
+            vec![Skipped {
+                path: root.join("AGENTS.md"),
+                reason: SkipReason::EscapesRoot,
+            }]
+        );
+    }
+
+    /// The check-then-use race on a skills directory: the directory symlink is
+    /// swapped to point out of the tree after its target was validated and
+    /// before the listing. Once the listing is open the path no longer
+    /// resolves to the validated target, so the directory is `escapes_root`
+    /// and no child is used — neither the swapped target's nor the validated
+    /// one's.
+    #[test]
+    fn a_skills_directory_swapped_after_validation_is_never_listed() {
         let base = tree("swap-dir");
         let root = base.join("root");
         std::fs::create_dir_all(root.join(".agents")).unwrap();
         write(&root.join("real-skills/x/SKILL.md"), b"validated target");
         write(&base.join("outside/skills/x/SKILL.md"), b"SWAPPED SECRET");
+        write(&root.join("AGENTS.md"), b"root");
         let link = root.join(".agents/skills");
         std::os::unix::fs::symlink(root.join("real-skills"), &link).unwrap();
         let expected = canon(&root.join("real-skills"));
@@ -2254,9 +2514,27 @@ mod tests {
             secret,
             "the swap really happened before the listing"
         );
-        assert_eq!(labels(&found), ["x:validated target"]);
-        assert!(found.skipped.is_empty(), "{:?}", found.skipped);
-        assert_eq!(found.entries[0].path, expected.join("x/SKILL.md"));
+        assert_eq!(labels(&found), ["AGENTS.md:root"], "no child of either");
+        assert_eq!(
+            found.skipped,
+            vec![Skipped {
+                path: link,
+                reason: SkipReason::EscapesRoot,
+            }]
+        );
+        let rendered = render(&found, Caps::default()).unwrap();
+        assert!(
+            !rendered.text.contains("SWAPPED SECRET")
+                && !rendered.text.contains("validated target"),
+            "{}",
+            rendered.text
+        );
+        assert!(
+            !rendered.marker.to_string().contains("x"),
+            "no skill name either: {}",
+            rendered.marker
+        );
+        assert!(rendered.text.contains("(escapes_root)"));
     }
 
     /// A ceiling cut renders `truncated` whatever the caps did, and the
@@ -2331,36 +2609,253 @@ mod tests {
         );
     }
 
-    /// A skills directory is listed to `MAX_SKILL_LISTING` children and no
-    /// further: the read-but-dropped children are counted exactly, the
-    /// children never listed are in no count (their number is unknowable),
-    /// the directory's own `entry_ceiling` record says it was cut and the
+    /// A deliberately non-sorted creation order: the even names from the top
+    /// down, then the odd ones from the bottom up — nothing like byte order,
+    /// so a listing order that followed creation would keep the wrong names.
+    fn unsorted(count: usize) -> impl Iterator<Item = usize> {
+        (0..count)
+            .rev()
+            .filter(|i| i % 2 == 0)
+            .chain((0..count).filter(|i| i % 2 == 1))
+    }
+
+    /// A skills directory with more children than the shared scan budget
+    /// contributes nothing at all: the scan stops at `MAX_SKILL_SCAN` children
+    /// without reaching the directory's end, so its partially retained names
+    /// are discarded — the ten real skills, the byte-order smallest, are not
+    /// injected whatever the creation order — and it is one `entry_ceiling`
+    /// skip naming the directory, counting exactly the children read. The
     /// render is truncated.
     #[test]
-    fn a_skills_directory_is_listed_to_the_listing_bound_and_no_further() {
-        let root = canon(&tree("listing-bound"));
+    fn a_skills_directory_over_the_scan_budget_contributes_nothing() {
+        let root = canon(&tree("scan-bound"));
+        write(&root.join("AGENTS.md"), b"root");
         let skills_dir = root.join(".agents/skills");
-        for i in 0..(MAX_SKILL_LISTING + 100) {
-            std::fs::create_dir_all(skills_dir.join(format!("d{i:05}"))).unwrap();
+        let total = MAX_SKILL_SCAN + 100;
+        for i in unsorted(total) {
+            if i < 10 {
+                skills(&root, ".agents", &format!("s{i:05}"), "LEAKED");
+            } else {
+                std::fs::create_dir_all(skills_dir.join(format!("s{i:05}"))).unwrap();
+            }
         }
         let found = discover(&plan(Some(&root), None, Caps::default())).unwrap();
-        assert!(found.entries.is_empty(), "{:?}", labels(&found));
-        assert_eq!(
-            found.skipped_total,
-            MAX_SKILL_LISTING - MAX_SKILL_CANDIDATES,
-            "exactly the children read but not retained — never the 100 past the bound"
-        );
+        assert_eq!(labels(&found), ["AGENTS.md:root"], "no skill of it");
         assert_eq!(
             found.skipped,
             vec![Skipped {
                 path: skills_dir,
                 reason: SkipReason::EntryCeiling,
-            }]
+            }],
+            "exactly one record, naming the directory"
         );
+        assert_eq!(
+            found.skipped_by_reason,
+            [(SkipReason::EntryCeiling, MAX_SKILL_SCAN)]
+                .into_iter()
+                .collect(),
+            "exactly the children read, never the 100 past the budget"
+        );
+        assert_eq!(found.skipped_total, MAX_SKILL_SCAN);
+        let rendered = render(&found, Caps::default()).unwrap();
+        assert!(rendered.truncated);
+        assert!(!rendered.text.contains("LEAKED"), "{}", rendered.text);
+        assert_eq!(rendered.marker["counts"]["skipped"], json!(MAX_SKILL_SCAN));
+    }
+
+    /// A skills directory with more children than the candidate budget but
+    /// fewer than the scan budget is scanned to its end and retains exactly
+    /// the byte-order-smallest names, whatever the creation order: with every
+    /// child a real skill the entries are the first `MAX_ENTRIES` names and
+    /// the file-level ceiling names the next ones; with only the largest 50
+    /// real, nothing is injected and exactly those 50 are the dropped count.
+    #[test]
+    fn the_smallest_names_are_retained_whatever_the_listing_order() {
+        let root = canon(&tree("scan-order-full"));
+        let total = MAX_SKILL_CANDIDATES + 50;
+        for i in unsorted(total) {
+            let name = format!("s{i:04}");
+            skills(&root, ".agents", &name, &name);
+        }
+        let found = discover(&plan(Some(&root), None, Caps::default())).unwrap();
+        let names: Vec<&str> = found
+            .entries
+            .iter()
+            .map(|e| e.name.as_deref().unwrap())
+            .collect();
+        let first: Vec<String> = (0..MAX_ENTRIES).map(|i| format!("s{i:04}")).collect();
+        assert_eq!(names, first, "byte order, not creation or listing order");
+        let ceiling: Vec<String> = found
+            .skipped
+            .iter()
+            .map(|s| {
+                s.path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        let next: Vec<String> = (MAX_ENTRIES..MAX_ENTRIES + MARKER_LIST_MAX)
+            .map(|i| format!("s{i:04}"))
+            .collect();
+        assert_eq!(ceiling, next);
+        let dropped = total - MAX_SKILL_CANDIDATES;
+        assert_eq!(
+            found.skipped_by_reason[&SkipReason::EntryCeiling],
+            MAX_SKILL_CANDIDATES - MAX_ENTRIES + dropped
+        );
+
+        let root = canon(&tree("scan-order-tail"));
+        for i in unsorted(total) {
+            let name = format!("s{i:04}");
+            if i >= MAX_SKILL_CANDIDATES {
+                skills(&root, ".agents", &name, "leaked");
+            } else {
+                std::fs::create_dir_all(root.join(".agents/skills").join(name)).unwrap();
+            }
+        }
+        let found = discover(&plan(Some(&root), None, Caps::default())).unwrap();
+        assert!(found.entries.is_empty(), "{:?}", labels(&found));
+        assert_eq!(found.skipped_by_reason[&SkipReason::EntryCeiling], dropped);
+        assert_eq!(
+            found.skipped.len(),
+            1,
+            "one record naming the directory: {:?}",
+            found.skipped
+        );
+    }
+
+    /// The scan budget is shared by every skills directory of one discovery:
+    /// along an ancestor chain with no repository boundary the root's skills
+    /// directory keeps 1024 empty names and drops 476, the parent's is cut by
+    /// the remaining scan before its end (discarded: 2596 names dropped) and
+    /// the grandparent's — ten real skills — is never listed at all once the
+    /// budget is spent (one skip naming it). The children read sum to exactly
+    /// `MAX_SKILL_SCAN` and not one of the later skills is injected.
+    #[test]
+    fn the_scan_budget_is_shared_along_the_ancestor_chain() {
+        let base = tree("scan-chain");
+        let grandparent = base.join("a");
+        let parent = grandparent.join("b");
+        let root = parent.join("c");
+        std::fs::create_dir_all(root.join(".agents/skills")).unwrap();
+        write(&root.join("AGENTS.md"), b"root");
+        let first = 1500;
+        for i in 0..first {
+            std::fs::create_dir_all(root.join(format!(".agents/skills/f{i:05}"))).unwrap();
+        }
+        for i in 0..3000 {
+            std::fs::create_dir_all(parent.join(format!(".agents/skills/g{i:05}"))).unwrap();
+        }
+        for i in 0..10 {
+            skills(&grandparent, ".agents", &format!("h{i:02}"), "LEAKED");
+        }
         assert!(
-            render(&found, Caps::default()).is_none(),
-            "no entry, nothing"
+            discovery_dirs(&root, None)[..3] == [root.clone(), parent.clone(), grandparent.clone()],
+            "the chain is the first three discovery directories"
         );
+
+        let found = discover(&plan(Some(&root), None, Caps::default())).unwrap();
+        assert_eq!(labels(&found), ["AGENTS.md:root"], "no skill of the chain");
+        assert_eq!(
+            found.skipped,
+            [
+                Skipped {
+                    path: root.join(".agents/skills"),
+                    reason: SkipReason::EntryCeiling,
+                },
+                Skipped {
+                    path: parent.join(".agents/skills"),
+                    reason: SkipReason::EntryCeiling,
+                },
+                Skipped {
+                    path: grandparent.join(".agents/skills"),
+                    reason: SkipReason::EntryCeiling,
+                },
+            ],
+            "one record per cut directory, in discovery order"
+        );
+        let read_first = first;
+        let read_second = MAX_SKILL_SCAN - read_first;
+        assert_eq!(
+            found.skipped_by_reason,
+            [(
+                SkipReason::EntryCeiling,
+                (read_first - MAX_SKILL_CANDIDATES) + read_second + 1
+            )]
+            .into_iter()
+            .collect(),
+            "476 dropped by the candidate budget, {} discarded by the scan budget, \
+             and ONE for the directory never listed (not its 10 children)",
+            read_second
+        );
+        assert_eq!(
+            found.skipped_total,
+            (read_first - MAX_SKILL_CANDIDATES) + read_second + 1
+        );
+        assert_eq!(read_first + read_second, MAX_SKILL_SCAN);
+        let rendered = render(&found, Caps::default()).unwrap();
+        assert!(rendered.truncated);
+        assert!(!rendered.text.contains("LEAKED"), "{}", rendered.text);
+    }
+
+    /// A cut directory counts every dropped name in both exact totals: the
+    /// candidate budget drops the six largest of 1030 children and
+    /// `skipped_total`, the per-reason count and the single marker record all
+    /// agree — the three unreadable retained skills make the sum non-trivial.
+    #[test]
+    fn a_cut_directory_counts_every_dropped_name_in_both_totals() {
+        let root = canon(&tree("count-dropped"));
+        write(&root.join("AGENTS.md"), b"root");
+        let skills_dir = root.join(".agents/skills");
+        for i in 0..(MAX_SKILL_CANDIDATES + 6) {
+            let name = format!("s{i:04}");
+            match i {
+                0..=2 => write(&skills_dir.join(&name).join(SKILL_FILE), &[0xff]),
+                3..MAX_SKILL_CANDIDATES => {
+                    std::fs::create_dir_all(skills_dir.join(&name)).unwrap();
+                }
+                _ => {
+                    skills(&root, ".agents", &name, "leaked");
+                }
+            }
+        }
+        let found = discover(&plan(Some(&root), None, Caps::default())).unwrap();
+        assert_eq!(labels(&found), ["AGENTS.md:root"]);
+        let dropped = 6;
+        assert_eq!(
+            found.skipped_by_reason,
+            [
+                (SkipReason::NotUtf8, 3),
+                (SkipReason::EntryCeiling, dropped),
+            ]
+            .into_iter()
+            .collect()
+        );
+        assert_eq!(
+            found.skipped_total,
+            found.skipped_by_reason.values().sum::<usize>(),
+            "the total is the sum of the reasons"
+        );
+        assert_eq!(found.skipped_total, 3 + dropped);
+        let records = found
+            .skipped
+            .iter()
+            .filter(|s| s.reason == SkipReason::EntryCeiling)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            records,
+            [&Skipped {
+                path: skills_dir,
+                reason: SkipReason::EntryCeiling,
+            }],
+            "one marker record for the six dropped names"
+        );
+        let rendered = render(&found, Caps::default()).unwrap();
+        assert_eq!(rendered.marker["counts"]["skipped"], json!(3 + dropped));
+        assert!(rendered.truncated);
     }
 
     /// The candidate budget is shared by every skills directory of one
@@ -2405,6 +2900,15 @@ mod tests {
         assert_eq!(
             found.skipped_total, 5,
             "3 + 2 dropped, the records included"
+        );
+        assert_eq!(
+            found.skipped_by_reason,
+            [(SkipReason::EntryCeiling, 5)].into_iter().collect(),
+            "every dropped name is under the reason too"
+        );
+        assert_eq!(
+            found.skipped_total,
+            found.skipped_by_reason.values().sum::<usize>()
         );
 
         let small = tree("budget-shared-small");

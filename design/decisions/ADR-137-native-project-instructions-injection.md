@@ -54,9 +54,11 @@ starts at `instructions.root` (default: `tools.root`), resolved to a canonical a
 assembly; an unresolvable root discovers nothing. The discovery directories, in order, are: the
 root; each ancestor, nearest first, **stopping after a directory that holds a `.git` entry**
 (a file or a directory — the repository boundary, the same rule the Agent Skills specification
-applies to project skills) or at the filesystem root when no repository encloses the root; then
-exactly one user-level directory, `instructions.user_dir` (default `$HOME/.agents`; with no
-`HOME` there is none).
+applies to project skills), and **stopping before the filesystem root** — `/` is never a discovery
+directory, because containment in `/` is vacuous and would pick up `/AGENTS.md`; then exactly one
+user-level directory, `instructions.user_dir` (default `$HOME/.agents`; with no `HOME` there is
+none). A root that resolves to `/` discovers nothing at all (not even the user directory), and a
+`user_dir` that resolves to `/` is dropped.
 
 Per directory `d` the collector reads:
 
@@ -65,11 +67,17 @@ Per directory `d` the collector reads:
 | instruction file | `d/AGENTS.md` | `u/AGENTS.md` |
 | skills | `d/.agents/skills/<name>/SKILL.md`, then `d/.pi/skills/<name>/SKILL.md` | `u/skills/<name>/SKILL.md` |
 
-Regular files only, and contained: a symlink to a file is followed when — and only when — its
-canonical target lies inside one of the discovery directories, and a skills directory is
-enumerated only when its own canonical target does (a link out of the tree is `escapes_root`,
-never read). A skills directory's children are visited in byte order of their names so two
-runs over the same tree agree. A skill's name is its
+Regular files only, and strictly contained: a symlink to a file is followed when — and only when
+— its canonical target lies inside **the discovery directory it was found under** (so
+`app/AGENTS.md -> ../AGENTS.md` is `escapes_root`, even though the target is inside the root the
+walk started from), and a skills directory is enumerated only when its own canonical target does.
+The bytes are read from the handle opened once on that validated canonical target, never from a
+path reopened after the validation: on Linux the open handle itself must resolve (through
+`/proc/self/fd`) to a path inside the canonicalized discovery directory, so a swap of the
+candidate between the check and the open is `escapes_root` and is never read; a skills directory
+whose path no longer resolves to the validated canonical target after its listing is opened is
+`escapes_root` and contributes no child. A skills directory's children are visited in byte order
+of their names so two runs over the same tree agree. A skill's name is its
 directory name. The supported names are exactly these: `AGENTS.md` is the one context-file name
 Pi, Codex, DSH and this repository's own convention share; `.agents/skills` is the Agent Skills
 specification's project location and the user-level `~/.agents/skills` is its user location;
@@ -93,21 +101,28 @@ then cut to its cap on a UTF-8 character boundary. Three caps bound it:
 | `max_skill_bytes` | 2048 | each `SKILL.md` |
 | `max_total_bytes` | 32768 | the sum of all injected content bytes |
 
-A cut is always marked **inline, at the cut**, naming the file, the cap and how many more bytes
-stay on disk. When the total cap is reached the entry at the boundary is cut to the remaining
+A cut is always marked **inline, at the cut**, naming the file, the cap and how many bytes of the
+redacted text the cap withheld. When the total cap is reached the entry at the boundary is cut to the remaining
 budget and every later entry is listed by path in the trailer as omitted. Unreadable and empty
 files are listed in the trailer as skipped with a reason (`permission_denied`, `not_utf8`,
 `not_found`, `too_large`, `empty`, `io`, `escapes_root`, `entry_ceiling`). The caps bound the
-content; five hard constants (not configuration) bound everything around it:
+content; six hard constants (not configuration) bound everything around it:
 
 - `MAX_ENTRIES` (64): one render injects at most this many entries. A candidate reached past the
   ceiling is still stat-ed but never canonicalized or read: a real regular file is skipped as
   `entry_ceiling`, an absent or non-file candidate is not recorded — the trailer never names a
   path that is not there.
-- `MAX_SKILL_CANDIDATES` (1024): the most children one skills directory contributes as
-  candidates — the smallest names in byte order, so the same tree yields the same bytes whatever
-  the listing order. A larger directory is cut: one `entry_ceiling` skip naming the directory,
-  with every dropped name in the exact `skipped` count.
+- `MAX_SKILL_CANDIDATES` (1024): the most skill candidates one discovery retains, summed over
+  every skills directory of the walk — the smallest names in byte order, so the same tree yields
+  the same bytes whatever the listing order and however many ancestors carry a skills directory.
+  A fully scanned directory with more children than the remaining budget is cut: one
+  `entry_ceiling` skip naming the directory, every dropped name counted.
+- `MAX_SKILL_SCAN` (4096): the most children one discovery reads in total across every skills
+  directory, so a deep ancestor chain cannot multiply the listing work. Once it is spent no
+  further skills directory is listed at all — one that exists is one `entry_ceiling` skip naming
+  it. A directory the budget cuts before its end contributes **no** candidate (a partial name set
+  would depend on the listing order): its every child read is a dropped name, named by one
+  `entry_ceiling` skip. `skipped` and `skipped_by_reason` carry the same exact totals.
 - `MAX_FRAMING_BYTES` (64 KiB): the bytes the framing adds to one render — header, tag pairs,
   inline cut markers, trailer and end line. Entry framing is charged against the budget minus
   a trailer reserve, and an entry whose block does not fit is omitted exactly like a budget cut.
@@ -191,8 +206,10 @@ consumption arm, the public wire guard and the fork inverter — the same three 
 | crash after the quiet admit, before the first submit | a durable, unconsumed row on an idle session | the startup inbox scan finds it; the next submit drains it first — the row is the first context event exactly as if nothing happened |
 | crash during discovery (before the admit) | no row | creation proceeds without instructions; nothing partial exists on the stream |
 | a pending inbox row in the restart window (durable, not yet consumed, so no `input/admitted` to show) | the instructions row lands behind the user prompt and the drain consumes the prompt first | freshness also requires no unconsumed row (`has_unconsumed_inputs`): the session receives no injection at all |
-| a repository `AGENTS.md` is a symlink out of the tree (`/etc/passwd`, `~/.ssh/id_rsa`) | the target's bytes are read, injected and persisted | rejected as `escapes_root` before any read: the canonical target must lie inside a discovery directory, and so must a skills directory before it is enumerated |
-| a tree of thousands of one-byte skills with long paths | an unbounded render, event and marker | `MAX_SKILL_CANDIDATES` bounds each skills directory's listing to its smallest 1024 names and `MAX_ENTRIES` stops injection at 64 reads (a later real file is `entry_ceiling`, never read); the framing budget omits what does not fit, every path is cut to `MAX_PATH_BYTES`, the lists name 16 each and `counts` is exact |
+| a repository `AGENTS.md` is a symlink out of the tree (`/etc/passwd`, `~/.ssh/id_rsa`) | the target's bytes are read, injected and persisted | rejected as `escapes_root` before any read: the canonical target must lie inside the discovery directory the candidate was found under, and so must a skills directory before it is enumerated |
+| the candidate is swapped to an out-of-tree symlink between the containment check and the read | the validated path is trusted, the swapped target is read | the read comes from the handle opened once on the validated canonical target, and on Linux the open handle is proved (through `/proc/self/fd`) to lie inside the canonicalized discovery directory before a byte is read; a skills directory whose path no longer resolves to its validated canonical target contributes no child |
+| the walk reaches `/` (no `.git` above the root) and `/AGENTS.md` is a symlink to `/etc/passwd` | containment in `/` is vacuous, so the host's root file is read | `/` is never a discovery directory: the ancestor walk stops before it and a root that resolves to `/` discovers nothing |
+| a tree of thousands of one-byte skills with long paths, across a deep ancestor chain | an unbounded enumeration, render, event and marker | `MAX_SKILL_SCAN` bounds the children one discovery reads to 4096 in total across every skills directory (an over-budget directory contributes no candidate), `MAX_SKILL_CANDIDATES` bounds the candidates retained to the byte-order-smallest 1024, and `MAX_ENTRIES` stops injection at 64 reads (a later real file is `entry_ceiling`, never read); the framing budget omits what does not fit, every path is cut to `MAX_PATH_BYTES`, the lists name 16 each and `counts` is exact |
 | two creators bootstrap the same derived id concurrently | two rows? | one idempotency key (`instructions-inject:<session>`): the second admit dedupes at the store |
 | a file vanishes between listing and reading | a half-discovered entry | `not_found` skip, listed in the trailer; creation proceeds |
 | a file is unreadable, not UTF-8, or huge | a leak of raw bytes or an unbounded read | skipped with a reason (`permission_denied`, `not_utf8`, `too_large`); only whole files under `MAX_READ_BYTES` are ever read |
