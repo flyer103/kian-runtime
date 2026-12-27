@@ -781,7 +781,10 @@ per command, `text` is truncated at 4 KiB, and the frame is never replayed, neve
 endpoint result cache, and never settles a row — the final `agent_result` is the only settlement. It
 is not a session event and never becomes model-visible context. The server stores the last accepted
 object per async job (redacted with the assembled `SecretRedactor`) and serves it through
-`agent_status`.
+`agent_status`. `agent_status`'s optional `wait_ms` (0..30000) long-polls that row and returns
+early when the job status or stored progress object changes; the progress frames themselves remain
+out-of-band telemetry, while the explicit `agent_status` tool result is ordinary model context and
+is recorded in the worker's session stream.
 
 **v2 reason set (closed — no fallback, no `#[serde(other)]`)**, with the worker-side reaction each
 refusal demands:
