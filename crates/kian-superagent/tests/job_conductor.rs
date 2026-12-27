@@ -373,6 +373,32 @@ impl BindingAdmissionPort for AlwaysBound {
     }
 }
 
+struct BoundAfterPrecheck(std::sync::atomic::AtomicUsize);
+
+impl BindingAdmissionPort for BoundAfterPrecheck {
+    fn check_binding(
+        &self,
+        _worker_id: &str,
+        _candidate_thread: Uuid,
+        _candidate_session: SessionId,
+        _now_ms: u64,
+        _ttl_ms: u64,
+    ) -> BoxFuture<'static, Result<Option<BusyOwner>, WorkerStreamsError>> {
+        let call = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
+            if call == 0 {
+                Ok(None)
+            } else {
+                Ok(Some(BusyOwner {
+                    thread_id: Uuid::from_u128(902),
+                    worker_session: SessionId(Uuid::from_u128(903)),
+                    reason: "lost a binding race",
+                }))
+            }
+        })
+    }
+}
+
 struct FakeDeliver(Arc<World>);
 
 impl DeliverPort for FakeDeliver {
@@ -5115,15 +5141,54 @@ async fn child_cancel_port_converges_on_already_terminal_no_child_and_dedupe() {
 #[tokio::test]
 async fn a_typed_spawn_binding_refusal_is_recorded_as_binding_conflict() {
     let harness = harness(vec![online(WORKER, &["net.unrestricted"])], None);
-    harness
-        .deps
-        .spawner
-        .install_binding_admission(Arc::new(AlwaysBound), BTreeMap::new());
+    harness.deps.spawner.install_binding_admission(
+        Arc::new(BoundAfterPrecheck(std::sync::atomic::AtomicUsize::new(0))),
+        BTreeMap::new(),
+    );
     assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
     let events = harness.world.run_events();
     let step = verdict(&events, "step:fetch").expect("a refused dispatch verdict");
     assert_eq!(step.bytes["checks"][0]["name"], "binding_conflict");
     assert_eq!(step.bytes["job"]["outcome"], "failed");
+}
+
+#[tokio::test]
+async fn a_bound_worker_defers_before_committing_a_dispatch() {
+    let plan: JobPlan = serde_json::from_value(json!({
+        "id": JOB,
+        "limits": {"deadline_ms": 20_000, "defer_budget_ms": 50},
+        "steps": [{
+            "id": "fetch",
+            "prompt": "fetch",
+            "timeout_ms": 1_000,
+            "verify": [{"check": "final_message_present"}]
+        }]
+    }))
+    .expect("a valid deferral plan");
+    let harness = harness_for(plan, vec![online(WORKER, &["net.unrestricted"])], None);
+    harness
+        .deps
+        .spawner
+        .install_binding_admission(Arc::new(AlwaysBound), BTreeMap::new());
+    let admitted = harness.world.run_events().len();
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    assert_eq!(
+        harness.world.run_events().len(),
+        admitted,
+        "a bound worker is not committed and not settled by the conductor"
+    );
+    assert!(verdict(&harness.world.run_events(), "step:fetch").is_none());
+
+    *harness.world.clock.lock().expect("clock") = harness.world.now_ms() + 51;
+    assert!(matches!(fresh_tick(&harness).await, LoopOutcome::TurnDone));
+    let events = harness.world.run_events();
+    let step = verdict(&events, "step:fetch").expect("the no-candidate verdict");
+    assert_eq!(step.bytes["checks"][0]["name"], "no_candidate");
+    assert!(
+        step.bytes["checks"][0]["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.starts_with("all_busy:"))
+    );
 }
 
 #[tokio::test]
