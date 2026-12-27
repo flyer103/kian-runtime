@@ -546,12 +546,18 @@ mod tests {
             vec!["agent_run", "agent_start", "agent_status", "agent_list"]
         );
         let text = serde_json::to_string(&schemas).expect("schemas serialize");
-        for name in ["codex", "claude", "dsh", "hermes", "kimi", "pi"] {
+        for name in ["codex", "claude", "dsh", "hermes", "kimi"] {
             assert!(
                 !text.contains(name),
                 "a schema must not bake in the adapter name {name}"
             );
         }
+        // `pi` is too short for a bare substring check ("api", "pinned" …);
+        // look for the JSON string form a baked-in enum value would use.
+        assert!(
+            !text.contains("\"pi\""),
+            "a schema must not bake in the adapter name pi"
+        );
     }
 
     #[test]
