@@ -1105,7 +1105,10 @@ fn kill_group(pid: u32) {
         let target = format!("-{pid}");
         for killer in ["/bin/kill", "/usr/bin/kill"] {
             if std::process::Command::new(killer)
+                // `--` keeps a negative pgid from being parsed as an
+                // option by procps-ng on older Ubuntu releases.
                 .arg("-9")
+                .arg("--")
                 .arg(&target)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
