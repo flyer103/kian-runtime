@@ -210,12 +210,13 @@ These keys ride the payload **outside `content`**, are audit-only, and are omitt
   refuses that exact shape with `-32602` (kian-99). Non-context by construction:
   `derive_model_context` reads `role`/`content`/`synthetic` only, so the key never enters a model
   request.
-- `input/admitted`: `"instructions": {"root","entries","bytes","truncated","digest","omitted"?,
-  "skipped"?,"shadowed"?,"redactions"}` — the project-instructions provenance marker (ADR-137):
+- `input/admitted`: `"instructions": {"root","entries","bytes","truncated","digest","counts",
+  "omitted"?,"skipped"?,"shadowed"?,"redactions"}` — the project-instructions provenance marker (ADR-137):
   the rendered `AGENTS.md`/skills block is the message `content` (a `role:"system"`,
   `synthetic:true` admission); this key records the discovery root, the attributed entries, the
   injected byte count, whether a cap cut the render, the `sha256:<hex>` digest of the injected
-  content, the paths the budgets or the filesystem withheld (only when non-empty), and the
+  content, the paths the budgets or the filesystem withheld (only when non-empty; `entries` and
+  each list name at most 16 paths while `counts` carries the exact totals), and the
   value-free secret-redaction report. Set only by the server's own creation path
   (`Engine::admit_quiet` consuming the reserved `{content,instructions}` row envelope); the
   public wire refuses that exact shape with `-32602`. Non-context by construction, exactly as

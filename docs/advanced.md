@@ -863,8 +863,9 @@ instructions:
 ```
 
 Every injected file is attributed by path, secret-redacted and capped; a cut is marked inline and
-every path a budget or the filesystem withheld is listed in the trailer, so the model always knows
-what it did not see. The block enters as the session's first system message, ahead of the memory
+the trailer names up to 16 withheld paths per list followed by how many more there were (the marker
+carries the exact counts), so the model always knows what it did not see. The block enters as the
+session's first system message, ahead of the memory
 index, and never on resume, takeover or migration.
 
 Semantics: [ADR-137](../design/decisions/ADR-137-native-project-instructions-injection.md) ·

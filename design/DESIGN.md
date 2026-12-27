@@ -616,7 +616,8 @@ skills from `instructions.root` (default `tools.root`), walking the root then it
 nearest-first up to the repository boundary (a directory holding a `.git` entry), then one
 user-level directory (`instructions.user_dir`, default `$HOME/.agents`); it renders one frozen,
 path-attributed, redacted block bounded by three caps (`max_file_bytes`, `max_skill_bytes`,
-`max_total_bytes`) with every cut marked inline and every withheld path listed in the trailer.
+`max_total_bytes`) with every cut marked inline and every withheld path counted (the trailer names
+at most 16 per list, then how many more; the marker carries the exact counts).
 The server admits it as one quiet row under the reserved exact-two-key `{content,instructions}`
 envelope (idempotency key `instructions-inject:<session>`), which the drain consumes into one
 `input/admitted` system message carrying the additive non-context `instructions` marker. It is

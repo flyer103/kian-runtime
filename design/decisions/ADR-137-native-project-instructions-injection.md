@@ -65,8 +65,11 @@ Per directory `d` the collector reads:
 | instruction file | `d/AGENTS.md` | `u/AGENTS.md` |
 | skills | `d/.agents/skills/<name>/SKILL.md`, then `d/.pi/skills/<name>/SKILL.md` | `u/skills/<name>/SKILL.md` |
 
-Regular files only (a symlink to a file is followed); a skills directory's children are visited
-in byte order of their names so two runs over the same tree agree. A skill's name is its
+Regular files only, and contained: a symlink to a file is followed when — and only when — its
+canonical target lies inside one of the discovery directories, and a skills directory is
+enumerated only when its own canonical target does (a link out of the tree is `escapes_root`,
+never read). A skills directory's children are visited in byte order of their names so two
+runs over the same tree agree. A skill's name is its
 directory name. The supported names are exactly these: `AGENTS.md` is the one context-file name
 Pi, Codex, DSH and this repository's own convention share; `.agents/skills` is the Agent Skills
 specification's project location and the user-level `~/.agents/skills` is its user location;
@@ -94,10 +97,27 @@ A cut is always marked **inline, at the cut**, naming the file, the cap and how 
 stay on disk. When the total cap is reached the entry at the boundary is cut to the remaining
 budget and every later entry is listed by path in the trailer as omitted. Unreadable and empty
 files are listed in the trailer as skipped with a reason (`permission_denied`, `not_utf8`,
-`not_found`, `too_large`, `empty`, `io`). The wrappers and trailer are outside the caps and
-bounded (one tag pair per entry; the omitted and skipped lists name at most
-`MARKER_LIST_MAX` paths each and then say how many more). Nothing a budget removes is ever
-invisible to the model.
+`not_found`, `too_large`, `empty`, `io`, `escapes_root`, `entry_ceiling`). The caps bound the
+content; five hard constants (not configuration) bound everything around it:
+
+- `MAX_ENTRIES` (64): one render injects at most this many entries. A candidate reached past the
+  ceiling is still stat-ed but never canonicalized or read: a real regular file is skipped as
+  `entry_ceiling`, an absent or non-file candidate is not recorded — the trailer never names a
+  path that is not there.
+- `MAX_SKILL_CANDIDATES` (1024): the most children one skills directory contributes as
+  candidates — the smallest names in byte order, so the same tree yields the same bytes whatever
+  the listing order. A larger directory is cut: one `entry_ceiling` skip naming the directory,
+  with every dropped name in the exact `skipped` count.
+- `MAX_FRAMING_BYTES` (64 KiB): the bytes the framing adds to one render — header, tag pairs,
+  inline cut markers, trailer and end line. Entry framing is charged against the budget minus
+  a trailer reserve, and an entry whose block does not fit is omitted exactly like a budget cut.
+- `MAX_PATH_BYTES` (512): the bytes one attributed path may carry in the render and in the
+  marker; a longer path is cut on a character boundary and suffixed `…`, the same cut in both.
+- `MARKER_LIST_MAX` (16): each trailer list and each named-path array of the marker names at
+  most this many paths, then says how many more; the marker's `counts` carries the exact totals.
+
+A render that still exceeds `max_total_bytes + MAX_FRAMING_BYTES` is refused outright (`None`:
+nothing is admitted). Nothing a budget removes is ever invisible to the model.
 
 **D3 — Configuration is a section with defaults that keep every stream byte-identical until
 something is discovered.** `instructions:` parses fail-closed (unknown keys refuse) with every
@@ -126,21 +146,29 @@ consumption plan turns it into ONE `input/admitted` carrying `{"role":"system","
 "synthetic":true,"instructions":M}` — additive, non-context, strippable, the `memory` arm's
 sibling. The public wire refuses the shape with `-32602`, and the fork inverter carries it
 into a forked session. The marker `M` is
-`{root, entries:[{path,kind,name?}], bytes, truncated, digest, omitted?, skipped?, shadowed?,
-redactions}` — `digest` is `sha256:<hex>` of the injected content, so two sessions that received
-the same prefix are comparable from the stream alone; the three lists are present only when
-non-empty; `redactions` is the value-free report.
+`{root, entries:[{path,kind,name?}], bytes, truncated, digest, counts, omitted?, skipped?,
+shadowed?, redactions}` — `digest` is `sha256:<hex>` of the injected content, so two sessions
+that received the same prefix are comparable from the stream alone; the three lists are present
+only when non-empty and, like `entries`, name at most `MARKER_LIST_MAX` paths each (through the
+same `MAX_PATH_BYTES` cut the render uses), while the always-present
+`counts: {entries, omitted, skipped, shadowed}` is exact; `truncated` is set by any cut and by
+any entry the entry or framing ceiling withheld; `redactions` is the value-free report.
 
 **D5 — Instructions first, memory second, fresh sessions only.** The kernel's `SessionBootstrap`
 implementation admits the instructions row and then the memory index, so inbox order — the
 order the drain consumes — is instructions, memory, triggering input; the control plane's
 `create_session` runs the same two steps in the same order. Freshness is "the stream carries no
-`input/admitted` yet" (one indexed `scan_kind`), which is deliberately wider than memory's
+`input/admitted` yet and the inbox holds no unconsumed row" (one indexed `scan_kind` and one
+`has_unconsumed_inputs` read). The first test is deliberately wider than memory's
 `version == 0`: the in-tree assembly eagerly creates worker sessions (`session/created`
-precedes the bootstrap), and a session whose only event is its creation is still fresh. An
-existing session is never touched, the idempotency key dedupes a retry or a race, and nothing
-is injected on resume, takeover or migration. The configured `memory.session` never receives
-instructions (identity exclusion, the memory rule): it is a note stream, not a working session.
+precedes the bootstrap), and a session whose only event is its creation is still fresh. The
+second closes the restart, retry and concurrent-creator window: a row that is durable but not
+yet consumed has no `input/admitted` to show for it, and an instructions row admitted behind
+it would be consumed after the user prompt — so a session with a pending row receives nothing
+at all. An existing session is never touched, the idempotency key dedupes a retry or a race, and
+nothing is injected on resume, takeover or migration. The configured `memory.session` never
+receives instructions (identity exclusion, the memory rule): it is a note stream, not a working
+session.
 
 **D6 — Failure is degradation, never a failed creation.** An unresolvable root, an unreadable
 skills directory, an unreadable file or a failed admit injects nothing for that entry (or for
@@ -162,6 +190,9 @@ consumption arm, the public wire guard and the fork inverter — the same three 
 |---|---|---|
 | crash after the quiet admit, before the first submit | a durable, unconsumed row on an idle session | the startup inbox scan finds it; the next submit drains it first — the row is the first context event exactly as if nothing happened |
 | crash during discovery (before the admit) | no row | creation proceeds without instructions; nothing partial exists on the stream |
+| a pending inbox row in the restart window (durable, not yet consumed, so no `input/admitted` to show) | the instructions row lands behind the user prompt and the drain consumes the prompt first | freshness also requires no unconsumed row (`has_unconsumed_inputs`): the session receives no injection at all |
+| a repository `AGENTS.md` is a symlink out of the tree (`/etc/passwd`, `~/.ssh/id_rsa`) | the target's bytes are read, injected and persisted | rejected as `escapes_root` before any read: the canonical target must lie inside a discovery directory, and so must a skills directory before it is enumerated |
+| a tree of thousands of one-byte skills with long paths | an unbounded render, event and marker | `MAX_SKILL_CANDIDATES` bounds each skills directory's listing to its smallest 1024 names and `MAX_ENTRIES` stops injection at 64 reads (a later real file is `entry_ceiling`, never read); the framing budget omits what does not fit, every path is cut to `MAX_PATH_BYTES`, the lists name 16 each and `counts` is exact |
 | two creators bootstrap the same derived id concurrently | two rows? | one idempotency key (`instructions-inject:<session>`): the second admit dedupes at the store |
 | a file vanishes between listing and reading | a half-discovered entry | `not_found` skip, listed in the trailer; creation proceeds |
 | a file is unreadable, not UTF-8, or huge | a leak of raw bytes or an unbounded read | skipped with a reason (`permission_denied`, `not_utf8`, `too_large`); only whole files under `MAX_READ_BYTES` are ever read |
