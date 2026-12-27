@@ -431,12 +431,15 @@ pub fn build_report(facts: &Facts, events: &[Event], counts: &[(String, u64)]) -
     let mut ended_by_reason: BTreeMap<String, u64> = BTreeMap::new();
     let mut outcomes: BTreeMap<String, u64> = BTreeMap::new();
     let mut error_classes: BTreeMap<String, u64> = BTreeMap::new();
+    let mut error_class_anchors: BTreeMap<String, (String, u64)> = BTreeMap::new();
     let mut tool_calls = 0u64;
     let mut tool_errors = 0u64;
     let mut call_names: BTreeMap<String, String> = BTreeMap::new();
     let mut calls_by_tool: BTreeMap<String, u64> = BTreeMap::new();
     let mut errors_by_tool: BTreeMap<String, u64> = BTreeMap::new();
+    let mut tool_error_anchors: BTreeMap<String, (String, u64)> = BTreeMap::new();
     let mut unresolved_tool_errors = 0u64;
+    let mut unresolved_tool_error_anchor: Option<(String, u64)> = None;
     let mut media = MediaSec::default();
     let mut gates = 0u64;
     let mut gates_failed = 0u64;
@@ -474,6 +477,7 @@ pub fn build_report(facts: &Facts, events: &[Event], counts: &[(String, u64)]) -
                     .and_then(Value::as_str)
                 {
                     *error_classes.entry(class.to_string()).or_default() += 1;
+                    error_class_anchors.insert(class.to_string(), (session.clone(), event.seq));
                 }
             }
             EventKind::ToolCall => {
@@ -500,8 +504,12 @@ pub fn build_report(facts: &Facts, events: &[Event], counts: &[(String, u64)]) -
                     match call_id.and_then(|id| call_names.get(id)) {
                         Some(tool) => {
                             *errors_by_tool.entry(tool.clone()).or_default() += 1;
+                            tool_error_anchors.insert(tool.clone(), (session.clone(), event.seq));
                         }
-                        None => unresolved_tool_errors += 1,
+                        None => {
+                            unresolved_tool_errors += 1;
+                            unresolved_tool_error_anchor = Some((session.clone(), event.seq));
+                        }
                     }
                 }
             }
@@ -545,32 +553,38 @@ pub fn build_report(facts: &Facts, events: &[Event], counts: &[(String, u64)]) -
 
     for (class, count) in &error_classes {
         if *count >= FINDING_THRESHOLD {
+            let Some((anchor_session, anchor_seq)) = error_class_anchors.get(class) else {
+                continue;
+            };
             findings.push(Finding {
                 code: FINDING_TURN_ERROR.into(),
                 severity: "warn".into(),
-                session: String::new(),
-                seq: 0,
+                session: anchor_session.clone(),
+                seq: *anchor_seq,
                 detail: format!("{count} turn(s) ended with provider error class `{class}`"),
             });
         }
     }
     for (tool, errors) in &errors_by_tool {
         if *errors >= FINDING_THRESHOLD {
+            let Some((anchor_session, anchor_seq)) = tool_error_anchors.get(tool) else {
+                continue;
+            };
             findings.push(Finding {
                 code: FINDING_TOOL_ERROR.into(),
                 severity: "warn".into(),
-                session: String::new(),
-                seq: 0,
+                session: anchor_session.clone(),
+                seq: *anchor_seq,
                 detail: format!("tool `{tool}` failed {errors} time(s)"),
             });
         }
     }
-    if unresolved_tool_errors > 0 {
+    if let Some((anchor_session, anchor_seq)) = unresolved_tool_error_anchor {
         findings.push(Finding {
             code: FINDING_TOOL_ERROR.into(),
             severity: "info".into(),
-            session: String::new(),
-            seq: 0,
+            session: anchor_session,
+            seq: anchor_seq,
             detail: format!(
                 "{unresolved_tool_errors} failed tool result(s) name no call in the window"
             ),
@@ -1080,6 +1094,20 @@ mod tests {
         let codes: Vec<&str> = report.findings.iter().map(|f| f.code.as_str()).collect();
         assert_eq!(codes.iter().filter(|c| **c == "turn_error").count(), 1);
         assert_eq!(codes.iter().filter(|c| **c == "tool_error").count(), 1);
+        let turn_finding = report
+            .findings
+            .iter()
+            .find(|f| f.code == "turn_error")
+            .expect("turn finding");
+        assert_eq!(turn_finding.session, Uuid::nil().to_string());
+        assert_eq!(turn_finding.seq, 3);
+        let tool_finding = report
+            .findings
+            .iter()
+            .find(|f| f.code == "tool_error")
+            .expect("tool finding");
+        assert_eq!(tool_finding.session, Uuid::nil().to_string());
+        assert_eq!(tool_finding.seq, 23);
         assert_eq!(report.tools.top_failing.len(), 1);
         assert_eq!(report.tools.top_failing[0].tool, "exec");
         assert_eq!(report.tools.top_failing[0].errors, 3);
@@ -1091,6 +1119,37 @@ mod tests {
             .collect::<Vec<_>>();
         let report = report_of(&two);
         assert!(report.findings.iter().all(|f| f.code != "turn_error"));
+    }
+
+    #[test]
+    fn unresolved_tool_error_finding_anchors_the_latest_failing_result() {
+        let events = vec![
+            event(
+                1,
+                1_100,
+                EventKind::ToolResult,
+                json!({"content": {"call_id": "missing-1", "is_error": true}}),
+            ),
+            event(
+                2,
+                1_200,
+                EventKind::ToolResult,
+                json!({"content": {"call_id": "missing-2", "is_error": true}}),
+            ),
+        ];
+        let report = report_of(&events);
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| f.code == FINDING_TOOL_ERROR)
+            .expect("unresolved tool finding");
+        assert_eq!(finding.session, Uuid::nil().to_string());
+        assert_eq!(finding.seq, 2);
+        assert_eq!(finding.severity, "info");
+        assert_eq!(
+            finding.detail,
+            "2 failed tool result(s) name no call in the window"
+        );
     }
 
     #[test]
