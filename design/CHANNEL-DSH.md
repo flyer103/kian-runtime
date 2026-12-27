@@ -305,7 +305,7 @@ pagination, plus the direction and delivery fields:
 
 ### 4.1 Host routes
 
-The plugin registers four exact routes on `ctx.webServer` and proxies the bridge:
+The plugin registers seven exact routes on `ctx.webServer`:
 
 ```text
 GET  /dsh-kian/api/health
@@ -313,6 +313,8 @@ GET  /dsh-kian/api/history?since_seq=<u64>&wait_ms=<0..25000>
 GET  /dsh-kian/api/stream?since_seq=<u64>          (SSE)
 POST /dsh-kian/api/send                            {"text","client_id"}
 GET  /dsh-kian/api/workers                          (live board, ADR-134)
+GET  /dsh-kian/api/stats                            (router usage fold)
+GET  /dsh-kian/api/runs?limit=<1..100>              (run/trajectory fold)
 ```
 
 - The host reads `~/.config/kian/dsh-kian.json` (`{"bridge_url":"http://127.0.0.1:7421",
@@ -333,6 +335,14 @@ GET  /dsh-kian/api/workers                          (live board, ADR-134)
   passed through: the panel has no use for the distinction and the plugin must not leak upstream
   bodies.
 - The bridge token never reaches the browser: the client bundle talks only to `/dsh-kian/api/*`.
+- `stats` and `runs` read only the kian deployment's documented read surfaces at `kian_url`
+  (`/metrics`, `/sessions/{id}/events`, `/workers`); they carry no bridge token. `runs` correlates
+  each panel `in` row (`event_id`) with the router's `input/admitted` event, discovers worker
+  sessions from `spawn_worker` results and `thread/started`, and folds worker session events,
+  including `agent_status` tool results, into run states/steps. It answers 200 with an
+  `available`/`live`/`stale`/`reason` snapshot so a read-surface outage never breaks chat. The
+  host may persist a bounded recent-run snapshot for reload/restart recovery; it is observation
+  data, never authority.
 
 ### 4.2 Request guard (CSRF and local exposure)
 
@@ -380,6 +390,13 @@ cross-instance coordination (rows are `seq`-ordered and deduplicated by `seq`). 
   tunnel is down. A worker poll failure never changes the bridge status line.
 - New rows scroll into view only when the view is already at the bottom; a "jump to latest"
   affordance appears otherwise.
+- An `in` message carries a Run Card derived from `runs`: state (`sent`, `accepted`, `routing`,
+  `running`, `returning`, `replying`, `done`, `unknown`), elapsed time, worker(s) and the latest
+  step. The main panel adds `Chat` and `Trajectory` views plus a read-only inspector (Now,
+  Workers, Background agents, recent other-channel counts, Usage). Worker/agent progress is shown
+  only when the event stream provides it; an unavailable read surface reads `unknown`, never a
+  fabricated percentage. A worker that wants agent internals visible calls `agent_status` while
+  an `agent_start` job is live; its tool result is part of the worker's session stream.
 - No editing, deleting, reactions, read receipts, typing indicators or attachments (§11).
 
 ## 5. Receive: `ChannelEvent` mapping
