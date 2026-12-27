@@ -6,9 +6,11 @@
 //! (a directory holding a `.git` entry), then one user-level directory.
 //!
 //! Discovery and rendering are a pure function of the tree and the caps: the
-//! same tree yields the same bytes. Discovery never reads outside its
-//! directories (a symlink whose target lies elsewhere is `escapes_root`,
-//! never read). Every file is attributed by path, bounded by three caps
+//! same tree yields the same bytes. Discovery never reads outside the
+//! directory a candidate was found in (a symlink whose target lies elsewhere
+//! is `escapes_root`, never read), and what it opens is the validated
+//! canonical target, never the path it started from. Every file is attributed
+//! by path, bounded by three caps
 //! (`max_file_bytes`, `max_skill_bytes`, `max_total_bytes`) and by hard
 //! ceilings on the entry count, the framing and the path length, redacted
 //! through the memory redactor and never cut silently — a cut is marked
@@ -21,7 +23,8 @@
 //! non-context `instructions` marker records what was injected. Admission is
 //! fresh-only (no `input/admitted` yet and no unconsumed inbox row),
 //! idempotent (`instructions-inject:<session>`) and always degrades to
-//! injecting nothing.
+//! injecting nothing. The freshness reads and the insert share one store
+//! admission critical section, so no row can land between them.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
@@ -59,23 +62,38 @@ pub const MARKER_LIST_MAX: usize = 16;
 /// file is skipped as `entry_ceiling`, and an absent or non-file candidate
 /// is not recorded — the trailer never names a path that is not there.
 pub const MAX_ENTRIES: usize = 64;
-/// The most children one skills directory contributes as candidates: the
-/// smallest names in byte order, whatever the directory's listing order. A
-/// larger directory is cut — one `entry_ceiling` skip naming the directory,
-/// with every dropped name counted in `skipped_total`.
+/// The most skill candidates one discovery retains across every skills
+/// directory, and so the most any one directory contributes: the smallest
+/// names in byte order among the children listed, whatever the directory's
+/// listing order. A directory with more children than its remaining share is
+/// cut — one `entry_ceiling` skip naming the directory, with every dropped
+/// name counted in `skipped_total`.
 pub const MAX_SKILL_CANDIDATES: usize = 1024;
+/// The most children one skills directory is listed to, whatever the
+/// candidate budget: the candidates are the smallest names among them. A
+/// directory with more children is cut without listing the rest — the
+/// children never listed are in no count (their number is unknowable without
+/// listing them); the directory's `entry_ceiling` record says it was cut.
+pub const MAX_SKILL_LISTING: usize = 4 * MAX_SKILL_CANDIDATES;
 /// The most bytes one attributed path carries in the render and in the
 /// marker; a longer path is cut on a character boundary and suffixed `…`.
 pub const MAX_PATH_BYTES: usize = 512;
 /// The most bytes the framing (header, tag pairs, inline cut markers, trailer
-/// and end line) adds to one render. Content stays governed by the caps.
+/// and end line) adds to one render, enforced on the rendered bytes. Content
+/// stays governed by the caps.
 pub const MAX_FRAMING_BYTES: u64 = 64 * 1024;
 /// The most bytes of named lines one trailer list emits before saying how
 /// many more remain.
 const TRAILER_LIST_BYTES: usize = 2048;
-/// The framing held back for the header and the trailer: three lists of at
-/// most [`TRAILER_LIST_BYTES`] plus their "N more" lines and the end line.
+/// The framing held back from the entries for the header and the trailer:
+/// three lists of at most [`TRAILER_LIST_BYTES`] plus their "N more" lines
+/// and the end line. The header and the trailer are measured, not assumed:
+/// when their real bytes overrun the reserve, the trailer lists shrink to
+/// fit and a render that still overruns is refused.
 const TRAILER_RESERVE: u64 = 8 * 1024;
+/// The least the header, the end line and the three "N more" lines can
+/// take: the entries never spend framing the floor needs.
+const TRAILER_FLOOR: u64 = 1024;
 
 const INSTRUCTION_FILE: &str = "AGENTS.md";
 const SKILL_FILE: &str = "SKILL.md";
@@ -231,7 +249,7 @@ pub enum EntryKind {
 }
 
 /// Why a path was not injected.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SkipReason {
     PermissionDenied,
@@ -292,7 +310,8 @@ pub struct Shadowed {
 }
 
 /// Everything the walk found, in discovery order. `skipped` and `shadowed`
-/// keep at most [`MARKER_LIST_MAX`] items; the `_total` fields are exact.
+/// keep at most [`MARKER_LIST_MAX`] items; the `_total` fields and
+/// `skipped_by_reason` are exact.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Discovered {
     pub root: PathBuf,
@@ -301,6 +320,20 @@ pub struct Discovered {
     pub shadowed: Vec<Shadowed>,
     pub skipped_total: usize,
     pub shadowed_total: usize,
+    /// The exact number of skips per reason, whatever the capped `skipped`
+    /// list could keep.
+    pub skipped_by_reason: BTreeMap<SkipReason, usize>,
+}
+
+impl Discovered {
+    /// Whether an entry or candidate ceiling withheld anything: a render of
+    /// this discovery is `truncated` even when no cap cut a byte.
+    #[must_use]
+    pub fn ceiling_hit(&self) -> bool {
+        self.skipped_by_reason
+            .get(&SkipReason::EntryCeiling)
+            .is_some_and(|n| *n > 0)
+    }
 }
 
 /// The discovery directories, in order: the root, each ancestor nearest
@@ -325,33 +358,35 @@ pub fn discovery_dirs(root: &Path, user_dir: Option<&Path>) -> Vec<PathBuf> {
 
 /// The bounded, synchronous filesystem walk. `None` when the root is
 /// unresolvable (nothing is discovered). A candidate or a skills directory
-/// whose canonical target lies outside every discovery directory is
-/// `escapes_root` and is never read; past [`MAX_ENTRIES`] every further
-/// candidate is still stat-ed but never canonicalized or read, and only a
-/// real regular file is recorded as `entry_ceiling`.
+/// is contained in the project directory it was found under: a canonical
+/// target outside it is `escapes_root` and is never read, and what is read
+/// or listed is that canonical target itself. Past [`MAX_ENTRIES`] every
+/// further candidate is still stat-ed but never canonicalized or read, and
+/// only a real regular file is recorded as `entry_ceiling`.
 pub fn discover(plan: &InstructionsPlan) -> Option<Discovered> {
     let root = plan.root.as_ref()?;
     let user_dir = plan.user_dir.as_deref();
-    let allowed = discovery_dirs(root, user_dir);
+    let dirs = discovery_dirs(root, user_dir);
     let mut collector = Collector {
         redactor: &plan.redactor,
-        allowed: &allowed,
         entries: Vec::new(),
         skipped: Vec::new(),
         skipped_total: 0,
+        skipped_by_reason: BTreeMap::new(),
         shadowed: Vec::new(),
         shadowed_total: 0,
         seen: HashSet::new(),
         skill_names: HashMap::new(),
+        skill_budget: MAX_SKILL_CANDIDATES,
     };
-    for dir in &allowed {
+    for dir in &dirs {
         let is_user = Some(dir.as_path()) == user_dir;
         collector.instruction_file(dir);
         if is_user {
-            collector.skills(&dir.join("skills"));
+            collector.skills(dir, &dir.join("skills"));
         } else {
-            collector.skills(&dir.join(".agents").join("skills"));
-            collector.skills(&dir.join(".pi").join("skills"));
+            collector.skills(dir, &dir.join(".agents").join("skills"));
+            collector.skills(dir, &dir.join(".pi").join("skills"));
         }
     }
     Some(Discovered {
@@ -361,24 +396,35 @@ pub fn discover(plan: &InstructionsPlan) -> Option<Discovered> {
         shadowed: collector.shadowed,
         skipped_total: collector.skipped_total,
         shadowed_total: collector.shadowed_total,
+        skipped_by_reason: collector.skipped_by_reason,
     })
 }
 
 struct Collector<'a> {
     redactor: &'a SecretRedactor,
-    allowed: &'a [PathBuf],
     entries: Vec<Entry>,
     skipped: Vec<Skipped>,
     skipped_total: usize,
+    skipped_by_reason: BTreeMap<SkipReason, usize>,
     shadowed: Vec<Shadowed>,
     shadowed_total: usize,
     seen: HashSet<PathBuf>,
     skill_names: HashMap<String, PathBuf>,
+    /// The candidate budget every skills directory of this discovery shares.
+    skill_budget: usize,
+}
+
+/// A canonical target is contained in the project directory it was found
+/// under (`d`): the root and the user directory are each their own `d`, and
+/// so is every ancestor the walk reaches — a target anywhere else is out.
+fn contained(dir: &Path, canonical: &Path) -> bool {
+    canonical.starts_with(dir)
 }
 
 impl Collector<'_> {
     fn skip(&mut self, path: &Path, reason: SkipReason) {
         self.skipped_total += 1;
+        *self.skipped_by_reason.entry(reason).or_default() += 1;
         if self.skipped.len() < MARKER_LIST_MAX {
             self.skipped.push(Skipped {
                 path: path.to_path_buf(),
@@ -387,76 +433,110 @@ impl Collector<'_> {
         }
     }
 
-    fn contained(&self, canonical: &Path) -> bool {
-        self.allowed.iter().any(|dir| canonical.starts_with(dir))
-    }
-
     fn instruction_file(&mut self, dir: &Path) {
-        self.file(&dir.join(INSTRUCTION_FILE), EntryKind::Agents, None);
+        self.file(dir, &dir.join(INSTRUCTION_FILE), EntryKind::Agents, None);
     }
 
-    /// A skills directory: at most [`MAX_SKILL_CANDIDATES`] of its children —
-    /// the smallest names in byte order — each a `<name>/SKILL.md` candidate.
-    /// An absent directory is no skills; an unreadable one is a skip. A
-    /// directory whose canonical target escapes the discovery directories is
-    /// never enumerated. A listing cut over the ceiling is one `entry_ceiling`
-    /// skip naming the directory, with every dropped name in the exact count.
-    fn skills(&mut self, dir: &Path) {
-        match std::fs::canonicalize(dir) {
-            Ok(canonical) if !self.contained(&canonical) => {
-                self.skip(dir, SkipReason::EscapesRoot);
-                return;
-            }
-            Ok(_) => {}
+    /// A skills directory under `dir`: listed (the canonical target, at most
+    /// [`MAX_SKILL_LISTING`] children) and its candidates are the smallest
+    /// names in byte order within the discovery's remaining candidate budget
+    /// ([`MAX_SKILL_CANDIDATES`], shared by every skills directory). An
+    /// absent directory is no skills; an unreadable one is a skip. A
+    /// directory whose canonical target lies outside `dir` is never listed.
+    /// A cut — more children than listed or than the budget retains — is one
+    /// `entry_ceiling` skip naming the directory, with every dropped name
+    /// read in the exact count; children never listed are in no count.
+    fn skills(&mut self, dir: &Path, skills_dir: &Path) {
+        let canonical = match std::fs::canonicalize(skills_dir) {
+            Ok(canonical) => canonical,
             Err(e) if is_absent(&e) => return,
             Err(e) => {
-                self.skip(dir, SkipReason::of(&e));
-                return;
-            }
-        }
-        let children = match std::fs::read_dir(dir) {
-            Ok(children) => children,
-            Err(e) if is_absent(&e) => return,
-            Err(e) => {
-                self.skip(dir, SkipReason::of(&e));
+                self.skip(skills_dir, SkipReason::of(&e));
                 return;
             }
         };
+        if !contained(dir, &canonical) {
+            self.skip(skills_dir, SkipReason::EscapesRoot);
+            return;
+        }
+        after_canonicalize(&canonical);
+        let children = match std::fs::read_dir(&canonical) {
+            Ok(children) => children,
+            Err(e) if is_absent(&e) => return,
+            Err(e) => {
+                self.skip(skills_dir, SkipReason::of(&e));
+                return;
+            }
+        };
+        let budget = self.skill_budget;
         let mut names: BTreeSet<OsString> = BTreeSet::new();
         let mut dropped = 0usize;
-        for name in children
-            .filter_map(Result::ok)
-            .map(|child| child.file_name())
-        {
-            if names.insert(name) && names.len() > MAX_SKILL_CANDIDATES {
+        for (i, child) in children.enumerate() {
+            if i >= MAX_SKILL_LISTING {
+                break;
+            }
+            let Ok(child) = child else { continue };
+            let name = child.file_name();
+            if budget == 0 {
+                dropped += 1;
+                continue;
+            }
+            if !names.insert(name) {
+                continue;
+            }
+            if names.len() > budget {
                 names.pop_last();
                 dropped += 1;
             }
         }
-        for name in names {
+        for name in &names {
             let Some(name) = name.to_str() else { continue };
             self.file(
-                &dir.join(name).join(SKILL_FILE),
+                dir,
+                &canonical.join(name).join(SKILL_FILE),
                 EntryKind::Skill,
                 Some(name),
             );
         }
+        self.skill_budget -= names.len();
         if dropped > 0 {
             self.skipped_total += dropped - 1;
-            self.skip(dir, SkipReason::EntryCeiling);
+            self.skip(skills_dir, SkipReason::EntryCeiling);
         }
     }
 
-    /// One candidate file. Regular files only (a symlink to a file is
-    /// followed when its canonical target lies inside a discovery directory);
-    /// a path that does not exist or is not a regular file is not an entry at
+    /// One candidate file under `dir`. Regular files only (a symlink to a
+    /// file is followed when its canonical target lies inside `dir`), and
+    /// the file read is that canonical target, never the candidate path; a
+    /// path that does not exist or is not a regular file is not an entry at
     /// all. Past the entry ceiling a candidate is still stat-ed but never
     /// canonicalized or read: a real regular file is `entry_ceiling`, an
     /// absent one is not recorded. The first file reached under a canonical
     /// path is injected once (a repeat is `duplicate`); the first skill
     /// reached under a name wins and a later one is `shadowed`.
-    fn file(&mut self, candidate: &Path, kind: EntryKind, name: Option<&str>) {
-        match std::fs::metadata(candidate) {
+    fn file(&mut self, dir: &Path, candidate: &Path, kind: EntryKind, name: Option<&str>) {
+        if self.entries.len() >= MAX_ENTRIES {
+            match std::fs::metadata(candidate) {
+                Ok(meta) if meta.is_file() => self.skip(candidate, SkipReason::EntryCeiling),
+                Ok(_) => {}
+                Err(e) if is_absent(&e) => {}
+                Err(e) => self.skip(candidate, SkipReason::of(&e)),
+            }
+            return;
+        }
+        let canonical = match std::fs::canonicalize(candidate) {
+            Ok(canonical) => canonical,
+            Err(e) if is_absent(&e) => return,
+            Err(e) => {
+                self.skip(candidate, SkipReason::of(&e));
+                return;
+            }
+        };
+        if !contained(dir, &canonical) {
+            self.skip(candidate, SkipReason::EscapesRoot);
+            return;
+        }
+        match std::fs::metadata(&canonical) {
             Ok(meta) if meta.is_file() => {}
             Ok(_) => return,
             Err(e) if is_absent(&e) => return,
@@ -464,21 +544,6 @@ impl Collector<'_> {
                 self.skip(candidate, SkipReason::of(&e));
                 return;
             }
-        }
-        if self.entries.len() >= MAX_ENTRIES {
-            self.skip(candidate, SkipReason::EntryCeiling);
-            return;
-        }
-        let canonical = match std::fs::canonicalize(candidate) {
-            Ok(canonical) => canonical,
-            Err(e) => {
-                self.skip(candidate, SkipReason::of(&e));
-                return;
-            }
-        };
-        if !self.contained(&canonical) {
-            self.skip(candidate, SkipReason::EscapesRoot);
-            return;
         }
         if !self.seen.insert(canonical.clone()) {
             self.skip(candidate, SkipReason::Duplicate);
@@ -497,9 +562,10 @@ impl Collector<'_> {
             return;
         }
         if let Some(name) = name {
-            self.skill_names.insert(name.to_string(), canonical);
+            self.skill_names.insert(name.to_string(), canonical.clone());
         }
-        match read_whole(candidate) {
+        after_canonicalize(&canonical);
+        match read_whole(&canonical) {
             Ok(raw) => {
                 let (text, redactions) = self.redactor.redact_with_report(&raw);
                 self.entries.push(Entry {
@@ -513,6 +579,27 @@ impl Collector<'_> {
             Err(reason) => self.skip(candidate, reason),
         }
     }
+}
+
+/// Runs the test hooks between the validation of a canonical target and its
+/// open — the worst point for a swap of the original path. A no-op outside
+/// tests.
+#[cfg(test)]
+fn after_canonicalize(canonical: &Path) {
+    AFTER_CANONICALIZE.with(|hooks| {
+        for hook in hooks.borrow().iter() {
+            hook(canonical);
+        }
+    });
+}
+
+#[cfg(not(test))]
+fn after_canonicalize(_: &Path) {}
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_CANONICALIZE: std::cell::RefCell<Vec<Box<dyn Fn(&Path)>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn is_absent(error: &std::io::Error) -> bool {
@@ -602,14 +689,14 @@ fn merge_redactions(
 }
 
 /// Appends a bounded trailer list: at most [`MARKER_LIST_MAX`] named lines
-/// within at most [`TRAILER_LIST_BYTES`] bytes, then how many of `total`
-/// remain (nothing when every one was named).
-fn list(out: &mut String, label: &str, lines: &[String], total: usize) {
+/// within at most `budget` bytes, then how many of `total` remain (nothing
+/// when every one was named). Returns how many lines were named.
+fn list(out: &mut String, label: &str, lines: &[String], total: usize, budget: usize) -> usize {
     let mut used = 0usize;
     let mut named = 0usize;
     for line in lines.iter().take(MARKER_LIST_MAX) {
         let cost = label.len() + 2 + line.len() + 1;
-        if used + cost > TRAILER_LIST_BYTES {
+        if used + cost > budget {
             break;
         }
         out.push_str(label);
@@ -622,6 +709,96 @@ fn list(out: &mut String, label: &str, lines: &[String], total: usize) {
     if total > named {
         out.push_str(&format!("{label}: ... {} more not listed\n", total - named));
     }
+    named
+}
+
+/// What the trailer names: settled once the entries are laid out (what was
+/// injected, what was omitted and why) and measured against the framing the
+/// entries left.
+struct Trailer<'a> {
+    injected: usize,
+    bytes: u64,
+    truncated: bool,
+    omitted_label: &'a str,
+    omitted: &'a [String],
+    skipped: &'a [Skipped],
+    skipped_total: usize,
+    skipped_by_reason: &'a BTreeMap<SkipReason, usize>,
+    shadowed: &'a [Shadowed],
+    shadowed_total: usize,
+}
+
+/// The trailer at one list budget: the end line, then the omitted, skipped
+/// and shadowed lists. When the capped `skipped` list cannot name every
+/// skip, the line that says how many more there are is followed by their
+/// exact reasons — a ceiling that withheld entries is named even when
+/// earlier skips filled the list.
+fn trailer(trailer: &Trailer<'_>, list_budget: usize) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "[kian-instructions: end entries={} bytes={} truncated={}]\n",
+        trailer.injected, trailer.bytes, trailer.truncated
+    ));
+    if !trailer.omitted.is_empty() {
+        list(
+            &mut out,
+            trailer.omitted_label,
+            trailer.omitted,
+            trailer.omitted.len(),
+            list_budget,
+        );
+    }
+    if trailer.skipped_total > 0 {
+        let lines: Vec<String> = trailer
+            .skipped
+            .iter()
+            .map(|s| format!("{} ({})", shown(&s.path), s.reason.as_str()))
+            .collect();
+        let named = list(
+            &mut out,
+            "skipped",
+            &lines,
+            trailer.skipped_total,
+            list_budget,
+        );
+        if named < trailer.skipped_total {
+            let mut hidden: BTreeMap<&str, i64> = trailer
+                .skipped_by_reason
+                .iter()
+                .map(|(reason, n)| (reason.as_str(), i64::try_from(*n).unwrap_or(i64::MAX)))
+                .collect();
+            for skip in &trailer.skipped[..named] {
+                if let Some(n) = hidden.get_mut(skip.reason.as_str()) {
+                    *n -= 1;
+                }
+            }
+            let reasons: Vec<String> = hidden
+                .iter()
+                .filter_map(|(reason, n)| (*n > 0).then(|| format!("{reason}={n}")))
+                .collect();
+            if !reasons.is_empty() {
+                out.push_str(&format!(
+                    "skipped not listed by reason: {}\n",
+                    reasons.join(", ")
+                ));
+            }
+        }
+    }
+    if trailer.shadowed_total > 0 {
+        let lines: Vec<String> = trailer
+            .shadowed
+            .iter()
+            .map(|s| format!("{} (by {})", shown(&s.path), shown(&s.by)))
+            .collect();
+        list(
+            &mut out,
+            "shadowed",
+            &lines,
+            trailer.shadowed_total,
+            list_budget,
+        );
+    }
+    out
 }
 
 /// The pure render with the real framing budget: a header naming the
@@ -633,12 +810,18 @@ pub fn render(discovered: &Discovered, caps: Caps) -> Option<Rendered> {
     render_inner(discovered, caps, MAX_FRAMING_BYTES - TRAILER_RESERVE)
 }
 
-/// The render body over an explicit framing budget: every entry's block is
-/// built first and its framing (tag pair, cut markers) charged against the
-/// budget; an entry whose block does not fit is omitted and injection stops,
-/// the same sticky shape the total budget uses. The caps are clamped to
-/// [`MAX_CAP_BYTES`], at most [`MAX_ENTRIES`] entries are injected, and a
-/// text over `max_total_bytes + MAX_FRAMING_BYTES` fails closed to `None`.
+/// The render body over an explicit entry framing budget: every entry's
+/// block is built first and its framing (tag pair, cut markers) charged
+/// against the budget, each with the bytes it really renders (an escaped
+/// path is charged escaped); an entry whose block does not fit is omitted
+/// and injection stops, the same sticky shape the total budget uses. The
+/// header is measured and charged first, the trailer is measured after the
+/// entries and its lists shrink until it fits what the entries left of
+/// [`MAX_FRAMING_BYTES`]; a trailer that does not fit even with no named
+/// line fails closed to `None`, as does any render whose framing still
+/// exceeds the constant. The caps are clamped to [`MAX_CAP_BYTES`], at most
+/// [`MAX_ENTRIES`] entries are injected, and a discovery a ceiling cut is
+/// rendered `truncated` whatever the caps did.
 fn render_inner(discovered: &Discovered, caps: Caps, framing_budget: u64) -> Option<Rendered> {
     if discovered.entries.is_empty() {
         return None;
@@ -649,21 +832,20 @@ fn render_inner(discovered: &Discovered, caps: Caps, framing_budget: u64) -> Opt
         max_total_bytes: caps.max_total_bytes.min(MAX_CAP_BYTES),
     };
     let total_cap = caps.max_total_bytes;
+    let header = format!("[kian-instructions: root={}]\n", attr(&discovered.root))
+        + "Project instructions and skills discovered from the filesystem at session creation, \
+          one attributed block per file. A block may be cut at its cap (marked inline at the \
+          cut); paths omitted, skipped or shadowed are listed in the trailer.\n\n";
+    let header_bytes = header.len() as u64;
+    let framing_budget =
+        framing_budget.min(MAX_FRAMING_BYTES.saturating_sub(header_bytes + TRAILER_FLOOR));
     let mut out = String::new();
-    out.push_str(&format!(
-        "[kian-instructions: root={}]\n",
-        attr(&discovered.root)
-    ));
-    out.push_str(
-        "Project instructions and skills discovered from the filesystem at session creation, \
-         one attributed block per file. A block may be cut at its cap (marked inline at the \
-         cut); paths omitted, skipped or shadowed are listed in the trailer.\n\n",
-    );
+    out.push_str(&header);
 
     let mut remaining = total_cap;
     let mut framing_used: u64 = 0;
     let mut bytes: u64 = 0;
-    let mut truncated = false;
+    let mut truncated = discovered.ceiling_hit();
     let mut overflow = false;
     let mut omitted_label = "omitted (max_total_bytes budget spent)";
     let mut injected: Vec<Value> = Vec::new();
@@ -759,29 +941,35 @@ fn render_inner(discovered: &Discovered, caps: Caps, framing_budget: u64) -> Opt
         injected.push(marker_entry);
     }
 
-    out.push_str(&format!(
-        "[kian-instructions: end entries={} bytes={bytes} truncated={truncated}]\n",
-        injected.len()
-    ));
-    if !omitted.is_empty() {
-        list(&mut out, omitted_label, &omitted, omitted.len());
+    let trailer_input = Trailer {
+        injected: injected.len(),
+        bytes,
+        truncated,
+        omitted_label,
+        omitted: &omitted,
+        skipped: &discovered.skipped,
+        skipped_total: discovered.skipped_total,
+        skipped_by_reason: &discovered.skipped_by_reason,
+        shadowed: &discovered.shadowed,
+        shadowed_total: discovered.shadowed_total,
+    };
+    // The real trailer, measured: the lists shrink (halving is deterministic
+    // and ends at no named line) until the framing fits the constant.
+    let allowed = MAX_FRAMING_BYTES.saturating_sub(header_bytes + framing_used);
+    let mut list_budget = TRAILER_LIST_BYTES;
+    let mut tail = trailer(&trailer_input, list_budget);
+    while tail.len() as u64 > allowed && list_budget > 0 {
+        list_budget /= 2;
+        tail = trailer(&trailer_input, list_budget);
     }
-    let skipped: Vec<String> = discovered
-        .skipped
-        .iter()
-        .map(|s| format!("{} ({})", shown(&s.path), s.reason.as_str()))
-        .collect();
-    if discovered.skipped_total > 0 {
-        list(&mut out, "skipped", &skipped, discovered.skipped_total);
+    if tail.len() as u64 > allowed {
+        return None;
     }
-    let shadowed: Vec<String> = discovered
-        .shadowed
-        .iter()
-        .map(|s| format!("{} (by {})", shown(&s.path), shown(&s.by)))
-        .collect();
-    if discovered.shadowed_total > 0 {
-        list(&mut out, "shadowed", &shadowed, discovered.shadowed_total);
-    }
+    out.push_str(&tail);
+    debug_assert_eq!(
+        (out.len() as u64).saturating_sub(bytes),
+        header_bytes + framing_used + tail.len() as u64
+    );
 
     let digest = Sha256::digest(out.as_bytes());
     let mut marker = json!({
@@ -828,7 +1016,9 @@ fn render_inner(discovered: &Discovered, caps: Caps, framing_budget: u64) -> Opt
             .collect::<Vec<_>>()
             .into();
     }
-    if out.len() as u64 > total_cap + MAX_FRAMING_BYTES {
+    // The framing bound is enforced on the rendered bytes: header, tag
+    // pairs, cut markers and trailer together never exceed the constant.
+    if (out.len() as u64).saturating_sub(bytes) > MAX_FRAMING_BYTES {
         return None;
     }
     Some(Rendered {
@@ -851,14 +1041,87 @@ pub fn instructions_inject_key(session: &SessionId) -> String {
     format!("instructions-inject:{}", session.0)
 }
 
+/// What the admission critical section decided for one session.
+#[derive(Debug)]
+pub enum FreshAdmit {
+    /// The row landed (or deduplicated onto the session's existing row).
+    Admitted(kian_store::AdmitOutcome),
+    /// The session was not fresh and nothing landed; the reason is for the log.
+    NotFresh(&'static str),
+}
+
+/// The fresh-only admit in one store admission critical section — the same
+/// section `Engine::admit_quiet` writes through, held across the reads:
+/// no unconsumed inbox row, then no `input/admitted` on the stream, then
+/// the insert, then the commit. Read in that order the two reads are
+/// consistent under a concurrent drain: a row consumed between them has its
+/// committed `input/admitted` behind it, which the stream read then sees
+/// (sqlite holds the writer reservation for the section; postgres the
+/// session's advisory lock — every competing admit waits on the same one).
+/// A row that lands behind a prompt is thus impossible; a session that
+/// stops being fresh receives nothing. `Err` carries the store's reason.
+pub async fn admit_if_fresh(
+    store: &kian_store::EventStore,
+    engine: &kian_orchestrator::Engine<crate::superagent::SharedLoopDriver>,
+    session: SessionId,
+    payload: Value,
+    idempotency_key: String,
+) -> Result<FreshAdmit, String> {
+    let mut write = store
+        .begin_session_write(session)
+        .await
+        .map_err(|e| e.to_string())?;
+    if write
+        .has_unconsumed_inputs()
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(FreshAdmit::NotFresh(
+            "not fresh: the session already has unconsumed inputs, which a row admitted now \
+             would follow into the drain",
+        ));
+    }
+    let admitted = write
+        .scan_all()
+        .await
+        .map_err(|e| e.to_string())?
+        .iter()
+        .any(|event| event.kind == EventKind::InputAdmitted);
+    if admitted {
+        return Ok(FreshAdmit::NotFresh(
+            "not fresh: the stream already carries an input/admitted (a pending row was \
+             consumed while the tree was walked), which an instructions row would follow",
+        ));
+    }
+    let now = engine.now_ms();
+    let outcome = write
+        .admit(kian_core::model::InputRow {
+            id: uuid::Uuid::new_v4(),
+            session,
+            payload,
+            admitted_at: now,
+            eligible_at: now,
+            idempotency_key: Some(idempotency_key),
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    write.commit().await.map_err(|e| e.to_string())?;
+    Ok(FreshAdmit::Admitted(outcome))
+}
+
 /// The creation-time injection, shared by the control plane's
 /// `create_session` and the session bootstrap. `plan: None` is the section
 /// off — nothing happens. Fresh sessions only: no `input/admitted` on the
 /// stream and no unconsumed inbox row (a pending row would otherwise be
-/// consumed before the instructions); `excluded` is the configured memory
-/// session, which never receives instructions. Every failure injects nothing,
-/// is logged with its reason, and creation proceeds. The filesystem walk and
-/// the render run on the blocking pool, never on a runtime worker.
+/// consumed before the instructions), decided inside the admission
+/// critical section that also writes the row ([`admit_if_fresh`]); `excluded`
+/// is the configured memory session, which never receives instructions.
+/// The filesystem walk and the render run first, on the blocking pool, so
+/// the section holds no filesystem time and a tree with nothing to inject
+/// opens no section at all; one indexed kind read before the walk spares a
+/// session that already carries an `input/admitted` the walk (the section
+/// re-decides). Every failure injects nothing, is logged with its reason,
+/// and creation proceeds.
 pub async fn inject_instructions(
     plan: Option<&InstructionsPlan>,
     store: &kian_store::EventStore,
@@ -891,21 +1154,6 @@ pub async fn inject_instructions(
             return;
         }
     }
-    match store.has_unconsumed_inputs(session).await {
-        Ok(false) => {}
-        Ok(true) => {
-            skip(
-                "not fresh: the session already has unconsumed inputs, which a row admitted now \
-                 would follow into the drain"
-                    .into(),
-            );
-            return;
-        }
-        Err(error) => {
-            skip(format!("freshness check failed: {error}"));
-            return;
-        }
-    }
 
     let plan = Arc::new(plan.clone());
     let walked = plan.clone();
@@ -923,9 +1171,16 @@ pub async fn inject_instructions(
     };
 
     let payload = json!({"content": rendered.text, "instructions": rendered.marker});
-    let key = instructions_inject_key(&session);
-    match engine.admit_quiet(session, payload, Some(key)).await {
-        Ok(outcome) => tracing::info!(
+    match admit_if_fresh(
+        store,
+        engine,
+        session,
+        payload,
+        instructions_inject_key(&session),
+    )
+    .await
+    {
+        Ok(FreshAdmit::Admitted(outcome)) => tracing::info!(
             session = %session.0,
             root = %rendered.marker["root"].as_str().unwrap_or(""),
             entries = rendered.marker["entries"].as_array().map_or(0, Vec::len),
@@ -934,7 +1189,8 @@ pub async fn inject_instructions(
             deduplicated = outcome.deduplicated,
             "project instructions injected at session creation"
         ),
-        Err(error) => skip(format!("quiet admit failed: {error}")),
+        Ok(FreshAdmit::NotFresh(reason)) => skip(reason.to_string()),
+        Err(error) => skip(format!("fresh admit failed: {error}")),
     }
 }
 
@@ -1450,10 +1706,11 @@ mod tests {
     }
 
     /// A skills directory with more children than `MAX_SKILL_CANDIDATES` is
-    /// cut to the smallest names in byte order and the rest are never
-    /// enumerated: here the largest 50 names are real skills and none is
-    /// injected, the cut is one `entry_ceiling` skip naming the directory, and
-    /// the exact number of dropped names is the `skipped` total.
+    /// cut to the smallest names in byte order and the rest are listed but
+    /// never opened — not stat-ed, canonicalized or read: here the largest
+    /// 50 names are real skills and none is injected, the cut is one
+    /// `entry_ceiling` skip naming the directory, and the exact number of
+    /// dropped names is the `skipped` total.
     #[test]
     fn a_skills_directory_is_cut_to_the_smallest_candidates() {
         let root = canon(&tree("candidates"));
@@ -1842,6 +2099,404 @@ mod tests {
         );
     }
 
+    /// Installs a hook that runs between the validation of a canonical target
+    /// and its open, for the rest of the test: the worst point for a swap of
+    /// the path discovery started from.
+    struct CanonicalHook;
+
+    impl CanonicalHook {
+        fn install(f: impl Fn(&Path) + 'static) -> Self {
+            AFTER_CANONICALIZE.with(|hooks| hooks.borrow_mut().push(Box::new(f)));
+            Self
+        }
+    }
+
+    impl Drop for CanonicalHook {
+        fn drop(&mut self) {
+            AFTER_CANONICALIZE.with(|hooks| hooks.borrow_mut().clear());
+        }
+    }
+
+    /// With no repository boundary the discovery directories reach the
+    /// filesystem root, so containment is decided per directory: a candidate
+    /// found under `d` must resolve inside `d` itself. A root `AGENTS.md`
+    /// symlinked to a file above the root, an ancestor's `AGENTS.md` symlinked
+    /// to the same file and a root skills directory symlinked above the root
+    /// are all `escapes_root` and never read, while a symlink whose target is
+    /// inside the root is still followed.
+    #[test]
+    fn a_symlink_escaping_its_own_directory_is_never_read_without_a_git_boundary() {
+        let base = tree("escape-per-dir");
+        let above = base.join("above");
+        let root = above.join("b");
+        std::fs::create_dir_all(root.join(".agents")).unwrap();
+        std::fs::create_dir_all(root.join("real")).unwrap();
+        assert!(
+            discovery_dirs(&canon(&root), None).last().unwrap() == Path::new("/"),
+            "no repository boundary: the walk reaches the filesystem root"
+        );
+        write(&base.join("outside/SECRET"), b"TOP SECRET");
+        write(&base.join("outside/skills/x/SKILL.md"), b"LEAKED");
+        write(&root.join("real/TEXT.md"), b"legit");
+        std::fs::create_dir_all(root.join(".agents/skills/ok")).unwrap();
+        std::fs::create_dir_all(root.join(".pi")).unwrap();
+        std::os::unix::fs::symlink(
+            root.join("real/TEXT.md"),
+            root.join(".agents/skills/ok/SKILL.md"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(canon(&base.join("outside/SECRET")), root.join("AGENTS.md"))
+            .unwrap();
+        std::os::unix::fs::symlink(canon(&base.join("outside/SECRET")), above.join("AGENTS.md"))
+            .unwrap();
+        std::os::unix::fs::symlink(canon(&base.join("outside/skills")), root.join(".pi/skills"))
+            .unwrap();
+
+        let found = discover(&plan(Some(&root), None, Caps::default())).unwrap();
+        assert_eq!(labels(&found), ["ok:legit"], "only the in-root symlink");
+        let escapes: Vec<PathBuf> = found
+            .skipped
+            .iter()
+            .filter(|s| s.reason == SkipReason::EscapesRoot)
+            .map(|s| s.path.clone())
+            .collect();
+        assert_eq!(
+            escapes,
+            [
+                root.join("AGENTS.md"),
+                root.join(".pi/skills"),
+                above.join("AGENTS.md"),
+            ],
+            "in discovery order: the root's entries, then the ancestor's"
+        );
+        assert_eq!(found.skipped_by_reason[&SkipReason::EscapesRoot], 3);
+        let rendered = render(&found, Caps::default()).unwrap();
+        assert!(
+            !rendered.text.contains("TOP SECRET") && !rendered.text.contains("LEAKED"),
+            "{}",
+            rendered.text
+        );
+        assert!(rendered.text.contains(&format!(
+            "skipped: {} (escapes_root)\n",
+            root.join("AGENTS.md").display()
+        )));
+    }
+
+    /// The check-then-use race on a file: the candidate symlink is swapped to
+    /// point out of the tree after its target was validated and before the
+    /// read — the bytes injected are still the validated target's, never the
+    /// swapped link's.
+    #[test]
+    fn a_candidate_swapped_after_validation_is_read_from_its_canonical_target() {
+        let base = tree("swap-file");
+        let root = base.join("root");
+        std::fs::create_dir_all(root.join(".agents/skills/s")).unwrap();
+        write(&root.join("real/TEXT.md"), b"validated target");
+        write(&base.join("outside/SECRET"), b"SWAPPED SECRET");
+        let link = root.join(".agents/skills/s/SKILL.md");
+        std::os::unix::fs::symlink(root.join("real/TEXT.md"), &link).unwrap();
+        let expected = canon(&root.join("real/TEXT.md"));
+        let secret = canon(&base.join("outside/SECRET"));
+        let _hook = {
+            let (link, secret, expected) = (link.clone(), secret.clone(), expected.clone());
+            CanonicalHook::install(move |canonical| {
+                if canonical == expected {
+                    std::fs::remove_file(&link).unwrap();
+                    std::os::unix::fs::symlink(&secret, &link).unwrap();
+                }
+            })
+        };
+        let found = discover(&plan(Some(&root), None, Caps::default())).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(&link).unwrap(),
+            secret,
+            "the swap really happened before the read"
+        );
+        assert_eq!(labels(&found), ["s:validated target"]);
+        assert!(found.skipped.is_empty(), "{:?}", found.skipped);
+        assert_eq!(
+            found.entries[0].path,
+            canon(&root).join(".agents/skills/s/SKILL.md")
+        );
+    }
+
+    /// The check-then-use race on a skills directory: the directory symlink
+    /// is swapped to point out of the tree after its target was validated and
+    /// before the listing — the listing and the candidates come from the
+    /// validated target, never from the swapped link's.
+    #[test]
+    fn a_skills_directory_swapped_after_validation_is_listed_from_its_canonical_target() {
+        let base = tree("swap-dir");
+        let root = base.join("root");
+        std::fs::create_dir_all(root.join(".agents")).unwrap();
+        write(&root.join("real-skills/x/SKILL.md"), b"validated target");
+        write(&base.join("outside/skills/x/SKILL.md"), b"SWAPPED SECRET");
+        let link = root.join(".agents/skills");
+        std::os::unix::fs::symlink(root.join("real-skills"), &link).unwrap();
+        let expected = canon(&root.join("real-skills"));
+        let secret = canon(&base.join("outside/skills"));
+        let _hook = {
+            let (link, secret, expected) = (link.clone(), secret.clone(), expected.clone());
+            CanonicalHook::install(move |canonical| {
+                if canonical == expected {
+                    std::fs::remove_file(&link).unwrap();
+                    std::os::unix::fs::symlink(&secret, &link).unwrap();
+                }
+            })
+        };
+        let found = discover(&plan(Some(&root), None, Caps::default())).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(&link).unwrap(),
+            secret,
+            "the swap really happened before the listing"
+        );
+        assert_eq!(labels(&found), ["x:validated target"]);
+        assert!(found.skipped.is_empty(), "{:?}", found.skipped);
+        assert_eq!(found.entries[0].path, expected.join("x/SKILL.md"));
+    }
+
+    /// A ceiling cut renders `truncated` whatever the caps did, and the
+    /// trailer names its reason from the exact per-reason counts: here
+    /// sixteen unreadable skills fill the capped list, so the entry-ceiling
+    /// skips behind them are not named as lines — the remainder line still
+    /// says `entry_ceiling`. Without a ceiling cut other skips leave
+    /// `truncated` false.
+    #[test]
+    fn an_entry_ceiling_cut_renders_truncated_and_names_its_reason() {
+        let root = tree("ceiling-truncated");
+        for i in 0..MARKER_LIST_MAX {
+            write(
+                &root.join(format!(".agents/skills/a{i:02}/SKILL.md")),
+                &[0xff],
+            );
+        }
+        for i in 0..(MAX_ENTRIES + 7) {
+            skills(&root, ".agents", &format!("s{i:03}"), "x");
+        }
+        let found = discover(&plan(Some(&root), None, Caps::default())).unwrap();
+        assert_eq!(found.entries.len(), MAX_ENTRIES);
+        assert_eq!(found.skipped.len(), MARKER_LIST_MAX);
+        assert!(
+            found
+                .skipped
+                .iter()
+                .all(|s| s.reason == SkipReason::NotUtf8),
+            "the capped list holds only the earlier skips: {:?}",
+            found.skipped
+        );
+        assert_eq!(
+            found.skipped_by_reason,
+            [
+                (SkipReason::NotUtf8, MARKER_LIST_MAX),
+                (SkipReason::EntryCeiling, 7),
+            ]
+            .into_iter()
+            .collect()
+        );
+        assert!(found.ceiling_hit());
+        let rendered = render(&found, Caps::default()).unwrap();
+        assert!(
+            rendered.truncated,
+            "a ceiling cut is a truncation even though no cap cut a byte"
+        );
+        assert_eq!(rendered.marker["truncated"], json!(true));
+        assert!(
+            rendered.text.contains("(not_utf8)") && !rendered.text.contains("(entry_ceiling)\n"),
+            "{}",
+            rendered.text
+        );
+        assert!(
+            rendered.text.contains(
+                "skipped: ... 7 more not listed\nskipped not listed by reason: entry_ceiling=7\n"
+            ),
+            "{}",
+            rendered.text
+        );
+
+        let quiet = tree("ceiling-truncated-quiet");
+        write(&quiet.join(".agents/skills/a/SKILL.md"), &[0xff]);
+        skills(&quiet, ".agents", "b", "fine");
+        let found = discover(&plan(Some(&quiet), None, Caps::default())).unwrap();
+        assert!(!found.ceiling_hit());
+        let rendered = render(&found, Caps::default()).unwrap();
+        assert!(!rendered.truncated, "a read failure is a skip, not a cut");
+        assert!(
+            !rendered.text.contains("not listed by reason"),
+            "{}",
+            rendered.text
+        );
+    }
+
+    /// A skills directory is listed to `MAX_SKILL_LISTING` children and no
+    /// further: the read-but-dropped children are counted exactly, the
+    /// children never listed are in no count (their number is unknowable),
+    /// the directory's own `entry_ceiling` record says it was cut and the
+    /// render is truncated.
+    #[test]
+    fn a_skills_directory_is_listed_to_the_listing_bound_and_no_further() {
+        let root = canon(&tree("listing-bound"));
+        let skills_dir = root.join(".agents/skills");
+        for i in 0..(MAX_SKILL_LISTING + 100) {
+            std::fs::create_dir_all(skills_dir.join(format!("d{i:05}"))).unwrap();
+        }
+        let found = discover(&plan(Some(&root), None, Caps::default())).unwrap();
+        assert!(found.entries.is_empty(), "{:?}", labels(&found));
+        assert_eq!(
+            found.skipped_total,
+            MAX_SKILL_LISTING - MAX_SKILL_CANDIDATES,
+            "exactly the children read but not retained — never the 100 past the bound"
+        );
+        assert_eq!(
+            found.skipped,
+            vec![Skipped {
+                path: skills_dir,
+                reason: SkipReason::EntryCeiling,
+            }]
+        );
+        assert!(
+            render(&found, Caps::default()).is_none(),
+            "no entry, nothing"
+        );
+    }
+
+    /// The candidate budget is shared by every skills directory of one
+    /// discovery: once the root's `.agents/skills` retains
+    /// `MAX_SKILL_CANDIDATES` candidates, a later directory — the root's
+    /// `.pi/skills` and the user directory's `skills` — is cut at listing
+    /// whatever it holds; each is one `entry_ceiling` skip naming it and no
+    /// skill under either is ever opened.
+    #[test]
+    fn the_candidate_budget_is_shared_by_every_skills_directory() {
+        let base = tree("budget-shared");
+        let root = base.join("root");
+        let home = base.join("home/.agents");
+        for i in 0..MAX_SKILL_CANDIDATES {
+            std::fs::create_dir_all(root.join(format!(".agents/skills/a{i:04}"))).unwrap();
+        }
+        for name in ["p0", "p1", "p2"] {
+            skills(&root, ".pi", name, name);
+        }
+        for name in ["u0", "u1"] {
+            skills(&home, "", name, name);
+        }
+        let found = discover(&plan(Some(&root), Some(&home), Caps::default())).unwrap();
+        assert!(
+            found.entries.is_empty(),
+            "nothing from the two later directories: {:?}",
+            labels(&found)
+        );
+        assert_eq!(
+            found.skipped,
+            vec![
+                Skipped {
+                    path: root.join(".pi/skills"),
+                    reason: SkipReason::EntryCeiling,
+                },
+                Skipped {
+                    path: home.join("skills"),
+                    reason: SkipReason::EntryCeiling,
+                },
+            ]
+        );
+        assert_eq!(
+            found.skipped_total, 5,
+            "3 + 2 dropped, the records included"
+        );
+
+        let small = tree("budget-shared-small");
+        let home = small.join("home/.agents");
+        skills(&small, ".agents", "a", "a");
+        skills(&small, ".pi", "p", "p");
+        skills(&home, "", "u", "u");
+        let found = discover(&plan(Some(&small), Some(&home), Caps::default())).unwrap();
+        assert_eq!(
+            labels(&found),
+            ["a:a", "p:p", "u:u"],
+            "a budget that is not spent cuts nothing"
+        );
+        assert!(found.skipped.is_empty());
+    }
+
+    /// A hostile root — long enough to be cut, made of bytes JSON escapes
+    /// sixfold — with every entry and every trailer list carrying it: the
+    /// framing (header, tag pairs, markers and trailer) is measured and kept
+    /// within `MAX_FRAMING_BYTES` on the rendered bytes, the trailer lists
+    /// shrink to fit rather than the render being refused, and the entries
+    /// still stop where the framing budget runs out. The shape is chosen so
+    /// that header plus a packed trailer overrun the reserve the old
+    /// accounting assumed; several skill-name lengths are swept because the
+    /// overrun depends on how whole blocks tile the entry budget.
+    #[test]
+    fn framing_stays_within_its_constant_under_a_hostile_root() {
+        // The root: a 254-byte component and a second one, all bytes JSON
+        // escapes sixfold; the entries' and trailer's paths are cut at
+        // `MAX_PATH_BYTES` only where they exceed it.
+        for (second, name_len) in [(95usize, 28usize), (95, 29), (96, 25), (96, 26), (96, 27)] {
+            let base = tree("framing-hostile");
+            let above = base.join("\u{1}".repeat(254));
+            let root = above.join("\u{1}".repeat(second));
+            std::fs::create_dir_all(&root).unwrap();
+            let root = canon(&root);
+            assert!(
+                attr(&root).len() >= 4 * root.to_string_lossy().len(),
+                "the root escapes several-fold: {} -> {}",
+                root.to_string_lossy().len(),
+                attr(&root).len()
+            );
+            let name =
+                |prefix: &str, i: usize| format!("{prefix}{i:03}-{}", "n".repeat(name_len - 5));
+            // The root's `.agents/skills` and `.pi/skills`: the latter
+            // shadows the former. The ancestor directory (its own discovery
+            // directory, reached next) fills the entry ceiling and overruns
+            // it.
+            for i in 0..(MAX_ENTRIES - MARKER_LIST_MAX) {
+                skills(&root, ".agents", &name("s", i), "x");
+            }
+            for i in 0..MARKER_LIST_MAX {
+                skills(&root, ".pi", &name("s", i), "x");
+            }
+            for i in 0..(2 * MARKER_LIST_MAX) {
+                skills(&above, ".agents", &name("t", i), "x");
+            }
+            let caps = Caps::default();
+            let found = discover(&plan(Some(&root), None, caps)).unwrap();
+            assert_eq!(
+                found.entries.len(),
+                MAX_ENTRIES,
+                "shape {second}/{name_len}"
+            );
+            assert_eq!(found.shadowed_total, MARKER_LIST_MAX);
+            assert_eq!(
+                found.skipped_by_reason,
+                [(SkipReason::EntryCeiling, MARKER_LIST_MAX)]
+                    .into_iter()
+                    .collect(),
+                "shape {second}/{name_len}"
+            );
+            let rendered = render(&found, caps).unwrap_or_else(|| {
+                panic!("the trailer shrinks; nothing is refused ({second}/{name_len})")
+            });
+            let framing = rendered.text.len() as u64 - rendered.bytes;
+            assert!(
+                framing <= MAX_FRAMING_BYTES,
+                "shape {second}/{name_len}: framing {framing} over {MAX_FRAMING_BYTES} (content {})",
+                rendered.bytes
+            );
+            assert!(rendered.truncated);
+            assert!(
+                rendered.text.contains("omitted (framing budget spent): ")
+                    && rendered.text.contains("truncated=true]")
+                    && rendered.text.contains("skipped: ")
+                    && rendered.text.contains("shadowed: "),
+                "every list is still present, shorter"
+            );
+            assert!(
+                rendered.bytes < caps.max_total_bytes,
+                "the entries stopped at the framing budget, not the total cap"
+            );
+        }
+    }
+
     struct IdleDriver;
 
     impl kian_core::seams::LoopDriver for IdleDriver {
@@ -2042,6 +2697,153 @@ mod tests {
                 .filter(|e| e.kind == EventKind::InputAdmitted)
                 .all(|e| e.bytes.get("instructions").is_none()),
             "no instructions marker on the stream"
+        );
+        store.close().await;
+    }
+
+    /// The worst interleaving of the restart window: a pending row sits on
+    /// the inbox when the tree is walked and a drain consumes it before the
+    /// admit — no unconsumed row remains, but the stream now carries an
+    /// `input/admitted`. The inbox read alone would pass; the admission
+    /// section reads the stream after the inbox and refuses, so no
+    /// instructions row lands behind the prompt.
+    #[tokio::test]
+    async fn a_row_consumed_while_the_tree_was_walked_blocks_injection() {
+        let root = tree("inject-consumed");
+        write(&root.join("AGENTS.md"), b"injected");
+        let sqlite = root.join("store.sqlite");
+        let store = kian_store::EventStore::open(&sqlite)
+            .await
+            .expect("open store");
+        let engine = kian_orchestrator::Engine::new(
+            store.clone(),
+            Arc::new(kian_orchestrator::SharedDriver::new(Arc::new(IdleDriver))),
+            kian_orchestrator::EngineConfig::default(),
+        );
+        let session = SessionId::new();
+        let ctx = claimed_ctx(&store, session).await;
+        store
+            .admit(kian_core::model::InputRow {
+                id: uuid::Uuid::new_v4(),
+                session,
+                payload: json!({"content": "hi"}),
+                admitted_at: 1,
+                eligible_at: 1,
+                idempotency_key: None,
+            })
+            .await
+            .expect("admit the pending row");
+        assert_eq!(
+            ctx.take_eligible_inputs().await.expect("take").len(),
+            1,
+            "a drain consumed the pending row while the tree was walked"
+        );
+        assert!(
+            !store.has_unconsumed_inputs(session).await.expect("inbox"),
+            "the inbox read alone would let the admit through"
+        );
+        let outcome = admit_if_fresh(
+            &store,
+            &engine,
+            session,
+            json!({"content": "injected", "instructions": {}}),
+            instructions_inject_key(&session),
+        )
+        .await
+        .expect("the section opens");
+        assert!(
+            matches!(outcome, FreshAdmit::NotFresh(_)),
+            "the stream read refuses: the row would follow the prompt"
+        );
+        assert!(
+            ctx.take_eligible_inputs().await.expect("take").is_empty(),
+            "nothing landed"
+        );
+        let events = store.rebuild(session).await.expect("rebuild");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.kind == EventKind::InputAdmitted)
+                .count(),
+            1,
+            "the prompt alone"
+        );
+        store.close().await;
+    }
+
+    /// A submit racing the injection either wins the admission section — and
+    /// the section then sees the row and injects nothing — or waits on it and
+    /// lands after. Whichever way each race goes, an instructions row is
+    /// never behind a prompt in the order the drain takes rows.
+    #[tokio::test]
+    async fn a_submit_racing_the_injection_never_lands_ahead_of_the_instructions_row() {
+        let root = tree("inject-race");
+        write(&root.join("AGENTS.md"), b"injected");
+        let sqlite = root.join("store.sqlite");
+        let store = kian_store::EventStore::open(&sqlite)
+            .await
+            .expect("open store");
+        let engine = kian_orchestrator::Engine::new(
+            store.clone(),
+            Arc::new(kian_orchestrator::SharedDriver::new(Arc::new(IdleDriver))),
+            kian_orchestrator::EngineConfig::default(),
+        );
+        let plan = Arc::new(plan(Some(&root), None, Caps::default()));
+        let mut injected_sessions = 0usize;
+        for round in 0..16 {
+            let session = SessionId::new();
+            let _ctx = claimed_ctx(&store, session).await;
+            let inject = tokio::spawn({
+                let store = store.clone();
+                let engine = engine.clone();
+                let plan = plan.clone();
+                async move {
+                    inject_instructions(Some(&plan), &store, &engine, session, None).await;
+                }
+            });
+            // Half the rounds let the injection reach its section first;
+            // half submit while the tree is still being walked.
+            if round % 2 == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            // The same admission section `Engine::admit` writes through
+            // (the wake is beside the point: it is the row that orders).
+            for i in 0..6 {
+                store
+                    .admit(kian_core::model::InputRow {
+                        id: uuid::Uuid::new_v4(),
+                        session,
+                        payload: json!({"content": format!("hi {i}")}),
+                        admitted_at: engine.now_ms(),
+                        eligible_at: engine.now_ms(),
+                        idempotency_key: None,
+                    })
+                    .await
+                    .expect("racing submit");
+                tokio::task::yield_now().await;
+            }
+            inject.await.expect("injection task");
+            let rows = store
+                .eligible_inputs(session, engine.now_ms())
+                .await
+                .expect("eligible");
+            let instructions: Vec<usize> = rows
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row.payload.get("instructions").is_some())
+                .map(|(i, _)| i)
+                .collect();
+            assert!(
+                instructions.iter().all(|position| *position == 0),
+                "an instructions row is first in the drain's order, never behind a prompt: \
+                 {instructions:?} of {} rows",
+                rows.len()
+            );
+            injected_sessions += usize::from(!instructions.is_empty());
+        }
+        assert!(
+            injected_sessions > 0,
+            "the race must have let at least one injection through to mean anything"
         );
         store.close().await;
     }
