@@ -597,8 +597,11 @@ fn after_canonicalize(canonical: &Path) {
 fn after_canonicalize(_: &Path) {}
 
 #[cfg(test)]
+type AfterCanonicalizeFn = Box<dyn Fn(&Path)>;
+
+#[cfg(test)]
 thread_local! {
-    static AFTER_CANONICALIZE: std::cell::RefCell<Vec<Box<dyn Fn(&Path)>>> =
+    static AFTER_CANONICALIZE: std::cell::RefCell<Vec<AfterCanonicalizeFn>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -774,7 +777,8 @@ fn trailer(trailer: &Trailer<'_>, list_budget: usize) -> String {
             }
             let reasons: Vec<String> = hidden
                 .iter()
-                .filter_map(|(reason, n)| (*n > 0).then(|| format!("{reason}={n}")))
+                .filter(|&(_, n)| *n > 0)
+                .map(|(reason, n)| format!("{reason}={n}"))
                 .collect();
             if !reasons.is_empty() {
                 out.push_str(&format!(
