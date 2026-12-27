@@ -130,9 +130,12 @@ impl RemoteAgentTool {
                 description: "Start a long agent run on the execution endpoint and return \
                     immediately with a job_id; the answer still arrives later as an input \
                     message (kian async_result). Use this for anything that may outlive the \
-                    sync agent_run wait bound. While the job is pending or inflight, call \
-                    agent_status with wait_ms to follow its progress without busy-polling; \
-                    do not end the task before the job settles, and stop cancels the job row."
+                    sync agent_run wait bound, and set timeout_ms for long work. While the \
+                    job is pending or inflight, call agent_status with wait_ms to follow its \
+                    progress without busy-polling; if you end your turn instead, the worker \
+                    session parks awaiting the completion and resumes when it arrives. Do not \
+                    report the task complete before you have received and verified the job \
+                    result, and stop cancels the job row."
                     .into(),
                 parameters: json!({
                     "type": "object",
@@ -146,6 +149,12 @@ impl RemoteAgentTool {
                         "session_id": {
                             "type": "string",
                             "description": "resume handle from a previous run; omit to start a new session"
+                        },
+                        "timeout_ms": {
+                            "type": "integer",
+                            "description": "worker-side kill bound in milliseconds; set this for \
+                                long implementations. Omit to use the worker's agents.timeout_ms \
+                                default"
                         },
                         "priority": {
                             "type": "integer",

@@ -767,7 +767,21 @@ impl RemoteExecBackend {
         // wait from it.
         let exec_bound_ms = match &command {
             WorkerCommand::Exec(cmd) => cmd.timeout_ms,
-            WorkerCommand::Agent(cmd) => cmd.timeout_ms,
+            WorkerCommand::Agent(cmd) => {
+                if matches!(policy, WaitPolicy::Job) {
+                    // An async agent command without an explicit bound runs
+                    // under the worker's agents.timeout_ms default (30 min).
+                    // Do not derive the async observer's execution wait from
+                    // queue_timeout (60 s) or a long run is abandoned while
+                    // the worker is still executing it.
+                    Some(
+                        cmd.timeout_ms
+                            .unwrap_or(kian_core::agent::AGENT_TIMEOUT_DEFAULT_MS),
+                    )
+                } else {
+                    cmd.timeout_ms
+                }
+            }
             WorkerCommand::Fs(_) => None,
         };
         let route = self.core.route(endpoint_id);

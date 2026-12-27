@@ -334,6 +334,13 @@ No agent name, version, model, or declaration appears in a mounted schema or a p
 name is an argument value validated at call time, so a worker with six adapters and a worker with
 none present the same bytes to the model. Progress is telemetry attached to the job, never schema.
 
+An agent job started by `agent_start` outlives the worker's loop outcome: while a started job has
+not admitted its `async_result` input, a worker that settles or stops (other than an explicit
+terminal cancel) parks as `awaiting_input` instead of writing `thread/completed` and a parent
+report. The completion input admits to that non-terminal session and resumes it. The worker's
+`agent_start` timeout is also the server's execution-wait basis; when it is omitted, the async
+observer uses the agent default (30 minutes), never `queue_timeout`.
+
 ## 5. Catalog, discovery, and spawn authority
 
 The catalog is runtime data: the union of configured static ids and every id in the durable registry.
