@@ -99,7 +99,7 @@ suffix.
 | -32002 | session_busy | An ops action requires an idle session; a drain holds it. `release_worker` also answers it for a thread still holding any unconsumed input row, whether eligible or future-ineligible, or a live command row (the message says which) | ops |
 | -32003 | session_terminal | A NEW `submit`/`steer`/`queue`/deferred input row is refused because the session is terminal (completed/cancelled/rotated); an already-committed idempotent row is instead deduplicated. A new `memory_dream` range also uses this code. Archived stays `-32007` | control + ops |
 | -32004 | session_idle | `recovery_budget_reset` on a session whose recovery budget was never consumed | ops |
-| -32005 | memory_not_configured | `memory_dream` on a server without a `memory:` section — a closed refusal, never a silent no-op | ops |
+| -32005 | memory_not_configured | `memory_dream`/`memory_rotate` on a server without a `memory:` section, or `memory_rotate` without a configured `memory.session` — a closed refusal, never a silent no-op | ops |
 | -32006 | dream_range_too_large | `memory_dream` over a source range whose transcript exceeds `memory.dreamer.max_bytes_read` — refused, not truncated | ops |
 | -32007 | archived | The session's online range has been archived (READ-MODEL §7, P2b); use the archive package / `session import` | both RPC + SSE |
 | -32008 | worker_not_bound | `release_worker` for an unknown worker id, no live bound session, or a never-started reservation — nothing was closed | ops |
@@ -239,6 +239,7 @@ mounted outside the control-plane handler module and obeys the same iron rule.
 | `wake_now` | `{"session":"<uuid>"}` | `{"outcome":"started" \| "folded"}` |
 | `recovery_budget_reset` | `{"session":"<uuid>","reason":"<string>"?}` | `{"seq":<u64>,"epoch":<u64>,"ts":<u64>}` |
 | `mock_channel_send` | `{"channel":"<string>","topic":"<string>"?,"payload":<any>}` | `{"event_id":"<string>","channel":"<string>","topic":"<string>" \| null}` |
+| `memory_rotate` | `{}` | `{"session":<uuid>,"rotated":<bool>,"predecessor":<uuid> \| null}` |
 | `memory_dream` | `{"session":"<uuid>","source":"<uuid>","from_seq":<u64>,"to_seq":<u64>}` | `{"session":<uuid>,"source":<uuid>,"from_seq":<u64>,"to_seq":<u64>,"deduplicated":<bool>,"bytes_read":<u64>,"prompt_bytes":<u64>}` |
 | `release_worker` | `{"worker":"<string>","reason":"<string>"?}` | `{"worker":"<string>","outcome":"released" \| "already_released","session":"<uuid>","thread_id":"<uuid>","seq":<u64>}` |
 
@@ -253,8 +254,20 @@ mounted outside the control-plane handler module and obeys the same iron rule.
 - `mock_channel_send` requires the super-agent assembly and a configured mock channel; an unknown
   channel is `-32000` with the configured channel list in the message. The injected `event_id` is
   the subscription admit's idempotency key, so re-injecting the same id never double-admits.
+- `memory_rotate` (MEMORY-MODEL §5.1, ADR-136) opens the active memory-session head.
+  It requires a `memory:` section and a configured `memory.session` chain anchor
+  (`-32005` otherwise; an unknown anchor is `-32001`). It walks the deterministic
+  successor chain from that anchor to its tail and returns the active head: a
+  non-terminal tail is returned unchanged (`rotated:false`); a terminal tail gets
+  one deterministic successor created with its additive `session/created.memory`
+  marker (`rotated:true`, `predecessor` = the tail). Retries and concurrent callers
+  converge on the same successor; the new session starts empty and is not
+  awakened. The result's `predecessor` is the returned head's previous chain segment,
+  or `null` for the anchor. `memory_dream` never rotates implicitly: its terminal-target refusal
+  stays `-32003`.
 - `memory_dream` (MEMORY-MODEL Phase 1) requires a `memory:` section (`-32005` otherwise).
-  `session` is the operator-created memory session (`kian memory create`); `source` names the
+  `session` is a non-terminal memory session (a configured chain head or the
+  `memory_rotate` result); `source` names the
   session whose half-open range `[from_seq, to_seq)` is consolidated. The range must satisfy
   `1 <= from_seq < to_seq <=` the source head (the source's last event seq + 1, read from the
   rebuilt stream; anything else is `-32602` — refused at admission, never a silent truncation).
@@ -270,10 +283,16 @@ mounted outside the control-plane handler module and obeys the same iron rule.
   Repeating the same range is a no-op: `deduplicated: true` — while the row is still pending via
   the inbox idempotency key, and after its `input/admitted` landed via the stream itself (the
   trusted `dream` marker carries source + range), including on a session that has since settled.
+  With the memory-session chain (MEMORY-MODEL §5.1, ADR-136), a target that is a member of
+  the configured chain has the check cover every segment reachable from the configured
+  `memory.session` anchor, so a range already consolidated in an earlier segment stays a
+  no-op on a rotated head; a target outside the chain keeps per-session idempotency. A chain
+  that cannot be walked refuses the request instead of skipping the chain-wide scan.
   Dreamer routing and note provenance read the marker only: a plain `submit` whose text mimics
   the `[kian-dream: …]` prompt header is ordinary content and never routes onto the dreamer. A
   terminal memory session refuses a NEW range (`-32003`); a dream settles its memory session
-  (notes land, then the end write), so a new range goes on a fresh memory session. An unknown
+  (notes land, then the end write), so a new range goes on a rotated head obtained from
+  `memory_rotate`. An unknown
   `session` is `-32001`; an unknown or empty `source` range is `-32001` / `-32602`.
 - `release_worker` (ADR-035) closes the live thread bound to one worker id and thereby frees the
   1:1 slot. The server resolves the binding from the committed streams (the caller never supplies a

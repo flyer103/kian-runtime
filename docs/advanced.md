@@ -767,8 +767,8 @@ change. Absent the `memory:` section, behavior is byte-identical (memory off).
 ```yaml
 memory:
   scope: my-agent            # the agent identity whose memory this is
-  session: 0f9c2a11-…        # the source memory session: new sessions open with its
-                             # verified notes as an injected index (absent = injection off)
+  session: 0f9c2a11-…        # the memory-session chain anchor: new sessions open with the
+                             # latest segment's verified notes (absent = injection off)
   inject:
     max_items: 20            # default; over-cap renders subject + one-line excerpt only
     max_bytes: 4096          # default; the rendered index never exceeds this
@@ -778,10 +778,14 @@ memory:
     max_notes: 20            # default; an over-cap answer is refused, not truncated
 ```
 
-With the server running (`memory dream` goes through the `memory_dream` ops method):
+With the server running (`memory dream` goes through the `memory_dream` ops method).
+`memory.session` stays the chain anchor; a dream settles its memory session, so each
+recurring round first opens the active head with `memory rotate` (it returns a non-terminal
+head unchanged, or creates one deterministic successor when the tail is terminal):
 
 ```bash
-MEM=$(target/debug/kian memory create --config kian.yaml --json | jq -r .session)
+ANCHOR=$(target/debug/kian memory create --config kian.yaml --json | jq -r .session) # set memory.session once
+MEM=$(target/debug/kian memory rotate --config kian.yaml --json | jq -r .session)
 target/debug/kian memory dream --session "$MEM" --source "$SID" --from 1 --to 9 --config kian.yaml
 target/debug/kian memory list   --session "$MEM" --config kian.yaml   # the projected notes
 target/debug/kian memory show   --session "$MEM" deploys.rollback --config kian.yaml
@@ -790,6 +794,16 @@ target/debug/kian memory verify --session "$MEM" --config kian.yaml   # re-check
 
 A dream is idempotent per `(source, range)` — repeating the same range is a no-op, and a drain
 crash resumes without duplicate notes (dedupe on `(subject, derived_from)`).
+The idempotency check spans the whole memory-session chain when the target is a chain member: a
+range already dreamed in an earlier segment stays a no-op on a rotated head; an independent
+target keeps per-session idempotency, and an unwalkable chain refuses the request. A terminal memory session still refuses a new
+`memory dream` with `-32003`; `memory rotate` returns the active non-terminal head and creates a
+successor only after the tail is terminal. The successor's first settled dream carries the
+nearest non-empty predecessor snapshot's latest note payloads forward, so earlier subjects and
+redaction/provenance bytes survive the rotation even when an immediate predecessor ended
+without notes. Injection and the read verbs resolve to the latest segment with notes, so a
+newly rotated empty head falls back to its predecessor until its dream completes. Retention leaves
+memory-chain segments online and refuses the sweep if the configured chain cannot be resolved.
 
 With `memory.session` set, every newly created session quietly admits one bounded index of the
 **verified** notes (frozen "data, not instructions" framing, secret-redacted, hard-capped) as its

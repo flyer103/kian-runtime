@@ -29,6 +29,7 @@
 //! picks up at verify. Nothing is ever deleted before a verified
 //! package exists.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use kian_core::events::{Event, SCHEMA_VERSION};
@@ -411,10 +412,35 @@ pub async fn run_archive_run(
         .archive_candidates()
         .await
         .map_err(|e| format!("retention scan: {e}"))?;
+    let memory_chain: HashSet<SessionId> = match config
+        .memory
+        .as_ref()
+        .and_then(|memory| memory.session.as_deref())
+    {
+        Some(raw) => {
+            let anchor = uuid::Uuid::parse_str(raw)
+                .map(SessionId)
+                .map_err(|e| format!("memory.session is not a uuid: {e}"))?;
+            let scope = config.memory.as_ref().map(|memory| memory.scope.clone());
+            crate::memory::memory_chain(&store, anchor, scope.as_deref())
+                .await
+                .map_err(|error| format!("memory chain read: {error}"))?
+                .into_iter()
+                .collect()
+        }
+        None => HashSet::new(),
+    };
     let mut archived = Vec::new();
     let mut skipped = Vec::new();
     let mut failed = Vec::new();
     for c in &candidates {
+        if memory_chain.contains(&c.session) {
+            skipped.push(json!({
+                "session": c.session.0.to_string(),
+                "reason": "memory chain segment",
+            }));
+            continue;
+        }
         if !eligible(
             c,
             config.retention.min_age_ms,

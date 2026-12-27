@@ -100,6 +100,11 @@ pub trait OpsPlane: Send + Sync {
         to_seq: u64,
     ) -> BoxFuture<'_, Result<DreamAdmitReceipt, OpsError>>;
 
+    /// Opens the active memory-session head (ADR-136): returns the current
+    /// non-terminal tail, or creates one deterministic successor when the
+    /// tail is terminal.
+    fn memory_rotate(&self) -> BoxFuture<'_, Result<MemoryRotateReceipt, OpsError>>;
+
     /// Closes the live thread bound to one worker id and frees its 1:1
     /// slot (ADR-035). Refused while the thread is running, not ended,
     /// holding eligible input, or owing a live command row.
@@ -165,6 +170,17 @@ pub struct DreamAdmitReceipt {
     pub prompt_bytes: u64,
 }
 
+/// Receipt of opening the active memory-session head (ADR-136).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryRotateReceipt {
+    /// The active writable head.
+    pub session: SessionId,
+    /// True when this call created a fresh successor.
+    pub rotated: bool,
+    /// The previous chain segment, or `None` for a root anchor.
+    pub predecessor: Option<SessionId>,
+}
+
 /// Operational-plane failures.
 #[derive(Debug, thiserror::Error)]
 pub enum OpsError {
@@ -179,7 +195,7 @@ pub enum OpsError {
     )]
     SessionIdle { session: SessionId },
     #[error(
-        "memory is not configured (no `memory:` section in kian.yaml) — memory_dream is refused"
+        "memory is not configured (no `memory:` section or no `memory.session` anchor in kian.yaml) — the memory ops method is refused"
     )]
     MemoryNotConfigured,
     #[error("unknown source session {source_session:?}")]
@@ -319,7 +335,8 @@ fn ops_err(e: OpsError) -> (i64, String) {
         ),
         OpsError::MemoryNotConfigured => (
             CODE_MEMORY_NOT_CONFIGURED,
-            "memory is not configured (no `memory:` section in kian.yaml)".into(),
+            "memory is not configured (no `memory:` section or no `memory.session` anchor in kian.yaml)"
+                .into(),
         ),
         OpsError::UnknownSource { source_session } => (
             CODE_UNKNOWN_SESSION,
@@ -430,6 +447,14 @@ async fn dispatch(state: &AppState, method: &str, params: &Value) -> Result<Valu
                 "event_id": receipt.event_id,
                 "channel": receipt.channel,
                 "topic": receipt.topic,
+            }))
+        }
+        "memory_rotate" => {
+            let receipt = state.plane.memory_rotate().await.map_err(ops_err)?;
+            Ok(json!({
+                "session": receipt.session.0,
+                "rotated": receipt.rotated,
+                "predecessor": receipt.predecessor.map(|session| session.0),
             }))
         }
         "memory_dream" => {
@@ -683,6 +708,22 @@ mod tests {
         assert_eq!(code, -32602);
     }
 
+    #[tokio::test]
+    async fn ops_dispatch_rotates_memory_through_the_trait() {
+        let plane = Arc::new(FakePlane::default());
+        let state = AppState {
+            plane: plane.clone(),
+        };
+
+        let out = dispatch(&state, "memory_rotate", &json!({}))
+            .await
+            .expect("rotate dispatch");
+        assert_eq!(out["session"], "00000000-0000-0000-0000-000000000029");
+        assert_eq!(out["rotated"], true);
+        assert_eq!(out["predecessor"], "00000000-0000-0000-0000-000000000028");
+        assert_eq!(*plane.rotate_calls.lock().unwrap(), 1);
+    }
+
     /// `release_worker` dispatches through the trait and reports the
     /// receipt; a malformed/empty worker id never reaches the plane.
     #[tokio::test]
@@ -800,6 +841,7 @@ mod tests {
         pub reset_calls: Mutex<Vec<(SessionId, Option<String>)>>,
         pub mock_sends: Mutex<Vec<(String, Option<String>, serde_json::Value)>>,
         pub dream_calls: Mutex<Vec<(SessionId, SessionId, u64, u64)>>,
+        pub rotate_calls: Mutex<u64>,
         pub release_calls: Mutex<Vec<(String, Option<String>)>>,
     }
 
@@ -883,6 +925,19 @@ mod tests {
                     deduplicated: false,
                     bytes_read: 42,
                     prompt_bytes: 128,
+                })
+            })
+        }
+
+        fn memory_rotate(
+            &self,
+        ) -> BoxFuture<'static, Result<super::MemoryRotateReceipt, OpsError>> {
+            *self.rotate_calls.lock().unwrap() += 1;
+            Box::pin(async {
+                Ok(super::MemoryRotateReceipt {
+                    session: SessionId(uuid::Uuid::from_u128(41)),
+                    rotated: true,
+                    predecessor: Some(SessionId(uuid::Uuid::from_u128(40))),
                 })
             })
         }

@@ -610,6 +610,23 @@ O(memory-session history); the `memory.inject` caps bound the rendered bytes, no
 (a recorded bound, not a perf claim). Serving the fold from a snapshot/projection remains P3b
 work (READ-MODEL). Normative contract: [MEMORY-MODEL.md](MEMORY-MODEL.md) §6.
 
+**Memory session rotation (MEMORY-MODEL §5.1, ADR-136, landed):** a completed dream
+settles its memory session, so `memory.session` is the anchor of a deterministic
+successor chain rather than the only writable stream. `memory_rotate` walks the chain
+and returns its active head, creating one deterministic successor through
+`Engine::create_session_with` when the tail is terminal; the new `session/created`
+carries the additive `memory:{scope,predecessor}` marker (EVENT-MODEL §3). The
+assembly injects a narrow predecessor-payload port into `DreamDriver` (the bundle
+keeps its existing dependency waist): on the successor's first `Settled`, the
+driver copies the nearest non-empty predecessor snapshot's effective `memory/note`
+payloads forward inside the fenced drain before appending new drafts, with
+`(subject, derived_from)` dedupe for crash
+resume. Injection and `kian memory list|show|search|map|verify` resolve the chain
+from their session to the latest non-empty segment and read that one segment with
+the existing `scan_kind` + fold + renderer, leaving per-event seq/event ids and the
+injection provenance marker unchanged. Rotation is dormant until `memory_rotate`
+is called; legacy single-session streams are unchanged.
+
 **Serving-form acceleration (READ-MODEL, landed)**: projection reads, event streams and the
 model context MAY be served from versioned caches, snapshots and materialized views. They are
 disposable, verified against the stream, and never an alternative truth; `compact` remains the

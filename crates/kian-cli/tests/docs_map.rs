@@ -374,8 +374,8 @@ fn api_contract_method_catalog_matches_dispatch() {
 
     assert_eq!(
         coded.len(),
-        15,
-        "expected 15 JSON-RPC methods (10 control + 5 ops), got {coded:?}"
+        16,
+        "expected 16 JSON-RPC methods (10 control + 6 ops), got {coded:?}"
     );
     assert_eq!(
         documented,
