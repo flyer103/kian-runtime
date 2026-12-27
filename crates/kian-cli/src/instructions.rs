@@ -75,10 +75,16 @@ pub const MAX_READ_BYTES: u64 = MAX_CAP_BYTES;
 /// carries before saying how many more remain; the exact totals ride in the
 /// marker's `counts`.
 pub const MARKER_LIST_MAX: usize = 16;
-/// The most entries one render injects. A candidate reached past the
-/// ceiling is still stat-ed but never canonicalized or read: a real regular
-/// file is skipped as `entry_ceiling`, and an absent or non-file candidate
-/// is not recorded — the trailer never names a path that is not there.
+/// The most entries one render injects, and the most candidates one
+/// discovery reaches: a candidate past the ceiling is still stat-ed but
+/// never canonicalized, opened or read — a real regular file is skipped as
+/// `entry_ceiling`, and an absent or non-file candidate is not recorded
+/// (the trailer never names a path that is not there). The ceiling counts
+/// the candidates reached, not the entries injected: a candidate confirmed
+/// a regular file is one of them whatever becomes of it — injected, or
+/// skipped as unreadable, non-UTF-8, too large, empty, a duplicate,
+/// shadowed or refused at the open — so no tree has more than this many
+/// files opened or read, however many of its candidates fail.
 pub const MAX_ENTRIES: usize = 64;
 /// The most skill candidates one discovery retains across every skills
 /// directory, and so the most any one directory contributes: the byte-order
@@ -92,11 +98,17 @@ pub const MAX_SKILL_CANDIDATES: usize = 1024;
 /// listed at all — one that exists is one `entry_ceiling` skip naming it. A
 /// directory the budget cuts before its end contributes no candidate (every
 /// child read from it is a dropped name) and is one `entry_ceiling` skip
-/// naming it; the children never read are in no count.
+/// naming it; the children never read are in no count. Once the budget's
+/// last allowed child is read the directory's end is probed once more — a
+/// probe in no count — so a directory of exactly the remaining budget is
+/// complete, not cut.
 pub const MAX_SKILL_SCAN: usize = 4 * MAX_SKILL_CANDIDATES;
 /// The most bytes one attributed path carries in the render and in the
-/// marker; a longer path is cut on a character boundary and suffixed `…`.
+/// marker, the [`ELLIPSIS`] included: a longer path is cut on a character
+/// boundary and suffixed, and never exceeds the constant.
 pub const MAX_PATH_BYTES: usize = 512;
+/// The suffix of a cut path: three bytes in UTF-8, charged to the path.
+const ELLIPSIS: &str = "…";
 /// The most bytes the framing (header, tag pairs, inline cut markers, trailer
 /// and end line) adds to one render, enforced on the rendered bytes. Content
 /// stays governed by the caps.
@@ -413,10 +425,11 @@ pub fn discovery_dirs(root: &Path, user_dir: Option<&Path>) -> Vec<PathBuf> {
 /// bytes read come from the handle opened on that canonical target once its
 /// own real path was proved to lie inside the directory. Every skills
 /// directory shares one scan budget ([`MAX_SKILL_SCAN`] children read in
-/// total) and one candidate budget ([`MAX_SKILL_CANDIDATES`]). Past
-/// [`MAX_ENTRIES`] every further candidate is still stat-ed but never
-/// canonicalized or read, and only a real regular file is recorded as
-/// `entry_ceiling`.
+/// total) and one candidate budget ([`MAX_SKILL_CANDIDATES`]). The entry
+/// ceiling ([`MAX_ENTRIES`]) counts the candidates reached, not the entries
+/// injected: past it every further candidate is still stat-ed but never
+/// canonicalized, opened or read, and only a real regular file is recorded
+/// as `entry_ceiling`.
 pub fn discover(plan: &InstructionsPlan) -> Option<Discovered> {
     let root = plan.root.as_ref()?;
     let user_dir = plan.user_dir.as_deref();
@@ -433,6 +446,7 @@ pub fn discover(plan: &InstructionsPlan) -> Option<Discovered> {
         skill_names: HashMap::new(),
         skill_scan: MAX_SKILL_SCAN,
         skill_budget: MAX_SKILL_CANDIDATES,
+        reached: 0,
     };
     for dir in &dirs {
         let is_user = Some(dir.as_path()) == user_dir;
@@ -470,6 +484,10 @@ struct Collector<'a> {
     /// The candidates every skills directory of this discovery may still
     /// retain.
     skill_budget: usize,
+    /// The candidates reached so far: every one confirmed a regular file on
+    /// its canonical target, whatever became of it. At [`MAX_ENTRIES`] the
+    /// next candidate is only stat-ed.
+    reached: usize,
 }
 
 /// Strict containment: a canonical target lies inside the canonicalized
@@ -515,15 +533,20 @@ impl Collector<'_> {
     /// itself has passed [`prove_contained`] as a directory inside `dir`; a
     /// swap that lands the handle elsewhere is `escapes_root` and no child is
     /// used, whatever the path says now. The listing runs to the directory's
-    /// end or until the shared scan
-    /// budget ([`MAX_SKILL_SCAN`]) is spent; a directory the budget cuts
-    /// before its end contributes no candidate — every child read from it is
-    /// a dropped name — and so does one whose listing fails to read: a
-    /// `readdir` error is a skip naming the directory, never a clean end. A
-    /// fully scanned directory contributes its
-    /// byte-order-smallest names within the remaining candidate budget
-    /// ([`MAX_SKILL_CANDIDATES`]); a cut is one `entry_ceiling` skip naming
-    /// the directory, every dropped name counted.
+    /// end or until the shared scan budget ([`MAX_SKILL_SCAN`]) is spent —
+    /// and once the budget's last allowed child is read, the end is probed
+    /// once more, so a directory of exactly the remaining budget is complete,
+    /// not cut. A directory the budget cuts before its end contributes no
+    /// candidate — every child read from it is a dropped name — and so does
+    /// one whose listing fails to read: a `readdir` error is one skip naming
+    /// the directory under the error's reason, the directory and every child
+    /// read from it counted, never a clean end. A fully scanned directory
+    /// contributes its byte-order-smallest names within the remaining
+    /// candidate budget ([`MAX_SKILL_CANDIDATES`]); a cut is one
+    /// `entry_ceiling` skip naming the directory, every dropped name counted.
+    /// A retained name that is not UTF-8 is no candidate — a skill's name is
+    /// its directory name — and is one `not_utf8` skip naming the directory,
+    /// spending no candidate budget.
     fn skills(&mut self, dir: &Path, skills_dir: &Path) {
         let canonical = match std::fs::canonicalize(skills_dir) {
             Ok(canonical) => canonical,
@@ -589,25 +612,33 @@ impl Collector<'_> {
                 dropped += 1;
             }
         }
+        if !complete && read_error.is_none() {
+            match children.next() {
+                Ok(None) => complete = true,
+                Ok(Some(_)) => {}
+                Err(e) => read_error = Some(e),
+            }
+        }
         self.skill_scan -= read;
         if let Some(e) = read_error {
-            self.skip(skills_dir, SkipReason::of(&e));
+            self.skip_many(skills_dir, SkipReason::of(&e), 1 + dropped + names.len());
             return;
         }
         if !complete {
             self.skip_many(skills_dir, SkipReason::EntryCeiling, dropped + names.len());
             return;
         }
+        let mut kept = 0usize;
         for name in &names {
-            let Some(name) = name.to_str() else { continue };
-            self.file(
-                dir,
-                &canonical.join(name).join(SKILL_FILE),
-                EntryKind::Skill,
-                Some(name),
-            );
+            let path = canonical.join(name);
+            let Some(name) = name.to_str() else {
+                self.skip(&path, SkipReason::NotUtf8);
+                continue;
+            };
+            self.file(dir, &path.join(SKILL_FILE), EntryKind::Skill, Some(name));
+            kept += 1;
         }
-        self.skill_budget -= names.len();
+        self.skill_budget -= kept;
         if dropped > 0 {
             self.skip_many(skills_dir, SkipReason::EntryCeiling, dropped);
         }
@@ -618,13 +649,15 @@ impl Collector<'_> {
     /// the bytes come from the handle opened on that canonical target — never
     /// from the candidate path, never from a path reopened after validation;
     /// a path that does not exist or is not a regular file is not an entry at
-    /// all. Past the entry ceiling a candidate is still stat-ed but never
-    /// canonicalized or read: a real regular file is `entry_ceiling`, an
-    /// absent one is not recorded. The first file reached under a canonical
+    /// all and reaches nothing. A candidate confirmed a regular file counts
+    /// as reached whatever becomes of it, and past the entry ceiling
+    /// ([`MAX_ENTRIES`] reached) a candidate is still stat-ed but never
+    /// canonicalized, opened or read: a real regular file is `entry_ceiling`,
+    /// an absent one is not recorded. The first file reached under a canonical
     /// path is injected once (a repeat is `duplicate`); the first skill
     /// reached under a name wins and a later one is `shadowed`.
     fn file(&mut self, dir: &Path, candidate: &Path, kind: EntryKind, name: Option<&str>) {
-        if self.entries.len() >= MAX_ENTRIES {
+        if self.reached >= MAX_ENTRIES {
             match std::fs::metadata(candidate) {
                 Ok(meta) if meta.is_file() => self.skip(candidate, SkipReason::EntryCeiling),
                 Ok(_) => {}
@@ -654,6 +687,7 @@ impl Collector<'_> {
                 return;
             }
         }
+        self.reached += 1;
         after_canonicalize(&canonical);
         let mut file = match open_contained(&canonical, dir, Handle::File) {
             Ok(file) => file,
@@ -1013,12 +1047,16 @@ fn cut_to(text: &str, budget: u64) -> &str {
 }
 
 /// The display form of a path: lossy, and when longer than
-/// [`MAX_PATH_BYTES`] cut on a character boundary and suffixed `…`. Every
-/// path the render and the marker show goes through here, so the two agree.
+/// [`MAX_PATH_BYTES`] cut on a character boundary and suffixed `…` within the
+/// constant. Every path the render and the marker show goes through here, so
+/// the two agree.
 fn shown(path: &Path) -> String {
     let text = path.to_string_lossy();
     if text.len() > MAX_PATH_BYTES {
-        format!("{}…", cut_to(&text, MAX_PATH_BYTES as u64))
+        format!(
+            "{}{ELLIPSIS}",
+            cut_to(&text, (MAX_PATH_BYTES - ELLIPSIS.len()) as u64)
+        )
     } else {
         text.into_owned()
     }
@@ -2217,9 +2255,10 @@ mod tests {
     }
 
     /// A path over `MAX_PATH_BYTES` is cut on a character boundary and
-    /// suffixed `…`, staying within `MAX_PATH_BYTES + 3` bytes whether the
-    /// cut lands exactly on a boundary or has to back off; a short path is
-    /// shown as is, and the attribute and the marker use the same form.
+    /// suffixed `…`, staying within `MAX_PATH_BYTES` bytes — the suffix
+    /// included — whether the cut lands exactly on a boundary or has to back
+    /// off; a short path is shown as is, and the attribute and the marker use
+    /// the same form.
     #[test]
     fn shown_cuts_a_long_path_and_marks_it() {
         let short = Path::new("/srv/app/AGENTS.md");
@@ -2228,15 +2267,15 @@ mod tests {
 
         let exact = PathBuf::from(format!("{}/AGENTS.md", "é".repeat(MAX_PATH_BYTES / 2)));
         let text = shown(&exact);
-        assert_eq!(text.len(), MAX_PATH_BYTES + 3);
-        assert!(text.ends_with('…'));
-        assert!(text.is_char_boundary(MAX_PATH_BYTES));
+        assert_eq!(text.len(), MAX_PATH_BYTES - 1);
+        assert!(text.ends_with(ELLIPSIS));
+        assert!(text.is_char_boundary(text.len() - ELLIPSIS.len()));
         assert_eq!(attr(&exact), serde_json::to_string(&text).unwrap());
 
         let backed_off = PathBuf::from(format!("/{}", "é".repeat(MAX_PATH_BYTES / 2)));
         let text = shown(&backed_off);
-        assert_eq!(text.len(), MAX_PATH_BYTES + 3 - 1);
-        assert!(text.ends_with('…') && text.is_char_boundary(text.len() - 3));
+        assert_eq!(text.len(), MAX_PATH_BYTES);
+        assert!(text.ends_with(ELLIPSIS) && text.is_char_boundary(MAX_PATH_BYTES - ELLIPSIS.len()));
     }
 
     /// Every file passes the memory redactor; the report rides the marker
@@ -3001,11 +3040,13 @@ mod tests {
     }
 
     /// A ceiling cut renders `truncated` whatever the caps did, and the
-    /// trailer names its reason from the exact per-reason counts: here
-    /// sixteen unreadable skills fill the capped list, so the entry-ceiling
-    /// skips behind them are not named as lines — the remainder line still
-    /// says `entry_ceiling`. Without a ceiling cut other skips leave
-    /// `truncated` false.
+    /// trailer names its reason from the exact per-reason counts. The sixteen
+    /// unreadable skills are reached — opened and read — so they spend that
+    /// much of the entry ceiling: the entries stop `MARKER_LIST_MAX` short of
+    /// `MAX_ENTRIES` and the ceiling names the rest. The unreadable skips
+    /// fill the capped list, so the entry-ceiling skips behind them are not
+    /// named as lines — the remainder line still says `entry_ceiling`.
+    /// Without a ceiling cut other skips leave `truncated` false.
     #[test]
     fn an_entry_ceiling_cut_renders_truncated_and_names_its_reason() {
         let root = tree("ceiling-truncated");
@@ -3019,7 +3060,7 @@ mod tests {
             skills(&root, ".agents", &format!("s{i:03}"), "x");
         }
         let found = discover(&plan(Some(&root), None, Caps::default())).unwrap();
-        assert_eq!(found.entries.len(), MAX_ENTRIES);
+        assert_eq!(found.entries.len(), MAX_ENTRIES - MARKER_LIST_MAX);
         assert_eq!(found.skipped.len(), MARKER_LIST_MAX);
         assert!(
             found
@@ -3033,7 +3074,7 @@ mod tests {
             found.skipped_by_reason,
             [
                 (SkipReason::NotUtf8, MARKER_LIST_MAX),
-                (SkipReason::EntryCeiling, 7),
+                (SkipReason::EntryCeiling, MARKER_LIST_MAX + 7),
             ]
             .into_iter()
             .collect()
@@ -3051,9 +3092,11 @@ mod tests {
             rendered.text
         );
         assert!(
-            rendered.text.contains(
-                "skipped: ... 7 more not listed\nskipped not listed by reason: entry_ceiling=7\n"
-            ),
+            rendered.text.contains(&format!(
+                "skipped: ... {} more not listed\nskipped not listed by reason: entry_ceiling={}\n",
+                MARKER_LIST_MAX + 7,
+                MARKER_LIST_MAX + 7
+            )),
             "{}",
             rendered.text
         );
@@ -3417,9 +3460,10 @@ mod tests {
             let name =
                 |prefix: &str, i: usize| format!("{prefix}{i:03}-{}", "n".repeat(name_len - 5));
             // The root's `.agents/skills` and `.pi/skills`: the latter
-            // shadows the former. The ancestor directory (its own discovery
-            // directory, reached next) fills the entry ceiling and overruns
-            // it.
+            // shadows the former, and its sixteen are reached — opened — so
+            // they spend the rest of the entry ceiling. The ancestor
+            // directory (its own discovery directory, reached next) overruns
+            // the ceiling: every one of its skills is `entry_ceiling`.
             for i in 0..(MAX_ENTRIES - MARKER_LIST_MAX) {
                 skills(&root, ".agents", &name("s", i), "x");
             }
@@ -3433,13 +3477,13 @@ mod tests {
             let found = discover(&plan(Some(&root), None, caps)).unwrap();
             assert_eq!(
                 found.entries.len(),
-                MAX_ENTRIES,
+                MAX_ENTRIES - MARKER_LIST_MAX,
                 "shape {second}/{name_len}"
             );
             assert_eq!(found.shadowed_total, MARKER_LIST_MAX);
             assert_eq!(
                 found.skipped_by_reason,
-                [(SkipReason::EntryCeiling, MARKER_LIST_MAX)]
+                [(SkipReason::EntryCeiling, 2 * MARKER_LIST_MAX)]
                     .into_iter()
                     .collect(),
                 "shape {second}/{name_len}"

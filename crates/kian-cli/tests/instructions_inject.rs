@@ -662,3 +662,278 @@ async fn an_escaping_skills_directory_is_skipped_and_a_fifo_never_blocks_creatio
         json!([{"path": escaping.to_string_lossy(), "reason": "escapes_root"}])
     );
 }
+
+// ---------------------------------------------------------------------------
+// Discovery budgets (ADR-137 D2): the walk the server runs, driven directly.
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+use kian_cli::instructions::{
+    Discovered, EntryKind, MARKER_LIST_MAX, MAX_ENTRIES, MAX_READ_BYTES, MAX_SKILL_CANDIDATES,
+    MAX_SKILL_SCAN, SkipReason, Skipped,
+};
+#[cfg(unix)]
+use std::collections::BTreeMap;
+
+/// The discovery over a canonical root, with the default caps and the
+/// pattern-only redactor — the walk the server runs, without the server.
+#[cfg(unix)]
+fn discover(root: &Path) -> Discovered {
+    kian_cli::instructions::discover(&kian_cli::instructions::InstructionsPlan::new(
+        Some(std::fs::canonicalize(root).unwrap()),
+        None,
+        kian_cli::instructions::Caps::default(),
+        kian_core::secrets::SecretRedactor::patterns_only(),
+    ))
+    .unwrap()
+}
+
+/// An empty project root under a repository boundary: the walk reads the
+/// root's `AGENTS.md` and its two skills directories (absent until the test
+/// writes them) and stops at the `.git` directory. Returns the canonical
+/// root.
+#[cfg(unix)]
+fn empty_project(base: &Path) -> PathBuf {
+    let root = base.join("repo/app");
+    std::fs::create_dir_all(root.join(".agents/skills")).unwrap();
+    std::fs::create_dir_all(base.join("repo/.git")).unwrap();
+    std::fs::canonicalize(&root).unwrap()
+}
+
+/// Writes `<name>/SKILL.md` under the root's `.agents/skills` (or
+/// `.pi/skills`), creating the skill directory.
+#[cfg(unix)]
+fn write_skill(root: &Path, pi: bool, name: &str, bytes: &[u8]) {
+    let dir = if pi { ".pi" } else { ".agents" };
+    let path = root.join(dir).join("skills").join(name).join("SKILL.md");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, bytes).unwrap();
+}
+
+/// The names of the injected skills, in discovery order.
+#[cfg(unix)]
+fn skill_names(found: &Discovered) -> Vec<String> {
+    found
+        .entries
+        .iter()
+        .filter(|e| e.kind == EntryKind::Skill)
+        .map(|e| e.name.clone().expect("a skill has a name"))
+        .collect()
+}
+
+#[cfg(unix)]
+fn reasons(pairs: &[(SkipReason, usize)]) -> BTreeMap<SkipReason, usize> {
+    pairs.iter().copied().collect()
+}
+
+/// The entry ceiling counts the candidates the walk reaches, not the entries
+/// it injects: a candidate confirmed a regular file spends the ceiling
+/// whatever becomes of it. Three skills that fail on read — not UTF-8, over
+/// the whole-read bound, empty — come first in byte order, so only
+/// `MAX_ENTRIES - 3` of the seventy real ones are injected and the other
+/// nine are `entry_ceiling` — named, never opened. A tree of failing
+/// candidates cannot have more than `MAX_ENTRIES` files read.
+#[cfg(unix)]
+#[test]
+fn the_entry_ceiling_counts_candidates_reached_not_entries_injected() {
+    let dir = common::temp_dir("instructions-ceiling-reached");
+    let root = empty_project(&dir);
+    write_skill(&root, false, "a00", &[0xff]);
+    let huge = vec![b'x'; MAX_READ_BYTES as usize + 1];
+    write_skill(&root, false, "a01", &huge);
+    write_skill(&root, false, "a02", b"");
+    let real = 70;
+    for i in 0..real {
+        write_skill(
+            &root,
+            false,
+            &format!("s{i:03}"),
+            format!("s{i:03}").as_bytes(),
+        );
+    }
+    let found = discover(&root);
+    let injected: Vec<String> = (0..MAX_ENTRIES - 3).map(|i| format!("s{i:03}")).collect();
+    assert_eq!(
+        skill_names(&found),
+        injected,
+        "the three failures spend the ceiling"
+    );
+    let ceiling = real - (MAX_ENTRIES - 3);
+    assert_eq!(
+        found.skipped_by_reason,
+        reasons(&[
+            (SkipReason::NotUtf8, 1),
+            (SkipReason::TooLarge, 1),
+            (SkipReason::Empty, 1),
+            (SkipReason::EntryCeiling, ceiling),
+        ])
+    );
+    assert_eq!(
+        found.skipped_total,
+        found.skipped_by_reason.values().sum::<usize>(),
+        "the total is the sum of the reasons"
+    );
+    let named: Vec<String> = found
+        .skipped
+        .iter()
+        .filter(|s| s.reason == SkipReason::EntryCeiling)
+        .map(|s| {
+            s.path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    let next: Vec<String> = (MAX_ENTRIES - 3..real)
+        .map(|i| format!("s{i:03}"))
+        .collect();
+    assert_eq!(
+        named, next,
+        "the ceiling names exactly the real files past it, in byte order"
+    );
+    let rendered =
+        kian_cli::instructions::render(&found, kian_cli::instructions::Caps::default()).unwrap();
+    assert!(rendered.truncated);
+    assert_eq!(rendered.marker["counts"]["skipped"], json!(3 + ceiling));
+}
+
+/// A skills directory of exactly `MAX_SKILL_SCAN` children is complete, not
+/// cut: the budget's last allowed child is followed by one probe of the
+/// directory's end. The byte-order-smallest `MAX_SKILL_CANDIDATES` are
+/// retained, the first `MAX_ENTRIES` are injected, the rest of the retained
+/// names and every dropped name are `entry_ceiling` — and no skip names the
+/// directory as a whole-directory cut that discarded everything.
+#[cfg(unix)]
+#[test]
+fn a_skills_directory_of_exactly_the_scan_budget_is_complete() {
+    let dir = common::temp_dir("instructions-scan-exact");
+    let root = empty_project(&dir);
+    let skills_dir = root.join(".agents/skills");
+    for i in 0..MAX_SKILL_SCAN {
+        let path = skills_dir.join(format!("s{i:05}")).join("SKILL.md");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "x").unwrap();
+    }
+    let found = discover(&root);
+    let first: Vec<String> = (0..MAX_ENTRIES).map(|i| format!("s{i:05}")).collect();
+    assert_eq!(
+        skill_names(&found),
+        first,
+        "the directory is complete, not cut"
+    );
+    let dropped = MAX_SKILL_SCAN - MAX_SKILL_CANDIDATES;
+    assert_eq!(
+        found.skipped_by_reason,
+        reasons(&[(
+            SkipReason::EntryCeiling,
+            dropped + MAX_SKILL_CANDIDATES - MAX_ENTRIES,
+        )])
+    );
+    assert_eq!(
+        found.skipped_total,
+        found.skipped_by_reason.values().sum::<usize>()
+    );
+    assert_eq!(found.skipped.len(), MARKER_LIST_MAX);
+    assert!(
+        found.skipped.iter().all(|s| s.path != skills_dir),
+        "no whole-directory cut: {:?}",
+        found.skipped
+    );
+}
+
+/// One child over the scan budget and the directory is cut: it contributes
+/// no candidate, exactly `MAX_SKILL_SCAN` children read are one
+/// `entry_ceiling` skip naming the directory (never the 4097th), and the
+/// spent budget leaves the next skills directory unlisted — one skip naming
+/// it, however few children it holds.
+#[cfg(unix)]
+#[test]
+fn a_skills_directory_one_over_the_scan_budget_is_cut() {
+    let dir = common::temp_dir("instructions-scan-over");
+    let root = empty_project(&dir);
+    let skills_dir = root.join(".agents/skills");
+    for i in 0..(MAX_SKILL_SCAN + 1) {
+        std::fs::create_dir_all(skills_dir.join(format!("s{i:05}"))).unwrap();
+    }
+    write_skill(&root, true, "p", b"p");
+    let found = discover(&root);
+    assert!(
+        found.entries.is_empty(),
+        "nothing of the cut directory: {:?}",
+        found.entries
+    );
+    assert_eq!(
+        found.skipped,
+        vec![
+            Skipped {
+                path: skills_dir.clone(),
+                reason: SkipReason::EntryCeiling,
+            },
+            Skipped {
+                path: root.join(".pi/skills"),
+                reason: SkipReason::EntryCeiling,
+            },
+        ],
+        "one record naming the cut directory, one for the directory never listed"
+    );
+    assert_eq!(
+        found.skipped_by_reason,
+        reasons(&[(SkipReason::EntryCeiling, MAX_SKILL_SCAN + 1)]),
+        "exactly the children read plus the directory never listed"
+    );
+}
+
+/// A skill directory whose name is not UTF-8 cannot be a skill's name: it
+/// is one `not_utf8` skip naming the directory — counted like every skip,
+/// its `SKILL.md` never read — and it spends no candidate budget, so a
+/// later skills directory keeps the slot it would have taken. The root's
+/// `.agents/skills` holds `MAX_SKILL_CANDIDATES` children, one of them the
+/// misnamed directory; the other 1023 empty ones spend all of the candidate
+/// budget but one, and `.pi/skills` — one skill — keeps that one and is
+/// injected rather than cut.
+#[cfg(unix)]
+#[test]
+fn a_non_utf8_skill_name_is_a_skip_and_spends_no_candidate_budget() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let dir = common::temp_dir("instructions-non-utf8-name");
+    let root = empty_project(&dir);
+    let skills_dir = root.join(".agents/skills");
+    for i in 0..(MAX_SKILL_CANDIDATES - 1) {
+        std::fs::create_dir_all(skills_dir.join(format!("s{i:04}"))).unwrap();
+    }
+    let misnamed = skills_dir.join(std::ffi::OsString::from_vec(vec![0xff]));
+    std::fs::create_dir_all(&misnamed).unwrap();
+    std::fs::write(misnamed.join("SKILL.md"), "LEAKED").unwrap();
+    write_skill(&root, true, "p", b"p");
+    let found = discover(&root);
+    assert_eq!(
+        skill_names(&found),
+        ["p"],
+        "the misnamed name spent no candidate budget: {:?}",
+        found.skipped
+    );
+    assert_eq!(
+        found.skipped,
+        vec![Skipped {
+            path: misnamed.clone(),
+            reason: SkipReason::NotUtf8,
+        }],
+        "named and counted, never silently dropped"
+    );
+    assert_eq!(
+        found.skipped_by_reason,
+        reasons(&[(SkipReason::NotUtf8, 1)])
+    );
+    assert_eq!(found.skipped_total, 1);
+    let rendered =
+        kian_cli::instructions::render(&found, kian_cli::instructions::Caps::default()).unwrap();
+    assert!(
+        !rendered.text.contains("LEAKED") && rendered.text.contains("(not_utf8)"),
+        "{}",
+        rendered.text
+    );
+    assert!(!rendered.truncated, "a non-UTF-8 name is a skip, not a cut");
+}

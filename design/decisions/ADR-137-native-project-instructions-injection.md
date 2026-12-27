@@ -93,7 +93,9 @@ place cannot hold creation hostage — and the flag is cleared only once the han
 platform that can resolve an open handle neither way fails closed, every candidate `io` and
 nothing read or listed. A skills directory's children are visited in byte order
 of their names so two runs over the same tree agree. A skill's name is its
-directory name. The supported names are exactly these: `AGENTS.md` is the one context-file name
+directory name, so a child directory whose name is not UTF-8 is no candidate: it is one
+`not_utf8` skip naming the directory and spends no candidate budget. The supported names are
+exactly these: `AGENTS.md` is the one context-file name
 Pi, Codex, DSH and this repository's own convention share; `.agents/skills` is the Agent Skills
 specification's project location and the user-level `~/.agents/skills` is its user location;
 `.pi/skills` is Pi's project skills directory. `CLAUDE.md`, `AGENTS.override.md`,
@@ -124,9 +126,12 @@ files are listed in the trailer as skipped with a reason (`permission_denied`, `
 content; six hard constants (not configuration) bound everything around it:
 
 - `MAX_ENTRIES` (64): one render injects at most this many entries. A candidate reached past the
-  ceiling is still stat-ed but never canonicalized or read: a real regular file is skipped as
-  `entry_ceiling`, an absent or non-file candidate is not recorded — the trailer never names a
-  path that is not there.
+  ceiling is still stat-ed but never canonicalized, opened or read: a real regular file is skipped
+  as `entry_ceiling`, an absent or non-file candidate is not recorded — the trailer never names a
+  path that is not there. The ceiling counts the candidates reached, not the entries injected: a
+  candidate confirmed a regular file is one of the 64 whatever becomes of it — injected, or
+  skipped as unreadable, non-UTF-8, too large, empty, a duplicate, shadowed or refused at the
+  open — so no tree has more than 64 files opened or read, however many of its candidates fail.
 - `MAX_SKILL_CANDIDATES` (1024): the most skill candidates one discovery retains, summed over
   every skills directory of the walk — the smallest names in byte order, so the same tree yields
   the same bytes whatever the listing order and however many ancestors carry a skills directory.
@@ -137,12 +142,17 @@ content; six hard constants (not configuration) bound everything around it:
   further skills directory is listed at all — one that exists is one `entry_ceiling` skip naming
   it. A directory the budget cuts before its end contributes **no** candidate (a partial name set
   would depend on the listing order): its every child read is a dropped name, named by one
-  `entry_ceiling` skip. `skipped` and `skipped_by_reason` carry the same exact totals.
+  `entry_ceiling` skip. Once the budget's last allowed child is read the directory's end is
+  probed once more (in no count): a directory of exactly the remaining budget is complete, not
+  cut. A directory whose listing fails to read contributes nothing either — the directory and
+  every child already read from it are one skip under the error's reason, never a clean end.
+  `skipped` and `skipped_by_reason` carry the same exact totals.
 - `MAX_FRAMING_BYTES` (64 KiB): the bytes the framing adds to one render — header, tag pairs,
   inline cut markers, trailer and end line. Entry framing is charged against the budget minus
   a trailer reserve, and an entry whose block does not fit is omitted exactly like a budget cut.
 - `MAX_PATH_BYTES` (512): the bytes one attributed path may carry in the render and in the
-  marker; a longer path is cut on a character boundary and suffixed `…`, the same cut in both.
+  marker, the suffix included; a longer path is cut on a character boundary and suffixed `…`
+  within the constant, the same cut in both.
 - `MARKER_LIST_MAX` (16): each trailer list and each named-path array of the marker names at
   most this many paths, then says how many more; the marker's `counts` carries the exact totals.
 
@@ -224,7 +234,7 @@ consumption arm, the public wire guard and the fork inverter — the same three 
 | a repository `AGENTS.md` is a symlink out of the tree (`/etc/passwd`, `~/.ssh/id_rsa`) | the target's bytes are read, injected and persisted | rejected as `escapes_root` before any read: the canonical target must lie inside the discovery directory the candidate was found under, and so must a skills directory before it is enumerated |
 | the candidate, its parent or the discovery directory itself is swapped to an out-of-tree symlink between the containment check and the read | the validated path is trusted, the swapped target is read | the read comes from the handle opened once on the validated canonical target and proved on that handle before a byte is read: `fstat` reports the kind of node the open set out to produce, and the kernel's own path for the descriptor (`/proc/self/fd` on Linux, `F_GETPATH` on Apple platforms; any other unix target, Android included, resolves it neither way and fails closed) lies inside the discovery directory as the walk received it, resolved at assembly and never re-resolved; a skills directory is opened, proved and listed the same way, so a swap contributes no child; a platform that can resolve an open handle neither way fails closed (`io`, nothing read or listed) |
 | the walk reaches `/` (no `.git` above the root) and `/AGENTS.md` is a symlink to `/etc/passwd` | containment in `/` is vacuous, so the host's root file is read | `/` is never a discovery directory: the ancestor walk stops before it and a root that resolves to `/` discovers nothing |
-| a tree of thousands of one-byte skills with long paths, across a deep ancestor chain | an unbounded enumeration, render, event and marker | `MAX_SKILL_SCAN` bounds the children one discovery reads to 4096 in total across every skills directory (an over-budget directory contributes no candidate), `MAX_SKILL_CANDIDATES` bounds the candidates retained to the byte-order-smallest 1024, and `MAX_ENTRIES` stops injection at 64 reads (a later real file is `entry_ceiling`, never read); the framing budget omits what does not fit, every path is cut to `MAX_PATH_BYTES`, the lists name 16 each and `counts` is exact |
+| a tree of thousands of one-byte skills with long paths, across a deep ancestor chain | an unbounded enumeration, render, event and marker | `MAX_SKILL_SCAN` bounds the children one discovery reads to 4096 in total across every skills directory (an over-budget directory contributes no candidate), `MAX_SKILL_CANDIDATES` bounds the candidates retained to the byte-order-smallest 1024, and `MAX_ENTRIES` stops the walk at 64 candidates reached, so at most 64 files are ever opened or read (a later real file is `entry_ceiling`, never canonicalized or read); the framing budget omits what does not fit, every path is cut to `MAX_PATH_BYTES`, the lists name 16 each and `counts` is exact |
 | two creators bootstrap the same derived id concurrently | two rows? | one idempotency key (`instructions-inject:<session>`): the second admit dedupes at the store |
 | a file vanishes between listing and reading | a half-discovered entry | `not_found` skip, listed in the trailer; creation proceeds |
 | a file is unreadable, not UTF-8, or huge | a leak of raw bytes or an unbounded read | skipped with a reason (`permission_denied`, `not_utf8`, `too_large`); only whole files under `MAX_READ_BYTES` are ever read |
