@@ -486,7 +486,7 @@ fn parse_agent_command(
         .ok_or_else(|| ToolError::InvalidCall("'agent' must be a non-empty string".into()))?;
     if AgentKind::parse(agent).is_none() {
         return Err(ToolError::InvalidCall(format!(
-            "unknown agent {agent:?} (use codex | claude | dsh | hermes | kimi)"
+            "unknown agent {agent:?} (use codex | claude | dsh | hermes | kimi | pi)"
         )));
     }
     let prompt = args
@@ -552,6 +552,12 @@ mod tests {
                 "a schema must not bake in the adapter name {name}"
             );
         }
+        // `pi` is too short for a bare substring check ("api", "pinned" …);
+        // look for the JSON string form a baked-in enum value would use.
+        assert!(
+            !text.contains("\"pi\""),
+            "a schema must not bake in the adapter name pi"
+        );
     }
 
     #[test]

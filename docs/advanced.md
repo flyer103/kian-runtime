@@ -479,7 +479,7 @@ cargo run -p kiand -- --config kiand.yaml
 kian workers --json | jq '.workers[] | {id, agents}'
 ```
 
-The closed adapter set is `codex`, `claude`, `dsh`, `hermes`, `kimi`; a declaration is evidence
+The closed adapter set is `codex`, `claude`, `dsh`, `hermes`, `kimi`, `pi`; a declaration is evidence
 of a successful probe, not authority, and an undeclared adapter is refused at call time with a hint
 to read `agent_list` (a static `endpoints:` pin declares none and refuses every run). Each run is
 one ordinary tool result — the worker's answer, its exit code, `timed_out`, at most the last 4 KiB

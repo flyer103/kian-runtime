@@ -457,6 +457,7 @@ async fn spawn_rig_with_policy(policy: Option<kian_endpoint::RunPolicy>) -> Rig 
             "claude".to_string(),
             "dsh".to_string(),
             "kimi".to_string(),
+            "pi".to_string(),
         ],
         policy,
         ..Default::default()

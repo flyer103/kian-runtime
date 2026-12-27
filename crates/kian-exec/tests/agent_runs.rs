@@ -449,6 +449,7 @@ async fn declared_agent_probes_dispatches_and_answers() {
             "claude".to_string(),
             "dsh".to_string(),
             "kimi".to_string(),
+            "pi".to_string(),
         ],
         ..Default::default()
     };
@@ -542,6 +543,7 @@ async fn agent_run_kill_bound_is_honest() {
             "claude".to_string(),
             "dsh".to_string(),
             "kimi".to_string(),
+            "pi".to_string(),
         ],
         ..Default::default()
     };
@@ -626,6 +628,7 @@ async fn cancelled_agent_run_kills_the_adapter_process() {
             "claude".to_string(),
             "dsh".to_string(),
             "kimi".to_string(),
+            "pi".to_string(),
         ],
         ..Default::default()
     };

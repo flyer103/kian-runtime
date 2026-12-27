@@ -264,7 +264,7 @@ attach, replacement, restart, or reconnect does not sever the wait.
 
 ### 4.6 Agent runs
 
-The worker also runs local coding agents: `codex`, `claude`, `dsh`, `hermes`, and `kimi`. A run is
+The worker also runs local coding agents: `codex`, `claude`, `dsh`, `hermes`, `kimi`, and `pi`. A run is
 a command of the third family — `agent_command` on the wire, `agent` in the queue's `kind` column
 — with one durable row, one dedupe key, and one result.
 
@@ -329,7 +329,7 @@ The tools:
 | `agent_list` | read-only; the bound worker's declared agents | no argument beyond the worker id; a statically pinned endpoint reports an empty list with `source: "static_pin"` and refuses runs |
 
 No agent name, version, model, or declaration appears in a mounted schema or a prompt: the agent
-name is an argument value validated at call time, so a worker with five adapters and a worker with
+name is an argument value validated at call time, so a worker with six adapters and a worker with
 none present the same bytes to the model. Progress is telemetry attached to the job, never schema.
 
 ## 5. Catalog, discovery, and spawn authority
@@ -373,7 +373,7 @@ selection before step 4 is advisory and may race with another admission.
 never an enum or a catalog object. The prompt contains one frozen instruction to call `list_workers`
 and never invent an id. Joins, leaves, state changes, and declaration changes therefore alter no
 prompt or schema byte. Capabilities and declared agents appear only in result data; `agent_run`
-carries the agent name as an argument, so the mounted schema is byte-identical for a worker with five
+carries the agent name as an argument, so the mounted schema is byte-identical for a worker with six
 adapters and one with none. Whether a run is permitted is decided at call time from the live
 declaration, never from a schema.
 
@@ -533,7 +533,7 @@ to another worker.
 - **No capability-based spawn authorization.** Spawn eligibility is identity, one-live-binding,
   ownership, speculation, and mandate. A declaration does not bypass any of them.
 - **Agents are declared adapters, not arbitrary programs.** The closed set is
-  `codex | claude | dsh | hermes | kimi`. The worker adds or removes an adapter by changing its own
+  `codex | claude | dsh | hermes | kimi | pi`. The worker adds or removes an adapter by changing its own
   configuration (`agents.*`), never through wire input, and a model selects among declared adapters
   by name and nothing else. The server has no surface to add an adapter to a worker.
 - **No server-side agent harness on the worker path.** An agent run is a worker-side tool call with

@@ -3828,7 +3828,7 @@ impl CodeSection {
         }
         if kian_core::agent::AgentKind::parse(&self.agent).is_none() {
             return Err(invalid(format!(
-                "invalid code config: code.agent {:?} is not a known adapter (use codex | claude | dsh | hermes | kimi)",
+                "invalid code config: code.agent {:?} is not a known adapter (use codex | claude | dsh | hermes | kimi | pi)",
                 self.agent
             )));
         }

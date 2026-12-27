@@ -800,7 +800,7 @@ impl Endpoint {
                     CommandError {
                         code: crate::proto::ErrorCode::Spawn,
                         message: format!(
-                            "unknown agent {:?} (use codex | claude | dsh | hermes | kimi)",
+                            "unknown agent {:?} (use codex | claude | dsh | hermes | kimi | pi)",
                             cmd.agent
                         ),
                     },

@@ -357,7 +357,7 @@ fn agents_from_file(file: AgentsFile) -> Result<kian_endpoint::AgentSettings, Co
     {
         if kian_core::agent::AgentKind::parse(name).is_none() {
             return Err(ConfigError::Invalid(format!(
-                "agents: `{name}` is not a known adapter (use codex | claude | dsh | hermes | kimi)"
+                "agents: `{name}` is not a known adapter (use codex | claude | dsh | hermes | kimi | pi)"
             )));
         }
     }
@@ -443,7 +443,7 @@ fn policy_from_file(file: AgentsPolicyFile) -> Result<kian_endpoint::RunPolicy, 
     for name in file.allow {
         let Some(kind) = kian_core::agent::AgentKind::parse(&name) else {
             return Err(ConfigError::Invalid(format!(
-                "agents.policy.allow: `{name}` is not a known adapter (use codex | claude | dsh | hermes | kimi)"
+                "agents.policy.allow: `{name}` is not a known adapter (use codex | claude | dsh | hermes | kimi | pi)"
             )));
         };
         if !seen.insert(name.clone()) {

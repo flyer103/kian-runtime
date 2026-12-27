@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 /// frame. Headroom for vocabulary growth, not a promise (ADR-125 D1).
 pub const MAX_AGENTS: usize = 8;
 
-/// Longest accepted agent name (all five current names are six bytes or
+/// Longest accepted agent name (all six current names are six bytes or
 /// fewer).
 pub const AGENT_NAME_MAX: usize = 16;
 
@@ -60,8 +60,8 @@ pub const AGENT_PRIORITY_MIN: i32 = -100;
 /// Highest accepted queue priority.
 pub const AGENT_PRIORITY_MAX: i32 = 100;
 
-/// The closed adapter vocabulary at v4. A name outside this set is
-/// dropped from a declaration and refused at invocation time.
+/// The closed adapter vocabulary. A name outside this set is dropped from
+/// a declaration and refused at invocation time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AgentKind {
@@ -70,16 +70,18 @@ pub enum AgentKind {
     Dsh,
     Hermes,
     Kimi,
+    Pi,
 }
 
 impl AgentKind {
-    /// Every adapter v4 knows, in the order the worker probes them.
-    pub const ALL: [Self; 5] = [
+    /// Every adapter the worker knows, in the order the worker probes them.
+    pub const ALL: [Self; 6] = [
         Self::Codex,
         Self::Claude,
         Self::Dsh,
         Self::Hermes,
         Self::Kimi,
+        Self::Pi,
     ];
 
     /// The wire / tool-facing name.
@@ -91,6 +93,7 @@ impl AgentKind {
             Self::Dsh => "dsh",
             Self::Hermes => "hermes",
             Self::Kimi => "kimi",
+            Self::Pi => "pi",
         }
     }
 
@@ -103,6 +106,7 @@ impl AgentKind {
             "dsh" => Some(Self::Dsh),
             "hermes" => Some(Self::Hermes),
             "kimi" => Some(Self::Kimi),
+            "pi" => Some(Self::Pi),
             _ => None,
         }
     }
@@ -111,7 +115,7 @@ impl AgentKind {
 /// One agent a worker declared in its register frame.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentDeclaration {
-    /// One of the five adapter names.
+    /// One of the six adapter names.
     pub name: String,
     /// The sanitized first line of the adapter own --version output.
     pub version: String,
@@ -380,7 +384,7 @@ mod tests {
         }
         assert_eq!(AgentKind::parse("opencode"), None);
         assert_eq!(AgentKind::parse("Claude"), None);
-        assert_eq!(AgentKind::ALL.len(), 5);
+        assert_eq!(AgentKind::ALL.len(), 6);
     }
 
     #[test]
@@ -417,7 +421,7 @@ mod tests {
                 version: "1".into(),
             })
             .collect();
-        assert_eq!(sanitize_agents(&many).len(), 5);
+        assert_eq!(sanitize_agents(&many).len(), 6);
     }
 
     #[test]

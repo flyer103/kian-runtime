@@ -540,7 +540,7 @@ ops method; one wire bump (v1 → v2) and one additive queue migration (v3 `kind
 ### Worker-delegated local agents (KiandProto v7)
 
 Scope: a bound worker session drives the **worker's own** coding agents (`codex`, `claude`, `dsh`,
-`hermes`, `kimi`) as ordinary tool calls — `agent_run` (synchronous), `agent_start` (the async
+`hermes`, `kimi`, `pi`) as ordinary tool calls — `agent_run` (synchronous), `agent_start` (the async
 job pair, with the existing `stop`), `agent_status` (the job's last progress object, session handle
 and usage), and `agent_list` (the declared set). The worker probes its machine at startup, declares
 only the adapters whose `--version` probe succeeded, and runs each command with its own full-access
@@ -549,7 +549,8 @@ a resume handle and a queue priority, never argv, flags, environment or model. D
 [ADR-125](../design/decisions/ADR-125-worker-delegated-local-agents.md) and
 [ADR-128](../design/decisions/ADR-128-worker-agent-bounds-progress-resume.md),
 [ADR-130](../design/decisions/ADR-130-interrupting-a-worker-agent-run.md) and
-[ADR-132](../design/decisions/ADR-132-worker-run-policy-gate.md); semantics:
+[ADR-132](../design/decisions/ADR-132-worker-run-policy-gate.md), with `pi` added by
+[ADR-135](../design/decisions/ADR-135-pi-worker-agent-adapter.md); semantics:
 [WORKER-MODEL](../design/WORKER-MODEL.md) §4.6/§6/§9; wire:
 [API-CONTRACT](../design/API-CONTRACT.md) §8.1/§8.3/§8.9/§8.10/§8.11. **No new event kind, no new
 HTTP route, no new ops method, no core seam change; four wire bumps (v3 → v4, v4 → v5, v5 → v6,
@@ -557,7 +558,7 @@ v6 → v7), one registry column, two async-job columns and one queue column.**
 
 | Item | Contents | Status |
 |------|----------|--------|
-| Wire v4 | `register.agents` (optional, ≤8, closed set `codex` / `claude` / `dsh` / `hermes` / `kimi`, `{name,version}`) plus the `agent_command`/`agent_result` frames; `PROTOCOL_VERSION = 4`; v3 frames keep their bytes; dual goldens; upgrade order kian-first with no shim (a v3 worker reads offline with rows parked) | landed |
+| Wire v4 | `register.agents` (optional, ≤8, closed set `codex` / `claude` / `dsh` / `hermes` / `kimi` / `pi`, `{name,version}`) plus the `agent_command`/`agent_result` frames; `PROTOCOL_VERSION = 4`; v3 frames keep their bytes; dual goldens; upgrade order kian-first with no shim (a v3 worker reads offline with rows parked) | landed |
 | Wire v5 | `agent_command` gains optional `session_id` (≤128 bytes, opaque) and `priority`; `agent_result` gains `session_id`, `partial` and `usage` (every member optional); one new `agent_progress` frame; `PROTOCOL_VERSION = 5`; migrations v9 (`exec_queue.priority`) and v10 (`async_jobs.progress`); dual goldens; a v4 worker reads offline | landed |
 | Worker probe + declaration | `kiand` probes each configured adapter's `--version` once at startup under `agents.probe_timeout_ms` (5 000); only successful probes are declared; an undeclared adapter is refused at call time, never at registration | landed |
 | Worker-side launch policy | The adapter table lives in `kiand` config (`agents.bins`, `agents.disabled`, `agents.timeout_ms` 1 800 000); full-access flags are the worker's (no approval prompt, no sandbox); the wire carries no argv, environment, or model choice | landed |
