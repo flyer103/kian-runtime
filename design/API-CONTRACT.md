@@ -116,7 +116,7 @@ budget plane likewise adds no code: its non-normal answers are `outcome` values
 | Field | Contract |
 |---|---|
 | `session` | UUID string (hyphenated, 36 chars) |
-| `content` | Any JSON value except a reserved row-envelope shape — an object whose keys are exactly `{content,dream}`, `{content,spill}`, `{synthetic,content}` or `{content,memory}`, or the reserved control envelope `{"kian":{"type":"control",...}}` (any action), is `-32602`: those shapes are admitted only by the server's internal planes (§3.2/§4.2), never by public input. Typical use is a string or a structured message. Input semantics (synthetic markers, Inline/Spill shaping, provenance wrappers) are owned by DESIGN/EVENT-MODEL, not by this wire |
+| `content` | Any JSON value except a reserved row-envelope shape — an object whose keys are exactly `{content,dream}`, `{content,spill}`, `{synthetic,content}`, `{content,memory}` or `{content,instructions}`, or the reserved control envelope `{"kian":{"type":"control",...}}` (any action), is `-32602`: those shapes are admitted only by the server's internal planes (§3.2/§4.2), never by public input. Typical use is a string or a structured message. Input semantics (synthetic markers, Inline/Spill shaping, provenance wrappers) are owned by DESIGN/EVENT-MODEL, not by this wire |
 | `idempotency_key` | Optional string. Replaying it for the same session does not create a second durable row; the result reports `deduplicated: true` |
 | `projection.state` | `idle \| running \| completed \| cancelled` — the event-derived states. `recoverable` is a liveness overlay (DESIGN §2.2) and `archived` has no v0 event, so neither can appear in a pure projection |
 | `topic` | Optional string; JSON `null` when absent |

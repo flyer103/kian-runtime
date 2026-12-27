@@ -443,6 +443,9 @@ fn invert_admitted(admitted: &Value) -> Result<Value, String> {
             "cron": obj["cron"].clone(),
             "defer": obj["defer"].clone(),
         }),
+        ("system", ["content", "instructions", "role", "synthetic"]) if synthetic => {
+            json!({"content": content, "instructions": obj["instructions"].clone()})
+        }
         ("system", ["content", "memory", "role", "synthetic"]) if synthetic => {
             json!({"content": content, "memory": obj["memory"].clone()})
         }
@@ -482,6 +485,17 @@ fn wrap_row_payload(payload: &Value) -> Value {
             && let (Some(content), Some(dream)) = (obj.get("content"), obj.get("dream"))
         {
             return json!({"role": "user", "content": content, "dream": dream});
+        }
+        if obj.len() == 2
+            && let (Some(content), Some(instructions)) =
+                (obj.get("content"), obj.get("instructions"))
+        {
+            return json!({
+                "role": "system",
+                "content": content,
+                "synthetic": true,
+                "instructions": instructions,
+            });
         }
         if obj.len() == 2
             && let (Some(content), Some(memory)) = (obj.get("content"), obj.get("memory"))
@@ -1314,6 +1328,11 @@ mod tests {
                 "memory",
                 json!({"content": "remember", "memory": {"note": 7}}),
                 json!({"role": "system", "content": "remember", "synthetic": true, "memory": {"note": 7}}),
+            ),
+            (
+                "instructions",
+                json!({"content": "conventions", "instructions": {"root": "/srv/app"}}),
+                json!({"role": "system", "content": "conventions", "synthetic": true, "instructions": {"root": "/srv/app"}}),
             ),
         ];
         for (label, row, admitted) in arms {

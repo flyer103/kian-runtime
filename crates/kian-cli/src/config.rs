@@ -126,6 +126,15 @@ pub struct ServeConfig {
     /// assembly onto the dream-routing driver.
     #[serde(default)]
     pub memory: Option<MemorySection>,
+    /// The `instructions:` section (ADR-137): native discovery of the
+    /// project's `AGENTS.md` and skills, injected into every **new** session
+    /// before the memory index. Absent is the defaults — enabled with no
+    /// discovery until a file exists, so streams stay byte-identical;
+    /// `enabled: false` admits nothing. Every key is optional; a present cap
+    /// is validated whether or not the section is enabled (fail-closed in
+    /// [`ServeConfig::validate`]).
+    #[serde(default)]
+    pub instructions: InstructionsSection,
     /// The `read_model:` section (READ-MODEL §5/§9, P1). Absent = the
     /// defaults: verified snapshots enabled with a conservative
     /// threshold. Disabling (`read_model.snapshots.enabled: false`)
@@ -461,6 +470,81 @@ impl DreamerSection {
     }
 }
 
+/// The `instructions:` block (ADR-137): native project-instructions
+/// discovery and injection. Absent is the defaults; every key is optional and
+/// an unknown key refuses. A present cap must be positive and at most the
+/// 1 MiB hard ceiling (fail-closed in [`ServeConfig::validate`]), whether or
+/// not the section is enabled.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstructionsSection {
+    /// `false` admits nothing — byte-identical to a server without the
+    /// section. Default `true`.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// The discovery root, canonicalized at assembly. Default: `tools.root`.
+    /// An unresolvable root discovers nothing.
+    #[serde(default)]
+    pub root: Option<String>,
+    /// The one user-level directory. Default: `$HOME/.agents` (none without
+    /// `HOME`); `""` disables user-level discovery.
+    #[serde(default)]
+    pub user_dir: Option<String>,
+    /// Per `AGENTS.md` (default 16384).
+    #[serde(default)]
+    pub max_file_bytes: Option<u64>,
+    /// Per `SKILL.md` (default 2048).
+    #[serde(default)]
+    pub max_skill_bytes: Option<u64>,
+    /// The sum of all injected content (default 32768).
+    #[serde(default)]
+    pub max_total_bytes: Option<u64>,
+}
+
+impl Default for InstructionsSection {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            root: None,
+            user_dir: None,
+            max_file_bytes: None,
+            max_skill_bytes: None,
+            max_total_bytes: None,
+        }
+    }
+}
+
+impl InstructionsSection {
+    /// The caps in force (explicit values or the ADR-137 defaults). The
+    /// values were already validated; this only fills defaults — the same
+    /// discipline as [`InjectSection::caps`].
+    #[must_use]
+    pub fn caps(&self) -> crate::instructions::Caps {
+        crate::instructions::Caps {
+            max_file_bytes: self
+                .max_file_bytes
+                .unwrap_or(crate::instructions::DEFAULT_MAX_FILE_BYTES),
+            max_skill_bytes: self
+                .max_skill_bytes
+                .unwrap_or(crate::instructions::DEFAULT_MAX_SKILL_BYTES),
+            max_total_bytes: self
+                .max_total_bytes
+                .unwrap_or(crate::instructions::DEFAULT_MAX_TOTAL_BYTES),
+        }
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        for (key, value) in [
+            ("instructions.max_file_bytes", self.max_file_bytes),
+            ("instructions.max_skill_bytes", self.max_skill_bytes),
+            ("instructions.max_total_bytes", self.max_total_bytes),
+        ] {
+            crate::instructions::validate_cap(key, value).map_err(invalid)?;
+        }
+        Ok(())
+    }
+}
+
 /// The `drain:` section.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -781,6 +865,10 @@ impl Default for ExecRedactSection {
 }
 
 fn default_exec_redact_enabled() -> bool {
+    true
+}
+
+fn default_true() -> bool {
     true
 }
 
@@ -4521,6 +4609,11 @@ impl ServeConfig {
                 }
             }
         }
+
+        // The instructions section (ADR-137): a present cap is validated
+        // whether or not the section is enabled — a zero must never mean
+        // unbounded, and an absurd value must never quietly disable the cap.
+        self.instructions.validate()?;
 
         // Endpoints: unique ids, dialable addresses, sane timeouts.
         let mut seen_endpoint = std::collections::BTreeSet::new();
@@ -9301,6 +9394,103 @@ jobs:
                 "{label} must refuse with `{needle}`: {err}"
             );
         }
+    }
+
+    // -- project instructions config (ADR-137) -------------------------
+
+    /// The absent section is the ADR-137 defaults: enabled, the three caps
+    /// at their defaults, and it validates.
+    #[test]
+    fn instructions_section_defaults_to_enabled_with_adr_caps() {
+        let cfg = ServeConfig::parse(&valid_yaml()).expect("valid config");
+        assert!(cfg.instructions.enabled);
+        assert_eq!(cfg.instructions.root, None);
+        assert_eq!(cfg.instructions.user_dir, None);
+        assert_eq!(
+            cfg.instructions.caps(),
+            crate::instructions::Caps::default()
+        );
+        assert_eq!(cfg.instructions.caps().max_file_bytes, 16384);
+        assert_eq!(cfg.instructions.caps().max_skill_bytes, 2048);
+        assert_eq!(cfg.instructions.caps().max_total_bytes, 32768);
+    }
+
+    /// Every key parses: the disable switch, the root, the user directory
+    /// (`""` disables) and the three caps ride through to `Caps`.
+    #[test]
+    fn instructions_section_parses_every_key() {
+        let yaml = valid_yaml().replace(
+            "drain:",
+            "instructions:\n  enabled: false\n  root: /srv/app\n  user_dir: \"\"\n  max_file_bytes: 4096\n  max_skill_bytes: 512\n  max_total_bytes: 8192\ndrain:",
+        );
+        let cfg = ServeConfig::parse(&yaml).expect("valid config");
+        assert!(!cfg.instructions.enabled);
+        assert_eq!(cfg.instructions.root.as_deref(), Some("/srv/app"));
+        assert_eq!(cfg.instructions.user_dir.as_deref(), Some(""));
+        assert_eq!(
+            cfg.instructions.caps(),
+            crate::instructions::Caps {
+                max_file_bytes: 4096,
+                max_skill_bytes: 512,
+                max_total_bytes: 8192,
+            }
+        );
+        let partial = valid_yaml().replace(
+            "drain:",
+            "instructions:\n  user_dir: ~/.agents\n  max_skill_bytes: 1\ndrain:",
+        );
+        let cfg = ServeConfig::parse(&partial).expect("valid config");
+        assert!(cfg.instructions.enabled, "enabled defaults to true");
+        assert_eq!(cfg.instructions.user_dir.as_deref(), Some("~/.agents"));
+        assert_eq!(cfg.instructions.caps().max_skill_bytes, 1);
+        assert_eq!(cfg.instructions.caps().max_file_bytes, 16384);
+    }
+
+    /// The fail-closed matrix: a zero cap, a cap above the 1 MiB hard
+    /// ceiling and an unknown key refuse — and a cap is validated whether
+    /// or not the section is enabled (a zero must never mean unbounded).
+    #[test]
+    fn instructions_caps_validate_whether_enabled_or_not() {
+        let cases = [
+            (
+                "zero max_file_bytes",
+                "instructions:\n  max_file_bytes: 0\n",
+                "instructions.max_file_bytes must be > 0",
+            ),
+            (
+                "zero max_skill_bytes while disabled",
+                "instructions:\n  enabled: false\n  max_skill_bytes: 0\n",
+                "instructions.max_skill_bytes must be > 0",
+            ),
+            (
+                "zero max_total_bytes while disabled",
+                "instructions:\n  enabled: false\n  max_total_bytes: 0\n",
+                "instructions.max_total_bytes must be > 0",
+            ),
+            (
+                "over the hard ceiling while disabled",
+                "instructions:\n  enabled: false\n  max_total_bytes: 1048577\n",
+                "instructions.max_total_bytes must be <= 1048576",
+            ),
+            (
+                "unknown key",
+                "instructions:\n  claude_md: true\n",
+                "unknown field",
+            ),
+        ];
+        for (label, block, needle) in cases {
+            let yaml = format!("{block}{}", valid_yaml());
+            let err = ServeConfig::parse(&yaml).unwrap_err();
+            assert!(
+                err.to_string().contains(needle),
+                "{label} must refuse with `{needle}`: {err}"
+            );
+        }
+        let at_ceiling = format!(
+            "instructions:\n  enabled: false\n  max_file_bytes: 1048576\n{}",
+            valid_yaml()
+        );
+        ServeConfig::parse(&at_ceiling).expect("a cap at the hard ceiling is valid");
     }
 
     // -- read_model.snapshots (READ-MODEL P1) ----------------------

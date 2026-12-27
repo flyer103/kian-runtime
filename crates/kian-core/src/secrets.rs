@@ -269,6 +269,20 @@ fn is_token_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || c == '-'
 }
 
+/// The number of leading chars the token scan must inspect at each position to
+/// decide whether a known prefix (or the AWS `AKIA` shape) starts there: the
+/// longest prefix in [`TOKEN_PREFIXES`], never fewer than the AWS shape. A
+/// prefix longer than this window cannot exist in the table, so a bounded
+/// window is equivalent to the whole remainder — and linear in the text.
+fn token_prefix_window() -> usize {
+    TOKEN_PREFIXES
+        .iter()
+        .map(|(prefix, _)| prefix.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(4)
+}
+
 /// Redacts well-known token shapes (`ghp_…`, `sk-…`, …) → `[REDACTED:token]`.
 /// also reports one count per matched token prefix.
 fn redact_token_patterns_with_report(text: &str) -> (String, ReportCounts) {
@@ -280,10 +294,11 @@ fn redact_token_patterns_with_report(text: &str) -> (String, ReportCounts) {
         e.1 += 1;
     };
     let chars: Vec<char> = text.chars().collect();
+    let window = token_prefix_window();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
     while i < chars.len() {
-        let rest: String = chars[i..].iter().collect();
+        let rest: String = chars[i..(i + window).min(chars.len())].iter().collect();
         if let Some((prefix, min_tail)) = TOKEN_PREFIXES
             .iter()
             .find(|(prefix, _)| rest.starts_with(prefix))
@@ -509,6 +524,80 @@ mod tests {
         let r = SecretRedactor::patterns_only();
         let out = r.redact("aws AKIAIOSFODNN7EXAMPLE here");
         assert_eq!(out, "aws [REDACTED:token] here");
+    }
+
+    /// The bounded prefix window is byte-identical to scanning the whole
+    /// remainder at every position (the reference fold below): tokens at
+    /// the start, the middle, the very end, cut short, beside multibyte
+    /// text and in the AWS shape all redact the same way, so a large text
+    /// (exec output, an injected instruction block) redacts in linear time.
+    #[test]
+    fn windowed_token_scan_matches_the_whole_remainder_reference() {
+        fn reference(text: &str) -> String {
+            let chars: Vec<char> = text.chars().collect();
+            let mut out = String::new();
+            let mut i = 0;
+            while i < chars.len() {
+                let rest: String = chars[i..].iter().collect();
+                if let Some((prefix, min_tail)) = TOKEN_PREFIXES
+                    .iter()
+                    .find(|(prefix, _)| rest.starts_with(prefix))
+                {
+                    let tail_len = chars[i + prefix.len()..]
+                        .iter()
+                        .take_while(|c| is_token_char(**c))
+                        .count();
+                    if tail_len >= *min_tail {
+                        out.push_str("[REDACTED:token]");
+                        i += prefix.len() + tail_len;
+                        continue;
+                    }
+                }
+                if rest.starts_with("AKIA") {
+                    let tail: String = chars[i + 4..]
+                        .iter()
+                        .take(16)
+                        .take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+                        .collect();
+                    if tail.len() == 16 {
+                        out.push_str("[REDACTED:token]");
+                        i += 4 + 16;
+                        continue;
+                    }
+                }
+                out.push(chars[i]);
+                i += 1;
+            }
+            out
+        }
+
+        let r = SecretRedactor::patterns_only();
+        let pieces: Vec<String> = [
+            "plain words and 中文 multibyte text ",
+            "sk-abcdefghij1234567890 tail",
+            "ghp_abcdefghijklmnopqrstuvwx",
+            "sk-short",
+            "github_pat_abcdefghijklmnopqrst",
+            "AKIAIOSFODNN7EXAMPLE",
+            "AKIAIOSFODNN7EXAMPL",
+            "xoxb-123456789012-abcdef",
+            "loose sk-abcdefghij1234567890 at the end",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        for len in [0usize, 1, 7, 200, 5_000, 40_000] {
+            let mut text = String::new();
+            while text.len() < len {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                text.push_str(&pieces[(state >> 33) as usize % pieces.len()]);
+            }
+            let text: String = text.chars().take(len.min(text.chars().count())).collect();
+            assert_eq!(r.redact(&text), reference(&text), "len {len}");
+        }
     }
 
     // -- Pass 3: env-dump lines ---------------------------------------------

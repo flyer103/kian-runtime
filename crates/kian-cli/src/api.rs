@@ -671,10 +671,11 @@ fn session_of(params: &Value) -> Result<SessionId, (i64, String)> {
 }
 
 /// Reserved row-envelope key sets (DESIGN §3.1, MEMORY-MODEL §5 D1 and
-/// §6 I1): `{content, dream}` (the ops-plane dream admit),
+/// §6 I1, ADR-137): `{content, dream}` (the ops-plane dream admit),
 /// `{content, spill}` (the Inline/Spill shape), `{synthetic, content}`
-/// (the strippable steer marker) and `{content, memory}` (the
-/// creation-time memory injection). Only the server's internal planes
+/// (the strippable steer marker), `{content, memory}` (the creation-time
+/// memory injection) and `{content, instructions}` (the creation-time
+/// project-instructions injection). Only the server's internal planes
 /// produce these shapes — and the drain (`consumption_plan`) consumes
 /// each envelope only at exactly two keys (kian-96, review N-1), so a
 /// superset that passes this guard lands as ordinary nested content,
@@ -695,7 +696,7 @@ fn is_reserved_envelope(content: &Value) -> bool {
     };
     obj.len() == 2
         && obj.contains_key("content")
-        && ["dream", "spill", "synthetic", "memory"]
+        && ["dream", "spill", "synthetic", "memory", "instructions"]
             .iter()
             .any(|k| obj.contains_key(*k))
 }
@@ -710,8 +711,8 @@ fn input_params(params: &Value) -> Result<(SessionId, Value, Option<String>), (i
         return Err((
             CODE_INVALID_PARAMS,
             "`content` is a reserved row-envelope key set ({content,dream} / {content,spill} \
-             / {synthetic,content} / {content,memory} / the control envelope); only the \
-             server's internal planes admit those rows"
+             / {synthetic,content} / {content,memory} / {content,instructions} / the control \
+             envelope); only the server's internal planes admit those rows"
                 .to_string(),
         ));
     }
@@ -1472,6 +1473,45 @@ mod tests {
             json!({"content": "x", "unrelated": {"memory": 1}}),
         ] {
             assert!(!is_reserved_envelope(&ordinary), "{ordinary}");
+        }
+    }
+
+    /// ADR-137: the exact `{content, instructions}` injection shape joins
+    /// the reserved set — refused; a superset (`instructions` + extra
+    /// keys) and near-misses stay ordinary client content.
+    #[test]
+    fn reserved_instructions_envelope_detection_is_exact() {
+        assert!(is_reserved_envelope(&json!({
+            "content": "rendered instructions",
+            "instructions": {"root": "/srv/app", "entries": [], "bytes": 1, "truncated": false}
+        })));
+        for ordinary in [
+            json!({"content": "x", "instructions": {"root": "/a"}, "extra": true}),
+            json!({"instructions": {"root": "/a"}, "unrelated": 1}),
+            json!({"content": "x", "unrelated": {"instructions": 1}}),
+        ] {
+            assert!(!is_reserved_envelope(&ordinary), "{ordinary}");
+        }
+    }
+
+    /// ADR-137: a public `submit` whose `content` is the exact
+    /// `{content, instructions}` envelope is refused at the wire
+    /// (`-32602`) — only the server's own creation path admits that shape.
+    #[test]
+    fn input_params_refuses_the_instructions_envelope() {
+        let params = json!({
+            "session": "00000000-0000-0000-0000-000000000001",
+            "content": {
+                "content": "rendered instructions",
+                "instructions": {"root": "/ghost", "entries": [], "bytes": 1, "truncated": false}
+            },
+        });
+        match input_params(&params) {
+            Err((code, msg)) => {
+                assert_eq!(code, CODE_INVALID_PARAMS);
+                assert!(msg.contains("{content,instructions}"), "{msg}");
+            }
+            Ok(ok) => panic!("the instructions envelope must be refused, got {ok:?}"),
         }
     }
 

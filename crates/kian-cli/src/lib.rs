@@ -70,6 +70,7 @@ pub mod cost;
 pub mod defer;
 pub mod git_command;
 pub mod host;
+pub mod instructions;
 pub mod job_config;
 
 pub mod job_status;

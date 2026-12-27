@@ -610,6 +610,22 @@ O(memory-session history); the `memory.inject` caps bound the rendered bytes, no
 (a recorded bound, not a perf claim). Serving the fold from a snapshot/projection remains P3b
 work (READ-MODEL). Normative contract: [MEMORY-MODEL.md](MEMORY-MODEL.md) §6.
 
+**Project-instructions injection (ADR-137 — landed):** the same creation seam and the same quiet
+admit carry the project's own conventions. `kian-cli::instructions` discovers `AGENTS.md` and
+skills from `instructions.root` (default `tools.root`), walking the root then its ancestors
+nearest-first up to the repository boundary (a directory holding a `.git` entry), then one
+user-level directory (`instructions.user_dir`, default `$HOME/.agents`); it renders one frozen,
+path-attributed, redacted block bounded by three caps (`max_file_bytes`, `max_skill_bytes`,
+`max_total_bytes`) with every cut marked inline and every withheld path listed in the trailer.
+The server admits it as one quiet row under the reserved exact-two-key `{content,instructions}`
+envelope (idempotency key `instructions-inject:<session>`), which the drain consumes into one
+`input/admitted` system message carrying the additive non-context `instructions` marker. It is
+admitted **before** the memory index, so the byte-stable prefix is `[system prompt][instructions]`
+then `[memory]`: instructions change only when host files change, the memory index whenever
+dreaming appends a note. Fresh-only, never on resume/takeover/migration, and `enabled: false` is
+byte-identical to a server without the section. Normative contract:
+[ADR-137](decisions/ADR-137-native-project-instructions-injection.md).
+
 **Memory session rotation (MEMORY-MODEL §5.1, ADR-136, landed):** a completed dream
 settles its memory session, so `memory.session` is the anchor of a deterministic
 successor chain rather than the only writable stream. `memory_rotate` walks the chain
@@ -2284,7 +2300,9 @@ caps) landed as the `kian-memory` bundle (row above); the `memory:` config secti
 `kian-cli`. Injection (P2) landed 2026-11-08: the frozen `render_memory_index` lives in
 `kian-memory` (row above), while the `memory.session`/`memory.inject` config, the create-path
 quiet admit (`Engine::admit_quiet` + the reserved `{content,memory}` row envelope, §3.2) and the
-`injected_*` metrics keys ride `kian-cli`. Read-time retrieval + representations (P3a) landed
+`injected_*` metrics keys ride `kian-cli`. Project-instructions injection rides the same seam:
+`kian-cli::instructions` (discovery, render, caps, redaction), the `instructions:` config section
+and the `{content,instructions}` envelope arm (ADR-137). Read-time retrieval + representations (P3a) landed
 2026-11-08: the pure `search_notes`/`build_note_map` projections and the `kian memory search|map`
 read-only verbs ride `kian-memory` + `kian-cli` (MEMORY-MODEL §7.1). Persisted representations
 (P3b) remain designed. Placement and

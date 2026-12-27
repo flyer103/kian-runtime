@@ -210,6 +210,17 @@ These keys ride the payload **outside `content`**, are audit-only, and are omitt
   refuses that exact shape with `-32602` (kian-99). Non-context by construction:
   `derive_model_context` reads `role`/`content`/`synthetic` only, so the key never enters a model
   request.
+- `input/admitted`: `"instructions": {"root","entries","bytes","truncated","digest","omitted"?,
+  "skipped"?,"shadowed"?,"redactions"}` — the project-instructions provenance marker (ADR-137):
+  the rendered `AGENTS.md`/skills block is the message `content` (a `role:"system"`,
+  `synthetic:true` admission); this key records the discovery root, the attributed entries, the
+  injected byte count, whether a cap cut the render, the `sha256:<hex>` digest of the injected
+  content, the paths the budgets or the filesystem withheld (only when non-empty), and the
+  value-free secret-redaction report. Set only by the server's own creation path
+  (`Engine::admit_quiet` consuming the reserved `{content,instructions}` row envelope); the
+  public wire refuses that exact shape with `-32602`. Non-context by construction, exactly as
+  the `memory` marker above. It is admitted **before** the `memory` marker so the byte-stable
+  prefix is `[system prompt][instructions]` then `[memory]` (constraint 3).
 - `input/admitted`: `defer`: {`policy`,`deferred`,`eligible_at_ms`,`reason`} — the off-peak
   decision (ADR-060, CRON-MODEL §6.1), present exactly when the cron schedule declared
   `defer: off_peak` (an immediate schedule's bytes are unchanged: no key). It rides beside the
@@ -301,7 +312,7 @@ episode.
 
 ### 4.5 Reserved inbox-row envelopes (pre-event, NOT event kinds)
 
-The control plane writes only inbox rows; the drain consumes them into events. Eight reserved
+The control plane writes only inbox rows; the drain consumes them into events. Nine reserved
 row-payload shapes must not be confused with event payloads:
 
 | Row payload | Consumed into |
@@ -310,6 +321,7 @@ row-payload shapes must not be confused with event payloads:
 | `{"content":X,"spill":Y}` | the `input/admitted` + `input/spilled` pair in one fenced batch |
 | `{"content":X,"dream":M}` | ONE `input/admitted` `{role:"user",content:X,dream:M}` (M is the trusted dream marker, §4.2) |
 | `{"content":X,"memory":M}` | ONE `input/admitted` `{role:"system",content:X,synthetic:true,memory:M}` (M is the creation-time injection marker, §4.2) |
+| `{"content":X,"instructions":M}` | ONE `input/admitted` `{role:"system",content:X,synthetic:true,instructions:M}` (M is the project-instructions marker, §4.2) |
 | `{"kian":{"type":"control","action":"interrupt",...}}` | `control/interrupt` (never a message); `terminal:true` plus the known job-child cause is the parent-cutoff form |
 | `{"kian":{"type":"control","action":"effect-assumption",...}}` | `control/confirm` with action `effect-assumption` (never a message; trusted operator resume only) |
 | `{"kian":{"type":"control","action":"confirm",...}}` | `control/confirm` (never a message; the loop applies the decision) |

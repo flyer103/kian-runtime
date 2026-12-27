@@ -845,6 +845,31 @@ reporting `degenerate` (use search instead) and `oversized` honestly instead of 
 view
 ([design/MEMORY-MODEL.md](../design/MEMORY-MODEL.md) §7).
 
+## Project instructions (`AGENTS.md` and skills)
+
+New sessions open with the conventions that live beside the code: the nearest `AGENTS.md`, its
+ancestors' up to the repository boundary, the user's own, and a bounded excerpt of every
+`SKILL.md` under `.agents/skills` / `.pi/skills`. Nothing to copy into an agent definition — the
+discovery root is the same filesystem root the built-in tools are confined to.
+
+```yaml
+instructions:
+  enabled: true          # default; false admits nothing (byte-identical to a server without the section)
+  root: /srv/app         # default: tools.root
+  user_dir: ~/.agents    # default: $HOME/.agents; "" disables user-level discovery
+  max_file_bytes: 16384  # per AGENTS.md
+  max_skill_bytes: 2048  # per SKILL.md
+  max_total_bytes: 32768 # sum of the injected content
+```
+
+Every injected file is attributed by path, secret-redacted and capped; a cut is marked inline and
+every path a budget or the filesystem withheld is listed in the trailer, so the model always knows
+what it did not see. The block enters as the session's first system message, ahead of the memory
+index, and never on resume, takeover or migration.
+
+Semantics: [ADR-137](../design/decisions/ADR-137-native-project-instructions-injection.md) ·
+the event key: [EVENT-MODEL](../design/EVENT-MODEL.md) §4.2.
+
 ## Read model (versions, snapshots, views, retention)
 
 Every serving read is versioned and disposable — the event stream stays the only truth.

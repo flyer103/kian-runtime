@@ -95,10 +95,15 @@ pub struct Server {
     /// dream driver the `memory_dream` ops method and the `memory`
     /// metrics fragment read.
     memory: Option<Arc<MemoryAssembly>>,
+    /// The assembled project-instructions plan (ADR-137): present unless
+    /// `instructions.enabled` is false. Discovery runs at every **new**
+    /// session's creation, before the memory index, and admits nothing
+    /// until a file is discovered.
+    instructions: Option<Arc<crate::instructions::InstructionsPlan>>,
     /// ADR-038: the session bootstrap installed by the internal creators
-    /// (resident boot, worker spawn, cron dispatch). `None` when no
-    /// memory section is configured — every creator then runs
-    /// byte-identically.
+    /// (resident boot, worker spawn, cron dispatch): the project
+    /// instructions row, then the memory index. `None` only when neither
+    /// is configured — every creator then runs byte-identically.
     session_bootstrap: Option<Arc<dyn kian_core::seams::SessionBootstrap>>,
     /// The webhook receiver secret (present iff a `type: github`
     /// channel is configured — the route is configured). Env-only:
@@ -865,14 +870,30 @@ impl Server {
             .map(|b| b.server_fields(&ctx))
             .unwrap_or_default();
 
+        // ADR-137: the project-instructions plan. `enabled: false` (or an
+        // unresolvable root) discovers nothing; the walk itself runs per
+        // session creation, on the blocking pool, off the drain path. The
+        // redactor is the memory redactor — instructions are a prompt, so
+        // the exec-output opt-out does not apply.
+        let instructions = crate::instructions::InstructionsPlan::assemble(
+            &config.instructions,
+            &config.tools.root,
+            memory_redactor.clone(),
+        )
+        .map(Arc::new);
+
         let session_bootstrap: Option<Arc<dyn kian_core::seams::SessionBootstrap>> =
-            memory.as_ref().map(|memory| {
-                Arc::new(MemorySessionBootstrap {
-                    memory: Arc::clone(memory),
+            if memory.is_some() || instructions.is_some() {
+                Some(Arc::new(MemorySessionBootstrap {
+                    memory: memory.clone(),
+                    instructions: instructions.clone(),
                     store: store.clone(),
                     engine: Arc::clone(&engine),
-                }) as Arc<dyn kian_core::seams::SessionBootstrap>
-            });
+                })
+                    as Arc<dyn kian_core::seams::SessionBootstrap>)
+            } else {
+                None
+            };
         // ADR-040 phase 2: the runtime rotation planner. Armed only when
         // the superagent Router sets `rotate_after_events`; it holds the
         // boot profile (cloned per rotation), the memory-index seam, the
@@ -900,6 +921,7 @@ impl Server {
             pg_pool: pg_pool.clone(),
             bundle: None,
             memory,
+            instructions,
             session_bootstrap,
             webhook_secret,
             webhook_limits,
@@ -983,6 +1005,14 @@ impl Server {
         server.bundle = runtime;
 
         Ok(server)
+    }
+
+    /// This assembly's session bootstrap (the test hook of the ADR-038 /
+    /// ADR-137 creation path): present iff a `memory:` section is configured
+    /// or `instructions:` is enabled.
+    #[must_use]
+    pub fn session_bootstrap(&self) -> Option<&Arc<dyn kian_core::seams::SessionBootstrap>> {
+        self.session_bootstrap.as_ref()
     }
 
     /// This assembly's recorded startup sequence (the acceptance
@@ -1584,6 +1614,27 @@ impl Server {
         )
         .await;
     }
+
+    /// The memory session that never receives instructions (ADR-137 D5,
+    /// the memory rule's identity exclusion): the configured `memory.session`,
+    /// when injection is configured at all.
+    fn instructions_exclusion(&self) -> Option<SessionId> {
+        self.memory.as_ref()?.inject().map(|plan| *plan.source())
+    }
+
+    /// The creation-time project-instructions injection (ADR-137 D4–D6):
+    /// discover, render and admit ONE quiet row before any triggering input.
+    /// Off (`instructions.enabled: false`) or failing, injects nothing.
+    async fn inject_instructions(&self, session: SessionId) {
+        crate::instructions::inject_instructions(
+            self.instructions.as_deref(),
+            &self.store,
+            &self.engine,
+            session,
+            self.instructions_exclusion(),
+        )
+        .await;
+    }
 }
 
 /// The creation-time memory injection (MEMORY-MODEL §6), shared by the
@@ -1701,9 +1752,13 @@ async fn inject_memory_index_with(
 }
 
 /// ADR-038: the assembly's implementation of the bundle's
-/// [`kian_core::seams::SessionBootstrap`] seam.
+/// [`kian_core::seams::SessionBootstrap`] seam. ADR-137 D5 fixes the
+/// order: the project-instructions row first, then the memory index — the
+/// longest byte-stable prefix is `[system prompt][instructions]`, so the
+/// volatile block must follow it. Either half is absent when unconfigured.
 struct MemorySessionBootstrap {
-    memory: Arc<MemoryAssembly>,
+    memory: Option<Arc<MemoryAssembly>>,
+    instructions: Option<Arc<crate::instructions::InstructionsPlan>>,
     store: EventStore,
     engine: Arc<Engine<crate::superagent::SharedLoopDriver>>,
 }
@@ -1713,11 +1768,26 @@ impl kian_core::seams::SessionBootstrap for MemorySessionBootstrap {
         &self,
         session: SessionId,
     ) -> futures::future::BoxFuture<'static, Result<(), String>> {
-        let memory = Arc::clone(&self.memory);
+        let memory = self.memory.clone();
+        let instructions = self.instructions.clone();
         let store = self.store.clone();
         let engine = Arc::clone(&self.engine);
         Box::pin(async move {
-            inject_memory_index_with(Some(&memory), &store, &engine, session, true).await;
+            let excluded = memory
+                .as_ref()
+                .and_then(|memory| memory.inject())
+                .map(|plan| *plan.source());
+            crate::instructions::inject_instructions(
+                instructions.as_deref(),
+                &store,
+                &engine,
+                session,
+                excluded,
+            )
+            .await;
+            if let Some(memory) = memory.as_ref() {
+                inject_memory_index_with(Some(memory), &store, &engine, session, true).await;
+            }
             Ok(())
         })
     }
@@ -1742,10 +1812,13 @@ impl ControlPlane for Server {
                 .await
                 .map_err(internal("create_session"))?;
             // P2 (kian-101): the creation-time memory injection
-            // (MEMORY-MODEL §6). Admitted BEFORE this RPC returns (A2:
-            // a client submit racing the response still lands after the
-            // index row) and never able to fail creation (I8: any
-            // failure injects nothing and counts an honest skip).
+            // (MEMORY-MODEL §6). ADR-137 D5: the project-instructions row
+            // goes first, so inbox order — the order the drain consumes —
+            // is instructions, memory, triggering input. Both are admitted
+            // BEFORE this RPC returns (A2: a client submit racing the
+            // response still lands after both rows) and neither can fail
+            // creation (I8/D6: any failure injects nothing).
+            self.inject_instructions(sid).await;
             self.inject_memory_index(sid).await;
             Ok(sid)
         })
