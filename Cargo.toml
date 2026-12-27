@@ -67,6 +67,10 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
     "fmt",
     "env-filter",
 ] }
+# the project-instructions discovery (kian-cli) opens its candidates
+# non-blocking and proves the open handle's kind and real path (`fstat`,
+# `fcntl`) through it.
+libc = "0.2"
 
 # Internal crates (DESIGN §7 as landed).
 kian-core = { version = "0.8.0", path = "crates/kian-core" }

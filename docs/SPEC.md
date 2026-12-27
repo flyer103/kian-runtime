@@ -444,6 +444,20 @@ tokens. Details, caveats and the README-policy note: MEMORY-MODEL §10.1.
 Non-goals recorded with the phases: no in-session memory tool (P1), no mid-session memory updates
 (P2), no representation as truth or unbounded build (P3a/P3b), no cross-agent shared memory (open).
 
+### Project instructions (AGENTS.md and skills)
+
+Scope: the project and user conventions a session opens with. The normative rationale is
+[ADR-137](../design/decisions/ADR-137-native-project-instructions-injection.md); the event key
+is [EVENT-MODEL](../design/EVENT-MODEL.md) §4.2/§4.5, the refused wire shape
+[API-CONTRACT](../design/API-CONTRACT.md).
+
+| Phase | Module | Contents | Status |
+|--------|--------|----------|--------|
+| I1 | kian-cli, kian-core, kian-orchestrator | Native discovery and injection of `AGENTS.md` and skills at session creation: discovery rooted at `instructions.root` (default `tools.root`) walking the root then its ancestors nearest-first up to the repository boundary (a directory holding a `.git` entry) and stopping before the filesystem root (a root resolving to `/` discovers nothing), then one user-level directory (`instructions.user_dir`, default `$HOME/.agents`); per project directory `AGENTS.md`, `.agents/skills/<name>/SKILL.md` and `.pi/skills/<name>/SKILL.md`, per user directory `AGENTS.md` and `skills/<name>/SKILL.md`; one frozen deterministic render attributed by path, redacted through the memory redactor, bounded by three caps (`max_file_bytes` 16 KiB, `max_skill_bytes` 2 KiB, `max_total_bytes` 32 KiB) and two shared skill budgets (`MAX_SKILL_SCAN` 4096 children read across every skills directory, `MAX_SKILL_CANDIDATES` 1024 byte-order-smallest candidates retained; a directory the scan budget cuts before its end contributes no candidate), strict containment (canonical target inside the discovery directory the candidate was found under, bytes read from the handle proved to lie inside it), with every cut marked inline and every withheld path counted (the trailer names at most 16 per list, then how many more; the marker carries the exact counts); one quiet admit per fresh session under the reserved exact-two-key `{content,instructions}` row envelope (idempotency key `instructions-inject:<session>`, consumed to one `input/admitted` system message carrying the additive non-context `instructions` marker with a `sha256` content digest), admitted **before** the memory index so the byte-stable prefix is `[system prompt][instructions]` then `[memory]`; config section `instructions:` (`enabled: true` by default, unknown keys and `0`/over-1-MiB caps refuse to start); the public wire refuses the envelope shape (`-32602`), the fork inverter carries it; every failure degrades to injecting nothing | landed |
+
+Non-goals recorded with the phase: no `CLAUDE.md`/`AGENTS.override.md`/`.claude/skills` name, no
+recursive `SKILL.md` search, no trust prompt, no new event kind, seam or crate.
+
 ### Read model and serving form (P0–P3 landed)
 
 Scope: versioned unchanged/delta reads, resumable per-session streams, verified snapshots,

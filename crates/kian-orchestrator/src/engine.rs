@@ -44,7 +44,14 @@
 //! admitted only by the server's own creation path via
 //! [`Engine::admit_quiet`], consumes as ONE `input/admitted` carrying
 //! `{"role": "system", "content": <content>, "synthetic": true,
-//! "memory": <marker>}` — additive and non-context the same way.
+//! "memory": <marker>}` — additive and non-context the same way. The
+//! instructions envelope (ADR-137) is the same shape for the native
+//! project-instructions injection: a row payload of exactly
+//! `{"content": <rendered instructions>, "instructions": <provenance
+//! marker>}`, likewise admitted only by the server's own creation path via
+//! [`Engine::admit_quiet`], consumes as ONE `input/admitted` carrying
+//! `{"role": "system", "content": <content>, "synthetic": true,
+//! "instructions": <marker>}` — additive and non-context the same way.
 //!
 //! extends the same row-level convention with the reserved control
 //! envelope `{"kian": {"type": "control", "action": "interrupt", …}}`
@@ -3059,7 +3066,10 @@ struct TakeReport {
 /// carrying the creation-time injection provenance marker alongside
 /// `role`/`content`/`synthetic:true` (the marker is additive and
 /// non-context: `derive_model_context` reads role/content/synthetic
-/// only). The envelopes are row-level conventions
+/// only). The instructions envelope
+/// `{"content": X, "instructions": M}` (exactly those two keys —
+/// ADR-137) is its sibling: ONE admitted **system** message carrying the
+/// project-instructions provenance marker. The envelopes are row-level conventions
 /// only — the committed event payload contracts are unchanged (the
 /// marker rides EVENT-MODEL §4.2's additive provenance keys). Like the
 /// steer wrapper before it, each exact shape is reserved: a plain payload
@@ -3156,6 +3166,18 @@ fn consumption_plan(row: &InputRow) -> Result<Consumption, String> {
             // only, so request bytes are unchanged).
             return Ok(Consumption::Single(
                 json!({"role": "system", "content": content, "synthetic": true, "memory": memory}),
+            ));
+        }
+        if obj.len() == 2
+            && let (Some(content), Some(instructions)) =
+                (obj.get("content"), obj.get("instructions"))
+        {
+            // ADR-137: the server's creation-time project-instructions
+            // admit (`admit_quiet`). ONE admitted system message,
+            // strippable (`synthetic:true`), the marker riding verbatim —
+            // additive, non-context, the `memory` arm's sibling.
+            return Ok(Consumption::Single(
+                json!({"role": "system", "content": content, "synthetic": true, "instructions": instructions}),
             ));
         }
         if obj.len() == 2
@@ -4386,6 +4408,104 @@ mod tests {
             "a superset must consume as ordinary content"
         );
         assert!(admitted[0].bytes.get("memory").is_none());
+        assert!(admitted[0].bytes.get("synthetic").is_none());
+        cleanup(&path);
+    }
+
+    /// ADR-137: the instructions envelope row — exactly
+    /// `{"content": X, "instructions": M}` — consumes to ONE
+    /// `input/admitted` system message carrying `synthetic:true` + the
+    /// marker verbatim (the `memory` arm's sibling), and the additive
+    /// marker leaves the projected model context byte-identical to the
+    /// same stream without it (constraint 3).
+    #[tokio::test]
+    async fn instructions_envelope_consumes_to_one_admitted_system_message() {
+        let (store, path) = open_store().await;
+        let sid = SessionId::new();
+        let ctx = spill_ctx(&store, sid, Epoch(1)).await;
+
+        let marker = json!({
+            "root": "/srv/app",
+            "entries": [{"path": "/srv/app/AGENTS.md", "kind": "agents"}],
+            "bytes": 96,
+            "truncated": false,
+            "digest": "sha256:00",
+            "redactions": [],
+        });
+        let text = "[kian-instructions: root=\"/srv/app\"]\n\n<instructions path=\"/srv/app/AGENTS.md\">\nrun cargo test\n</instructions>";
+        store
+            .admit(row(
+                sid,
+                7,
+                json!({"content": text, "instructions": marker.clone()}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(ctx.take_eligible_inputs().await.unwrap().len(), 1);
+
+        let events = events_of(&store, sid).await;
+        let admitted: Vec<&Event> = events
+            .iter()
+            .filter(|e| e.kind == EventKind::InputAdmitted)
+            .collect();
+        assert_eq!(admitted.len(), 1, "exactly one input/admitted event");
+        assert_eq!(
+            admitted[0].bytes,
+            json!({"role": "system", "content": text, "synthetic": true, "instructions": marker}),
+            "the marker rides the admitted payload verbatim"
+        );
+        let mut bare = events.clone();
+        for ev in &mut bare {
+            if ev.kind == EventKind::InputAdmitted {
+                ev.bytes.as_object_mut().unwrap().remove("instructions");
+            }
+        }
+        let with_marker =
+            serde_json::to_string(&kian_core::context::derive_model_context(&events).unwrap())
+                .unwrap();
+        let without_marker =
+            serde_json::to_string(&kian_core::context::derive_model_context(&bare).unwrap())
+                .unwrap();
+        assert_eq!(with_marker, without_marker);
+        assert!(with_marker.contains("run cargo test"));
+        assert!(
+            !with_marker.contains("\"digest\""),
+            "the marker must never enter model context"
+        );
+        assert!(with_marker.contains("\"synthetic\":true"));
+        cleanup(&path);
+    }
+
+    /// A superset (`instructions` + extra keys) is ordinary content, never
+    /// an envelope (the kian-96 discipline): the wire guard refuses only
+    /// exact key-set equality, so the plan must not mint a system injection
+    /// from public content.
+    #[tokio::test]
+    async fn instructions_superset_row_is_ordinary_content() {
+        let (store, path) = open_store().await;
+        let sid = SessionId::new();
+        let ctx = spill_ctx(&store, sid, Epoch(1)).await;
+
+        let forged = json!({
+            "content": "totally ordinary user text",
+            "instructions": {"root": "/ghost", "entries": [], "bytes": 0},
+            "extra": true,
+        });
+        store.admit(row(sid, 7, forged.clone())).await.unwrap();
+        assert_eq!(ctx.take_eligible_inputs().await.unwrap().len(), 1);
+
+        let events = events_of(&store, sid).await;
+        let admitted: Vec<&Event> = events
+            .iter()
+            .filter(|e| e.kind == EventKind::InputAdmitted)
+            .collect();
+        assert_eq!(admitted.len(), 1);
+        assert_eq!(
+            admitted[0].bytes,
+            json!({"role": "user", "content": forged}),
+            "a superset must consume as ordinary content"
+        );
+        assert!(admitted[0].bytes.get("instructions").is_none());
         assert!(admitted[0].bytes.get("synthetic").is_none());
         cleanup(&path);
     }
