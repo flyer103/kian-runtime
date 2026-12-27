@@ -518,7 +518,9 @@ impl Collector<'_> {
     /// end or until the shared scan
     /// budget ([`MAX_SKILL_SCAN`]) is spent; a directory the budget cuts
     /// before its end contributes no candidate — every child read from it is
-    /// a dropped name. A fully scanned directory contributes its
+    /// a dropped name — and so does one whose listing fails to read: a
+    /// `readdir` error is a skip naming the directory, never a clean end. A
+    /// fully scanned directory contributes its
     /// byte-order-smallest names within the remaining candidate budget
     /// ([`MAX_SKILL_CANDIDATES`]); a cut is one `entry_ceiling` skip naming
     /// the directory, every dropped name counted.
@@ -561,10 +563,18 @@ impl Collector<'_> {
         let mut dropped = 0usize;
         let mut read = 0usize;
         let mut complete = false;
+        let mut read_error: Option<std::io::Error> = None;
         while read < scan {
-            let Some(name) = children.next() else {
-                complete = true;
-                break;
+            let name = match children.next() {
+                Ok(Some(name)) => name,
+                Ok(None) => {
+                    complete = true;
+                    break;
+                }
+                Err(e) => {
+                    read_error = Some(e);
+                    break;
+                }
             };
             read += 1;
             if budget == 0 {
@@ -580,6 +590,10 @@ impl Collector<'_> {
             }
         }
         self.skill_scan -= read;
+        if let Some(e) = read_error {
+            self.skip(skills_dir, SkipReason::of(&e));
+            return;
+        }
         if !complete {
             self.skip_many(skills_dir, SkipReason::EntryCeiling, dropped + names.len());
             return;
@@ -831,38 +845,75 @@ fn open_contained(_: &Path, _: &Path, _: Handle) -> Result<std::fs::File, SkipRe
 /// The listing of a directory handle that passed [`prove_contained`]:
 /// `fdopendir` takes the handle over and every child is read from it —
 /// never from a path reopened after the proof. `.` and `..` are not
-/// children; the end of the directory is the end of the listing.
+/// children; the end of the directory is the end of the listing, and a read
+/// error is an error, never the end.
 #[cfg(unix)]
 struct Listing(*mut libc::DIR);
 
 #[cfg(unix)]
 impl Listing {
-    /// Takes ownership of the proved handle.
+    /// Takes ownership of the proved handle. `fdopendir` takes the
+    /// descriptor over only when it succeeds: a NULL return leaves it open
+    /// and owned by the `File`, which closes it — nothing leaks on error.
     fn open(dir: std::fs::File) -> std::io::Result<Self> {
-        use std::os::unix::io::IntoRawFd;
+        use std::os::unix::io::AsRawFd;
 
-        // `fdopendir` consumes the descriptor whether or not it succeeds.
-        let ptr = unsafe { libc::fdopendir(dir.into_raw_fd()) };
+        let ptr = unsafe { libc::fdopendir(dir.as_raw_fd()) };
         if ptr.is_null() {
             return Err(std::io::Error::last_os_error());
         }
+        std::mem::forget(dir);
         Ok(Self(ptr))
     }
 
-    /// The next child name, in the directory's own order.
-    fn next(&mut self) -> Option<OsString> {
+    /// The next child name, in the directory's own order: `Ok(None)` is the
+    /// directory's end; a `readdir` failure is `Err`, never a clean end.
+    fn next(&mut self) -> std::io::Result<Option<OsString>> {
         loop {
+            // `readdir` reports the end and an error alike as NULL; `errno`,
+            // cleared first, is the only thing that tells them apart.
+            unsafe { *errno_slot() = 0 }
             let entry = unsafe { libc::readdir(self.0) };
             if entry.is_null() {
-                return None;
+                return match unsafe { *errno_slot() } {
+                    0 => Ok(None),
+                    code => Err(std::io::Error::from_raw_os_error(code)),
+                };
             }
             let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
             if name == b"." || name == b".." {
                 continue;
             }
-            return Some(std::os::unix::ffi::OsStringExt::from_vec(name.to_vec()));
+            return Ok(Some(std::os::unix::ffi::OsStringExt::from_vec(
+                name.to_vec(),
+            )));
         }
     }
+}
+
+/// The thread's `errno` slot, by platform.
+#[cfg(all(
+    unix,
+    not(any(
+        target_vendor = "apple",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))
+))]
+fn errno_slot() -> *mut libc::c_int {
+    unsafe { libc::__errno_location() }
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "android", target_os = "freebsd"))]
+fn errno_slot() -> *mut libc::c_int {
+    unsafe { libc::__error() }
+}
+
+#[cfg(any(target_os = "openbsd", target_os = "netbsd"))]
+fn errno_slot() -> *mut libc::c_int {
+    unsafe { libc::__errno() }
 }
 
 #[cfg(unix)]
@@ -885,8 +936,8 @@ impl Listing {
         ))
     }
 
-    fn next(&mut self) -> Option<OsString> {
-        None
+    fn next(&mut self) -> std::io::Result<Option<OsString>> {
+        Ok(None)
     }
 }
 

@@ -53,7 +53,7 @@ hmac.workspace = true
 tracing-subscriber.workspace = true
 # the project-instructions discovery opens its candidates non-blocking and
 # proves the open handle's kind and real path (`fstat`, `fcntl`) through it.
-libc = "0.2"
+libc.workspace = true
 
 [dev-dependencies]
 kian-testkit = { path = "../kian-testkit" }
