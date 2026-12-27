@@ -87,6 +87,13 @@ fn online(id: &str, capabilities: &[&str]) -> MemberView {
     }
 }
 
+fn offline(id: &str, capabilities: &[&str]) -> MemberView {
+    MemberView {
+        state: MemberState::Offline,
+        ..online(id, capabilities)
+    }
+}
+
 fn digest_plan() -> JobPlan {
     serde_json::from_value(json!({
         "id": JOB,
@@ -4670,6 +4677,58 @@ async fn all_busy_defers_without_a_write_then_settles_no_candidate() {
             .is_some_and(|detail| detail.contains("all_busy"))
     );
     assert_eq!(dispatch_count(&harness), 1);
+}
+
+#[tokio::test]
+async fn all_offline_defers_without_a_write_then_settles_no_candidate() {
+    let plan: JobPlan = serde_json::from_value(json!({
+        "id": JOB,
+        "limits": {"deadline_ms": 20_000, "defer_budget_ms": 50},
+        "steps": [{
+            "id": "fetch",
+            "prompt": "fetch",
+            "timeout_ms": 1_000,
+            "verify": [{"check": "final_message_present"}]
+        }]
+    }))
+    .expect("a valid offline-wait plan");
+    let harness = harness_for(plan, vec![offline(WORKER, &["net.unrestricted"])], None);
+    let admitted = harness.world.run_events().len();
+    let mut stream = harness.driver.drive(context(&harness));
+
+    assert!(matches!(
+        next_outcome(&mut stream).await,
+        LoopOutcome::TurnDone
+    ));
+    assert_eq!(
+        harness.world.run_events().len(),
+        admitted,
+        "a deferred offline placement writes nothing"
+    );
+    assert_eq!(dispatch_count(&harness), 0);
+
+    let due = harness.world.now_ms() + 51;
+    *harness.world.clock.lock().expect("clock") = due;
+    assert!(matches!(
+        next_outcome(&mut stream).await,
+        LoopOutcome::TurnDone
+    ));
+    let verdicts = status::verdicts(&harness.world.run_events());
+    assert_eq!(verdicts.len(), 1);
+    assert_eq!(verdicts[0].outcome, Some(AttemptOutcome::Failed));
+    let event = harness
+        .world
+        .run_events()
+        .into_iter()
+        .find(|event| event.kind == EventKind::EvidenceVerdict)
+        .expect("the no-candidate verdict");
+    assert_eq!(event.bytes["checks"][0]["name"], "no_candidate");
+    assert!(
+        event.bytes["checks"][0]["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.starts_with("all_offline:"))
+    );
+    assert_eq!(dispatch_count(&harness), 0);
 }
 
 #[tokio::test]

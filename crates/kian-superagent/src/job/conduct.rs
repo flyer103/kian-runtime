@@ -3853,18 +3853,19 @@ async fn dispatch_agent(
         },
     ) {
         Ok(placement) => placement,
-        Err(PlacementRefusal::AllBusy { workers }) => {
+        Err(refusal @ (PlacementRefusal::AllBusy { .. } | PlacementRefusal::AllOffline { .. })) => {
             let now = deps.clock.now_ms();
             let due = defer_due_at(events, step, facts, attempt)
                 .saturating_add(marker.plan.limits.defer_budget_ms);
             if now >= due {
+                let reason = match &refusal {
+                    PlacementRefusal::AllOffline { .. } => "all_offline",
+                    _ => "all_busy",
+                };
                 let gate = failed_gate(
                     attempt,
                     NO_CANDIDATE_CHECK,
-                    Some(format!(
-                        "all_busy: every capable worker is busy: {}",
-                        workers.join(", ")
-                    )),
+                    Some(format!("{reason}: {}", refusal_detail(&refusal))),
                 );
                 return settle_step(port, marker, step, attempt, gate, AttemptOutcome::Failed)
                     .await;
