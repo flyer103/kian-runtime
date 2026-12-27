@@ -659,7 +659,7 @@ refuses to boot on an invalid entry; the server re-sanitizes (trim, drop invalid
 over-limit) **with one audit line and the registration still succeeds** — a bad declaration never
 fails the handshake and never grants authority. `agents` (v4, optional): an ordered array of
 `{"name":<string>,"version":<string>}` where `name` is one of the closed set
-`codex | claude | dsh | hermes | kimi` (≤16 bytes, unique) and `version` is the adapter's sanitized
+`codex | claude | dsh | hermes | kimi | pi` (≤16 bytes, unique) and `version` is the adapter's sanitized
 `--version` line (≤64 bytes); at most 8 entries; omitted when empty. The worker declares only
 adapters whose startup probe succeeded, so the list is evidence of a successful probe at registration
 time — never authority and never a live guarantee. The server re-sanitizes (trim, drop unknown names,
@@ -719,7 +719,7 @@ re-checks the rule. Read and write bodies are bounded at 1 MiB each; a larger bo
 a failure onto the same honest `{"error": …}` tool result the local tools produce.
 
 `AgentCommand` (v4, widened at v5 by [ADR-128](decisions/ADR-128-worker-agent-bounds-progress-resume.md)):
-`{"agent":"codex"|"claude"|"dsh"|"hermes"|"kimi","prompt":"<string>","cwd":<string>|null,"timeout_ms":<u64>|null}`, plus the optional `"session_id":<string>` and `"priority":<integer>` members.
+`{"agent":"codex"|"claude"|"dsh"|"hermes"|"kimi"|"pi","prompt":"<string>","cwd":<string>|null,"timeout_ms":<u64>|null}`, plus the optional `"session_id":<string>` and `"priority":<integer>` members.
 `prompt` is bounded at 256 KiB and refused by the server before a queue row exists; `cwd` is
 non-empty and never contains `..` (the §WORKER-MODEL 6 rule: a lexical guard, not a sandbox);
 `timeout_ms` is the worker's kill bound, clamped to 1 000…21 600 000 with `agents.timeout_ms`

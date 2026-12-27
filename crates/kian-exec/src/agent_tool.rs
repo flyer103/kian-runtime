@@ -486,7 +486,7 @@ fn parse_agent_command(
         .ok_or_else(|| ToolError::InvalidCall("'agent' must be a non-empty string".into()))?;
     if AgentKind::parse(agent).is_none() {
         return Err(ToolError::InvalidCall(format!(
-            "unknown agent {agent:?} (use codex | claude | dsh | hermes | kimi)"
+            "unknown agent {agent:?} (use codex | claude | dsh | hermes | kimi | pi)"
         )));
     }
     let prompt = args
@@ -546,7 +546,7 @@ mod tests {
             vec!["agent_run", "agent_start", "agent_status", "agent_list"]
         );
         let text = serde_json::to_string(&schemas).expect("schemas serialize");
-        for name in ["codex", "claude", "dsh", "hermes", "kimi"] {
+        for name in ["codex", "claude", "dsh", "hermes", "kimi", "pi"] {
             assert!(
                 !text.contains(name),
                 "a schema must not bake in the adapter name {name}"

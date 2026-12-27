@@ -24,7 +24,7 @@ stream, control (steer/interrupt), recovery, audit and the channel/thread plumbi
 substrate never fights the harness over the interaction layer ([SPEC](../docs/SPEC.md) §1).
 
 Worker-side agent runs are **not** bridges. A worker-declared local agent
-(`codex`, `claude`, `dsh`, `hermes`, `kimi`) invoked by `agent_run` on a BYOM endpoint runs on the
+(`codex`, `claude`, `dsh`, `hermes`, `kimi`, `pi`) invoked by `agent_run` on a BYOM endpoint runs on the
 worker machine as one subprocess under the worker's own full-access launch policy and returns one
 tool result: no `LoopDriver`, no event mapping, no control frames, no bridge marker
 ([WORKER-MODEL](WORKER-MODEL.md) §4.6,

@@ -1204,10 +1204,10 @@ graph LR
     ADR-021 §Deferred); a second server is a different deployment with a different membership. The
     shared token also does **not** prove per-worker identity (any holder may claim any id) — an
     accepted single-operator limitation; mTLS is the planned fix.
-  - **Worker-delegated local agents** (ADR-125, widened in ADR-128; semantics
+  - **Worker-delegated local agents** (ADR-125, widened in ADR-128, `pi` added by ADR-135; semantics
     [`WORKER-MODEL.md`](WORKER-MODEL.md) §4.6, wire [`API-CONTRACT.md`](API-CONTRACT.md)
     §8.1/§8.3/§8.9). A `kiand` worker probes its machine's coding agents at startup (`codex`,
-    `claude`, `dsh`, `hermes`, `kimi` — a successful `--version` run is the only evidence),
+    `claude`, `dsh`, `hermes`, `kimi`, `pi` — a successful `--version` run is the only evidence),
     declares the probed set on `register`, and executes `agent_command` runs as a third command
     family on the existing durable queue (`exec_queue.kind = 'agent'`; `async_jobs.kind` for the
     async pair). The server sends the adapter name, the prompt, an optional working directory, a

@@ -90,6 +90,31 @@ impl Capture {
         }
     }
 
+    fn add_usage(&self, add: AgentUsage) {
+        fn add_count(slot: &mut Option<u64>, delta: Option<u64>) {
+            if let Some(delta) = delta {
+                *slot = Some(slot.unwrap_or(0).saturating_add(delta));
+            }
+        }
+        let mut state = self.state.lock().unwrap();
+        let acc = state.usage.get_or_insert_with(AgentUsage::default);
+        add_count(&mut acc.input_tokens, add.input_tokens);
+        add_count(&mut acc.output_tokens, add.output_tokens);
+        add_count(&mut acc.cache_read_tokens, add.cache_read_tokens);
+        add_count(&mut acc.cache_write_tokens, add.cache_write_tokens);
+        add_count(&mut acc.reasoning_tokens, add.reasoning_tokens);
+        add_count(&mut acc.total_tokens, add.total_tokens);
+        if let Some(cost) = add.cost_usd {
+            acc.cost_usd = Some(acc.cost_usd.unwrap_or(0.0) + cost);
+        }
+        if add.model.is_some() {
+            acc.model = add.model;
+        }
+        if add.provider.is_some() {
+            acc.provider = add.provider;
+        }
+    }
+
     fn remember_final(&self, text: &str) {
         if !text.trim().is_empty() {
             self.state.lock().unwrap().final_text = Some(text.trim().to_string());
@@ -112,6 +137,7 @@ impl Capture {
             AgentKind::Dsh => self.feed_dsh(&value),
             AgentKind::Kimi => self.feed_kimi(&value),
             AgentKind::Hermes => {}
+            AgentKind::Pi => self.feed_pi(&value),
         }
     }
 
@@ -250,6 +276,47 @@ impl Capture {
             _ => {}
         }
     }
+
+    fn feed_pi(&self, value: &serde_json::Value) {
+        match value.get("type").and_then(|t| t.as_str()) {
+            Some("session") => self.remember_session(string_at(value, "id")),
+            Some("tool_execution_start") => {
+                let name = string_at(value, "toolName").unwrap_or("tool");
+                self.emit(AgentPhase::Tool, &format!("tool: {name}"));
+            }
+            Some("message_end") => {
+                let Some(message) = value.get("message") else {
+                    return;
+                };
+                if message.get("role").and_then(|r| r.as_str()) != Some("assistant") {
+                    return;
+                }
+                let Some(content) = message.get("content").and_then(|c| c.as_array()) else {
+                    return;
+                };
+                let parts: Vec<&str> = content
+                    .iter()
+                    .filter_map(|item| match item.get("type").and_then(|t| t.as_str()) {
+                        Some("text") => item.get("text").and_then(|t| t.as_str()),
+                        _ => None,
+                    })
+                    .filter(|text| !text.trim().is_empty())
+                    .collect();
+                if !parts.is_empty() {
+                    let text = parts.join("\n");
+                    self.emit(AgentPhase::Output, &text);
+                    self.remember_final(&text);
+                }
+                if let Some(usage) = message.get("usage") {
+                    let mut parsed = usage_from_pi(usage);
+                    parsed.model = string_at(message, "model").map(str::to_string);
+                    parsed.provider = string_at(message, "provider").map(str::to_string);
+                    self.add_usage(parsed);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn string_at<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a str> {
@@ -293,6 +360,24 @@ fn usage_from_camel(usage: &serde_json::Value) -> AgentUsage {
         reasoning_tokens: number_at(usage, "reasoningTokens"),
         total_tokens: number_at(usage, "totalTokens"),
         cost_usd: None,
+        model: None,
+        provider: None,
+    }
+}
+
+/// pi JSON-mode usage: camelCase token counters and a `cost` object.
+fn usage_from_pi(usage: &serde_json::Value) -> AgentUsage {
+    AgentUsage {
+        input_tokens: number_at(usage, "input"),
+        output_tokens: number_at(usage, "output"),
+        cache_read_tokens: number_at(usage, "cacheRead"),
+        cache_write_tokens: number_at(usage, "cacheWrite"),
+        reasoning_tokens: number_at(usage, "reasoning"),
+        total_tokens: number_at(usage, "totalTokens"),
+        cost_usd: usage
+            .get("cost")
+            .and_then(|cost| cost.get("total"))
+            .and_then(|total| total.as_f64()),
         model: None,
         provider: None,
     }
@@ -866,6 +951,22 @@ fn launch_argv(
             argv.push("--output-format".into());
             argv.push("stream-json".into());
         }
+        AgentKind::Pi => {
+            // Pi runs one prompt non-interactively in JSON mode: a session
+            // header (`id`) followed by JSONL session events, then exit.
+            // `--session-id` opens or creates that id in the current cwd.
+            argv.push("--mode".into());
+            argv.push("json".into());
+            if let Some(model) = model {
+                argv.push("--model".into());
+                argv.push(model.to_string());
+            }
+            if let Some(session) = session {
+                argv.push("--session-id".into());
+                argv.push(session.to_string());
+            }
+            argv.push(cmd.prompt.clone());
+        }
     }
     argv
 }
@@ -1152,6 +1253,7 @@ mod tests {
             (AgentKind::Dsh, "-m"),
             (AgentKind::Hermes, "-m"),
             (AgentKind::Kimi, "-m"),
+            (AgentKind::Pi, "--model"),
         ] {
             let argv = launch_argv(kind, &command(kind, None), None, None, Some("model-x"));
             assert!(
@@ -1231,6 +1333,15 @@ mod tests {
             kimi,
             vec!["-p", "summarize the diff", "--output-format", "stream-json"]
         );
+
+        let pi = launch_argv(
+            AgentKind::Pi,
+            &command(AgentKind::Pi, None),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(pi, vec!["--mode", "json", "summarize the diff"]);
     }
 
     #[test]
@@ -1243,6 +1354,7 @@ mod tests {
             (AgentKind::Dsh, ["--session-id", "sess-1"]),
             (AgentKind::Hermes, ["--resume", "sess-1"]),
             (AgentKind::Kimi, ["--session", "sess-1"]),
+            (AgentKind::Pi, ["--session-id", "sess-1"]),
         ] {
             cmd.agent = kind.as_str().to_string();
             let argv = launch_argv(kind, &cmd, None, None, None);
@@ -1301,6 +1413,34 @@ mod tests {
         let state = kimi.state.lock().unwrap().clone();
         assert_eq!(state.session_id.as_deref(), Some("kimi-1"));
         assert_eq!(state.final_text.as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn pi_stream_is_read_for_session_usage_and_text() {
+        let pi = Capture::new(AgentKind::Pi, None);
+        pi.feed_line(r#"{"type":"session","version":3,"id":"pi-1","cwd":"/tmp"}"#);
+        pi.feed_line(r#"{"type":"tool_execution_start","toolName":"bash"}"#);
+        pi.feed_line(
+            r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"x"},{"type":"text","text":"first"}],"provider":"zai","model":"glm-5.4","usage":{"input":10,"output":2,"cacheRead":1,"reasoning":3,"totalTokens":13,"cost":{"total":0.5}}}}"#,
+        );
+        pi.feed_line(
+            r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"final"}],"provider":"zai","model":"glm-5.4","usage":{"input":5,"output":1,"totalTokens":6,"cost":{"total":0.25}}}}"#,
+        );
+        pi.feed_line(
+            r#"{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"ignored"}]}}"#,
+        );
+        let state = pi.state.lock().unwrap().clone();
+        assert_eq!(state.session_id.as_deref(), Some("pi-1"));
+        assert_eq!(state.final_text.as_deref(), Some("final"));
+        let usage = state.usage.unwrap();
+        assert_eq!(usage.input_tokens, Some(15));
+        assert_eq!(usage.output_tokens, Some(3));
+        assert_eq!(usage.cache_read_tokens, Some(1));
+        assert_eq!(usage.reasoning_tokens, Some(3));
+        assert_eq!(usage.total_tokens, Some(19));
+        assert_eq!(usage.cost_usd, Some(0.75));
+        assert_eq!(usage.model.as_deref(), Some("glm-5.4"));
+        assert_eq!(usage.provider.as_deref(), Some("zai"));
     }
 
     #[test]
