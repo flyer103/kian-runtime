@@ -75,12 +75,15 @@ climbs with `..` but lands back inside `app`, so it is followed, while `app/AGEN
 (the parent's own file is still injected when the walk reaches that directory). A skills
 directory is enumerated only when its own canonical target does. The bytes are read from the
 handle opened once on that validated canonical target, never from a path reopened after the
-validation. The proof is made on that handle, never on the path: an `fstat` of the open
-descriptor must report the kind of node the open set out to produce (anything else is refused as
-`io`), and the descriptor's own path as the kernel gives it — the `/proc/self/fd` link on Linux,
-`F_GETPATH` on Apple platforms — must lie inside the discovery directory as the walk received
-it, canonicalized once at assembly and never re-resolved at the open, since a re-resolution
-follows whatever symlink a swap has put in the path. A swap of the candidate, of its parent or
+validation. The proof is made on that handle, never on the path: an `fstat` of the open descriptor must
+report the kind of node the open set out to produce, the mask compared in `mode_t` — the
+mask's own type on every unix target, `st_mode` being `c_uint` on 32-bit Android — and
+anything else is refused as `io`. The descriptor's own path as the kernel gives it — the
+`/proc/self/fd` link on Linux, `F_GETPATH` on Apple platforms, and no way at all on any
+other unix target, Android included, whose proof therefore fails closed — must lie inside
+the discovery directory as the walk received it, canonicalized once at assembly and never
+re-resolved at the open, since a re-resolution follows whatever symlink a swap has put in
+the path. A swap of the candidate, of its parent or
 of the discovery directory itself between the check and the open therefore lands the handle
 outside the directory and is `escapes_root`: never read, never listed, whatever the path says
 now. A skills directory is opened and proved as a directory handle by the same rule and is
@@ -219,7 +222,7 @@ consumption arm, the public wire guard and the fork inverter — the same three 
 | crash during discovery (before the admit) | no row | creation proceeds without instructions; nothing partial exists on the stream |
 | a pending inbox row in the restart window (durable, not yet consumed, so no `input/admitted` to show) | the instructions row lands behind the user prompt and the drain consumes the prompt first | freshness also requires no unconsumed row (`has_unconsumed_inputs`): the session receives no injection at all |
 | a repository `AGENTS.md` is a symlink out of the tree (`/etc/passwd`, `~/.ssh/id_rsa`) | the target's bytes are read, injected and persisted | rejected as `escapes_root` before any read: the canonical target must lie inside the discovery directory the candidate was found under, and so must a skills directory before it is enumerated |
-| the candidate, its parent or the discovery directory itself is swapped to an out-of-tree symlink between the containment check and the read | the validated path is trusted, the swapped target is read | the read comes from the handle opened once on the validated canonical target and proved on that handle before a byte is read: `fstat` reports the kind of node the open set out to produce, and the kernel's own path for the descriptor (`/proc/self/fd` on Linux, `F_GETPATH` on Apple platforms) lies inside the discovery directory as the walk received it, resolved at assembly and never re-resolved; a skills directory is opened, proved and listed the same way, so a swap contributes no child; a platform that can resolve an open handle neither way fails closed (`io`, nothing read or listed) |
+| the candidate, its parent or the discovery directory itself is swapped to an out-of-tree symlink between the containment check and the read | the validated path is trusted, the swapped target is read | the read comes from the handle opened once on the validated canonical target and proved on that handle before a byte is read: `fstat` reports the kind of node the open set out to produce, and the kernel's own path for the descriptor (`/proc/self/fd` on Linux, `F_GETPATH` on Apple platforms; any other unix target, Android included, resolves it neither way and fails closed) lies inside the discovery directory as the walk received it, resolved at assembly and never re-resolved; a skills directory is opened, proved and listed the same way, so a swap contributes no child; a platform that can resolve an open handle neither way fails closed (`io`, nothing read or listed) |
 | the walk reaches `/` (no `.git` above the root) and `/AGENTS.md` is a symlink to `/etc/passwd` | containment in `/` is vacuous, so the host's root file is read | `/` is never a discovery directory: the ancestor walk stops before it and a root that resolves to `/` discovers nothing |
 | a tree of thousands of one-byte skills with long paths, across a deep ancestor chain | an unbounded enumeration, render, event and marker | `MAX_SKILL_SCAN` bounds the children one discovery reads to 4096 in total across every skills directory (an over-budget directory contributes no candidate), `MAX_SKILL_CANDIDATES` bounds the candidates retained to the byte-order-smallest 1024, and `MAX_ENTRIES` stops injection at 64 reads (a later real file is `entry_ceiling`, never read); the framing budget omits what does not fit, every path is cut to `MAX_PATH_BYTES`, the lists name 16 each and `counts` is exact |
 | two creators bootstrap the same derived id concurrently | two rows? | one idempotency key (`instructions-inject:<session>`): the second admit dedupes at the store |

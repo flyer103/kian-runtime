@@ -778,7 +778,9 @@ fn handle_is(handle: std::os::unix::io::RawFd, kind: Handle) -> bool {
         Handle::File => libc::S_IFREG,
         Handle::Dir => libc::S_IFDIR,
     };
-    meta.st_mode & libc::S_IFMT == wanted
+    // `st_mode` is `c_uint` on 32-bit Android and `mode_t` elsewhere, so the mask is
+    // compared in `mode_t`, the type of `S_IFMT` and of `wanted`, on every unix target.
+    (meta.st_mode as libc::mode_t) & libc::S_IFMT == wanted
 }
 
 /// The kernel's own path of an open handle: where the inode it would read
