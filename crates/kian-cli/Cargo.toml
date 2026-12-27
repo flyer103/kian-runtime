@@ -51,6 +51,9 @@ hmac.workspace = true
 # the serve binary installs a tracing subscriber (RUST_LOG,
 # default warn) so the resident re-arm succession note has an audience.
 tracing-subscriber.workspace = true
+# the project-instructions discovery opens its candidates non-blocking and
+# proves the open handle's kind and real path (`fstat`, `fcntl`) through it.
+libc = "0.2"
 
 [dev-dependencies]
 kian-testkit = { path = "../kian-testkit" }

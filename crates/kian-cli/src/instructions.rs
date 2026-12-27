@@ -14,14 +14,15 @@
 //! must lie inside the canonicalized discovery directory it was found under (a
 //! symlink whose target lies elsewhere is `escapes_root`, never opened), and
 //! the bytes come from a handle, never from a path reopened after validation:
-//! the validated canonical target is opened once and, on Linux, the open
-//! handle itself is proved to lie inside that directory (its real path is
-//! resolved through `/proc/self/fd`) before a byte is read from it; the
-//! directory is the one resolved at assembly and is never re-resolved, so a
-//! swap of the candidate, its parent or the directory itself after the
-//! validation is refused. A skills
-//! directory is listed only while its path still resolves to the validated
-//! canonical target, and the listing of one discovery shares two budgets: a
+//! the validated canonical target is opened once, non-blocking, and the open
+//! handle itself is proved to lie inside that directory before a byte is read
+//! from it or a child is listed from it (its real path as the kernel holds it:
+//! through `/proc/self/fd` on Linux, `F_GETPATH` on Apple platforms; where no
+//! such proof exists nothing is read); the directory is the one resolved at
+//! assembly and is never re-resolved, so a swap of the candidate, its parent
+//! or the directory itself after the validation is refused. A skills
+//! directory is listed from the handle that passed that proof, never from a
+//! path resolved again, and the listing of one discovery shares two budgets: a
 //! scan budget ([`MAX_SKILL_SCAN`]) over the children read from every skills
 //! directory, and a candidate budget ([`MAX_SKILL_CANDIDATES`]) over the
 //! smallest names retained. A directory the scan budget cuts before its end
@@ -509,10 +510,12 @@ impl Collector<'_> {
     /// unreadable one is a skip; one whose canonical target lies outside
     /// `dir` is `escapes_root` and is never listed. Once the discovery's scan
     /// budget is spent no further directory is listed — one that exists is one
-    /// `entry_ceiling` skip naming it. The directory is listed from its
-    /// canonical target and, once the listing is open, its path must still
-    /// resolve to that target, else it is `escapes_root` and no child is
-    /// used. The listing runs to the directory's end or until the shared scan
+    /// `entry_ceiling` skip naming it. The directory is opened once on its
+    /// canonical target and listed from that handle alone, once the handle
+    /// itself has passed [`prove_contained`] as a directory inside `dir`; a
+    /// swap that lands the handle elsewhere is `escapes_root` and no child is
+    /// used, whatever the path says now. The listing runs to the directory's
+    /// end or until the shared scan
     /// budget ([`MAX_SKILL_SCAN`]) is spent; a directory the budget cuts
     /// before its end contributes no candidate — every child read from it is
     /// a dropped name. A fully scanned directory contributes its
@@ -537,18 +540,21 @@ impl Collector<'_> {
             return;
         }
         after_canonicalize(&canonical);
-        let mut children = match std::fs::read_dir(&canonical) {
+        let proved = match open_contained(&canonical, dir, Handle::Dir) {
+            Ok(proved) => proved,
+            Err(SkipReason::NotFound) => return,
+            Err(reason) => {
+                self.skip(skills_dir, reason);
+                return;
+            }
+        };
+        let mut children = match Listing::open(proved) {
             Ok(children) => children,
-            Err(e) if is_absent(&e) => return,
             Err(e) => {
                 self.skip(skills_dir, SkipReason::of(&e));
                 return;
             }
         };
-        if std::fs::canonicalize(skills_dir).ok().as_deref() != Some(canonical.as_path()) {
-            self.skip(skills_dir, SkipReason::EscapesRoot);
-            return;
-        }
         let scan = self.skill_scan;
         let budget = self.skill_budget;
         let mut names: BTreeSet<OsString> = BTreeSet::new();
@@ -556,13 +562,11 @@ impl Collector<'_> {
         let mut read = 0usize;
         let mut complete = false;
         while read < scan {
-            let Some(child) = children.next() else {
+            let Some(name) = children.next() else {
                 complete = true;
                 break;
             };
             read += 1;
-            let Ok(child) = child else { continue };
-            let name = child.file_name();
             if budget == 0 {
                 dropped += 1;
                 continue;
@@ -637,7 +641,7 @@ impl Collector<'_> {
             }
         }
         after_canonicalize(&canonical);
-        let mut file = match open_contained(&canonical, dir) {
+        let mut file = match open_contained(&canonical, dir, Handle::File) {
             Ok(file) => file,
             Err(reason) => {
                 self.skip(candidate, reason);
@@ -679,46 +683,211 @@ impl Collector<'_> {
     }
 }
 
+/// What a contained open sets out to produce: a regular file to read from,
+/// or a directory to list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Handle {
+    File,
+    Dir,
+}
+
 /// Opens the validated canonical target once and returns the handle the
-/// entry is read from — after proving, through the handle itself, that the
-/// inode it would read lies inside the discovery directory `dir`: on Linux
-/// the kernel's own path for the open file is resolved through
-/// `/proc/self/fd` and must lie under `dir` as the walk received it — the
-/// canonical directory resolved at assembly, never re-resolved here, since
-/// a path re-resolved after the validation follows whatever symlink the
-/// swap put in its place. A swap of the candidate, of its parent or of the
-/// discovery directory itself between the validation and the open is
-/// `escapes_root` and is never read, whatever the path says now. The
-/// handle must be a regular file (anything else is `io`: the stat a moment
-/// ago said regular). An unverifiable handle is never read.
-#[cfg(target_os = "linux")]
-fn open_contained(canonical: &Path, dir: &Path) -> Result<std::fs::File, SkipReason> {
+/// entry is read from or listed — the one open both go through. It is
+/// non-blocking (and a directory is opened as one), so a FIFO or a device
+/// swapped into the target's place cannot hold the session's creation
+/// hostage: it opens at once, and anything but the kind of node the open set
+/// out to produce is `io` and is refused — the stat a moment ago said
+/// regular. The handle must then pass [`prove_contained`] before a byte is
+/// read from it or a child is listed; only then is the non-blocking flag
+/// cleared again, so a regular file reads as it always did. A target gone
+/// at the open is `not_found`. An unverifiable handle is never read.
+#[cfg(unix)]
+fn open_contained(canonical: &Path, dir: &Path, kind: Handle) -> Result<std::fs::File, SkipReason> {
+    use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
 
-    let file = std::fs::File::open(canonical).map_err(|e| SkipReason::of(&e))?;
-    if !file.metadata().map_err(|e| SkipReason::of(&e))?.is_file() {
-        return Err(SkipReason::Io);
-    }
-    let opened = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
-        .map_err(|e| SkipReason::of(&e))?;
-    if !contained(dir, &opened) {
-        return Err(SkipReason::EscapesRoot);
-    }
+    let directory = if kind == Handle::Dir {
+        libc::O_DIRECTORY
+    } else {
+        0
+    };
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | directory)
+        .open(canonical)
+    {
+        Ok(file) => file,
+        Err(e) if is_absent(&e) => return Err(SkipReason::NotFound),
+        Err(e) => return Err(SkipReason::of(&e)),
+    };
+    prove_contained(file.as_raw_fd(), kind, dir)?;
+    clear_nonblocking(file.as_raw_fd())?;
     Ok(file)
 }
 
-/// The portable open: the validated canonical target is opened once, the
-/// handle must be a regular file, and the entry is read from that handle —
-/// never from a path reopened after validation. The handle's own path
-/// cannot be resolved here, so a swap of the validated path between the
-/// validation and the open is not detected on these platforms.
-#[cfg(not(target_os = "linux"))]
-fn open_contained(canonical: &Path, _dir: &Path) -> Result<std::fs::File, SkipReason> {
-    let file = std::fs::File::open(canonical).map_err(|e| SkipReason::of(&e))?;
-    if !file.metadata().map_err(|e| SkipReason::of(&e))?.is_file() {
+/// The proof every contained open passes on the handle itself: an `fstat`
+/// on the open descriptor must report the kind of node the open set out to
+/// produce, and the kernel's own path for that descriptor ([`handle_path`])
+/// must lie inside the discovery directory `dir` as the walk received it —
+/// the canonical directory resolved at assembly, never re-resolved, since a
+/// path re-resolved after the validation follows whatever symlink the swap
+/// put in its place. A swap of the candidate, of its parent or of the
+/// discovery directory itself between the validation and the open lands the
+/// handle elsewhere, and that is `escapes_root`: never read, never listed,
+/// whatever the path says now. A descriptor whose kind or path cannot be
+/// established is `io` and is never read either.
+#[cfg(unix)]
+fn prove_contained(
+    handle: std::os::unix::io::RawFd,
+    kind: Handle,
+    dir: &Path,
+) -> Result<(), SkipReason> {
+    if !handle_is(handle, kind) {
         return Err(SkipReason::Io);
     }
-    Ok(file)
+    match handle_path(handle) {
+        Ok(opened) if contained(dir, &opened) => Ok(()),
+        Ok(_) => Err(SkipReason::EscapesRoot),
+        Err(_) => Err(SkipReason::Io),
+    }
+}
+
+/// Whether the open descriptor is the kind of node asked for, by `fstat` on
+/// the descriptor itself — never a path.
+#[cfg(unix)]
+fn handle_is(handle: std::os::unix::io::RawFd, kind: Handle) -> bool {
+    let mut meta: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(handle, &mut meta) } != 0 {
+        return false;
+    }
+    let wanted = match kind {
+        Handle::File => libc::S_IFREG,
+        Handle::Dir => libc::S_IFDIR,
+    };
+    meta.st_mode & libc::S_IFMT == wanted
+}
+
+/// The kernel's own path of an open handle: where the inode it would read
+/// or list really lies, whatever the tree's paths say now.
+///
+/// On Linux it is the kernel's link for the descriptor under
+/// `/proc/self/fd`.
+#[cfg(target_os = "linux")]
+fn handle_path(handle: std::os::unix::io::RawFd) -> std::io::Result<PathBuf> {
+    std::fs::read_link(format!("/proc/self/fd/{handle}"))
+}
+
+/// On Apple platforms `F_GETPATH` is the kernel's path of the open vnode:
+/// the target itself, never a link followed on the way to it.
+#[cfg(target_vendor = "apple")]
+fn handle_path(handle: std::os::unix::io::RawFd) -> std::io::Result<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut path = [0u8; libc::MAXPATHLEN as usize];
+    if unsafe { libc::fcntl(handle, libc::F_GETPATH, path.as_mut_ptr()) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let len = path.iter().position(|&b| b == 0).unwrap_or(path.len());
+    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(&path[..len])))
+}
+
+/// Platform limitation: no portable way exists here to resolve the path of
+/// an open handle (no `/proc/self/fd`, no `F_GETPATH`), so a handle cannot
+/// be proved to lie inside the discovery directory. The proof fails closed
+/// — every candidate is `io` and nothing is read or listed — rather than
+/// trust a path re-resolved after the validation, which follows whatever
+/// symlink a swap put in its place.
+#[cfg(all(unix, not(any(target_os = "linux", target_vendor = "apple"))))]
+fn handle_path(_: std::os::unix::io::RawFd) -> std::io::Result<PathBuf> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "the path of an open handle cannot be resolved on this platform",
+    ))
+}
+
+/// Clears the non-blocking flag the open set: the bytes of a regular file
+/// are read exactly as before the open was hardened.
+#[cfg(unix)]
+fn clear_nonblocking(handle: std::os::unix::io::RawFd) -> Result<(), SkipReason> {
+    let flags = unsafe { libc::fcntl(handle, libc::F_GETFL) };
+    if flags == -1 {
+        return Err(SkipReason::Io);
+    }
+    if flags & libc::O_NONBLOCK != 0
+        && unsafe { libc::fcntl(handle, libc::F_SETFL, flags & !libc::O_NONBLOCK) } == -1
+    {
+        return Err(SkipReason::Io);
+    }
+    Ok(())
+}
+
+/// Platform limitation: off Unix no handle proof is made, so nothing is
+/// opened — every candidate is `io` and nothing is injected.
+#[cfg(not(unix))]
+fn open_contained(_: &Path, _: &Path, _: Handle) -> Result<std::fs::File, SkipReason> {
+    Err(SkipReason::Io)
+}
+
+/// The listing of a directory handle that passed [`prove_contained`]:
+/// `fdopendir` takes the handle over and every child is read from it —
+/// never from a path reopened after the proof. `.` and `..` are not
+/// children; the end of the directory is the end of the listing.
+#[cfg(unix)]
+struct Listing(*mut libc::DIR);
+
+#[cfg(unix)]
+impl Listing {
+    /// Takes ownership of the proved handle.
+    fn open(dir: std::fs::File) -> std::io::Result<Self> {
+        use std::os::unix::io::IntoRawFd;
+
+        // `fdopendir` consumes the descriptor whether or not it succeeds.
+        let ptr = unsafe { libc::fdopendir(dir.into_raw_fd()) };
+        if ptr.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self(ptr))
+    }
+
+    /// The next child name, in the directory's own order.
+    fn next(&mut self) -> Option<OsString> {
+        loop {
+            let entry = unsafe { libc::readdir(self.0) };
+            if entry.is_null() {
+                return None;
+            }
+            let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+            if name == b"." || name == b".." {
+                continue;
+            }
+            return Some(std::os::unix::ffi::OsStringExt::from_vec(name.to_vec()));
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Listing {
+    fn drop(&mut self) {
+        let _ = unsafe { libc::closedir(self.0) };
+    }
+}
+
+/// Platform limitation: off Unix no listing is ever reached.
+#[cfg(not(unix))]
+struct Listing;
+
+#[cfg(not(unix))]
+impl Listing {
+    fn open(_: std::fs::File) -> std::io::Result<Self> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "no handle proof off unix",
+        ))
+    }
+
+    fn next(&mut self) -> Option<OsString> {
+        None
+    }
 }
 
 /// Runs the test hooks between the validation of a canonical target and its
@@ -2599,10 +2768,11 @@ mod tests {
         );
     }
 
-    /// The check-then-use race on a skills directory: the directory symlink is
-    /// swapped to point out of the tree after its target was validated and
-    /// before the listing. Once the listing is open the path no longer
-    /// resolves to the validated target, so the directory is `escapes_root`
+    /// The check-then-use race on a skills directory: the validated target
+    /// directory itself is renamed out of the tree and a symlink to a
+    /// directory outside is left in its place after the validation and
+    /// before the listing. The open follows the swapped path, and the
+    /// handle's own path lies outside `dir`: the directory is `escapes_root`
     /// and no child is used — neither the swapped target's nor the validated
     /// one's.
     #[test]
@@ -2617,12 +2787,13 @@ mod tests {
         std::os::unix::fs::symlink(root.join("real-skills"), &link).unwrap();
         let expected = canon(&root.join("real-skills"));
         let secret = canon(&base.join("outside/skills"));
+        let moved = base.join("moved");
         let _hook = {
-            let (link, secret, expected) = (link.clone(), secret.clone(), expected.clone());
+            let (expected, secret, moved) = (expected.clone(), secret.clone(), moved.clone());
             CanonicalHook::install(move |canonical| {
                 if canonical == expected {
-                    std::fs::remove_file(&link).unwrap();
-                    std::os::unix::fs::symlink(&secret, &link).unwrap();
+                    std::fs::rename(canonical, &moved).unwrap();
+                    std::os::unix::fs::symlink(&secret, canonical).unwrap();
                 }
             })
         };
@@ -2631,6 +2802,10 @@ mod tests {
             std::fs::canonicalize(&link).unwrap(),
             secret,
             "the swap really happened before the listing"
+        );
+        assert!(
+            moved.join("x/SKILL.md").is_file(),
+            "the validated target was moved away, not deleted"
         );
         assert_eq!(labels(&found), ["AGENTS.md:root"], "no child of either");
         assert_eq!(
@@ -2653,6 +2828,126 @@ mod tests {
             rendered.marker
         );
         assert!(rendered.text.contains("(escapes_root)"));
+    }
+
+    /// The other side of the same race: only the link is swapped to point out
+    /// of the tree after the target was validated, and the target itself is
+    /// untouched — so the handle opened on the canonical target is the
+    /// validated directory inside `dir` and is listed. The bytes injected are
+    /// the validated target's, never the swapped link's, and nothing is an
+    /// escape: a directory is judged by its handle, exactly as a file is.
+    #[test]
+    fn a_skills_directory_whose_link_is_swapped_is_listed_from_its_validated_target() {
+        let base = tree("swap-dir-link");
+        let root = base.join("root");
+        std::fs::create_dir_all(root.join(".agents")).unwrap();
+        write(&root.join("real-skills/x/SKILL.md"), b"validated target");
+        write(&base.join("outside/skills/y/SKILL.md"), b"SWAPPED SECRET");
+        write(&root.join("AGENTS.md"), b"root");
+        let link = root.join(".agents/skills");
+        std::os::unix::fs::symlink(root.join("real-skills"), &link).unwrap();
+        let expected = canon(&root.join("real-skills"));
+        let secret = canon(&base.join("outside/skills"));
+        let _hook = {
+            let (link, secret, expected) = (link.clone(), secret.clone(), expected.clone());
+            CanonicalHook::install(move |canonical| {
+                if canonical == expected {
+                    std::fs::remove_file(&link).unwrap();
+                    std::os::unix::fs::symlink(&secret, &link).unwrap();
+                }
+            })
+        };
+        let found = discover(&plan(Some(&root), None, Caps::default())).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(&link).unwrap(),
+            secret,
+            "the swap really happened before the listing"
+        );
+        assert_eq!(labels(&found), ["AGENTS.md:root", "x:validated target"]);
+        assert!(found.skipped.is_empty(), "{:?}", found.skipped);
+        let rendered = render(&found, Caps::default()).unwrap();
+        assert!(
+            !rendered.text.contains("SWAPPED SECRET"),
+            "{}",
+            rendered.text
+        );
+        let names: Vec<&str> = rendered.marker["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["name"].as_str())
+            .collect();
+        assert_eq!(names, ["x"], "the validated skill only");
+    }
+
+    /// A FIFO swapped into a validated candidate's place after the
+    /// validation is opened non-blocking and refused as `io`: it never holds
+    /// the discovery hostage (a blocking open would hang the walk forever).
+    /// The hook is thread-local, so the walk runs on the thread it is
+    /// installed on, bounded by a timeout.
+    #[test]
+    fn a_candidate_swapped_to_a_fifo_after_validation_is_refused_not_blocked() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let base = tree("swap-fifo");
+        let root = base.join("root");
+        write(&root.join("AGENTS.md"), b"root");
+        let candidate = skills(&root, ".agents", "x", "validated");
+        let expected = canon(&candidate);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _hook = CanonicalHook::install(move |canonical| {
+                if canonical == expected {
+                    std::fs::remove_file(canonical).unwrap();
+                    let path = std::ffi::CString::new(canonical.as_os_str().as_bytes()).unwrap();
+                    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o644) }, 0);
+                }
+            });
+            let found = discover(&plan(Some(&root), None, Caps::default()));
+            tx.send(found).unwrap();
+        });
+        let found = rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("a FIFO must not block the discovery")
+            .unwrap();
+        assert_eq!(labels(&found), ["AGENTS.md:root"]);
+        assert_eq!(
+            found.skipped,
+            vec![Skipped {
+                path: candidate,
+                reason: SkipReason::Io,
+            }]
+        );
+    }
+
+    /// A skills directory whose link disappears after its target was
+    /// validated is listed from the handle opened on that target: the
+    /// listing never depends on the path resolving again, so a failure to
+    /// re-resolve it is neither an escape nor a skip — before, the vanished
+    /// link was swallowed as `escapes_root` and the validated skills were
+    /// silently withheld.
+    #[test]
+    fn a_skills_directory_whose_link_vanishes_after_validation_is_listed_from_its_handle() {
+        let base = tree("vanish-link");
+        let root = base.join("root");
+        std::fs::create_dir_all(root.join(".agents")).unwrap();
+        write(&root.join("real-skills/x/SKILL.md"), b"validated");
+        write(&root.join("AGENTS.md"), b"root");
+        let link = root.join(".agents/skills");
+        std::os::unix::fs::symlink(root.join("real-skills"), &link).unwrap();
+        let expected = canon(&root.join("real-skills"));
+        let _hook = {
+            let link = link.clone();
+            CanonicalHook::install(move |canonical| {
+                if canonical == expected {
+                    std::fs::remove_file(&link).unwrap();
+                }
+            })
+        };
+        let found = discover(&plan(Some(&root), None, Caps::default())).unwrap();
+        assert!(link.symlink_metadata().is_err(), "the link is really gone");
+        assert_eq!(labels(&found), ["AGENTS.md:root", "x:validated"]);
+        assert!(found.skipped.is_empty() && found.shadowed.is_empty());
     }
 
     /// A ceiling cut renders `truncated` whatever the caps did, and the

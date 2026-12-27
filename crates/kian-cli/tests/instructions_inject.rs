@@ -16,7 +16,11 @@
 //!   freshness rule), exactly once across a retry;
 //! - the configured `memory.session` never receives instructions;
 //! - `enabled: false` admits no instructions row; with no `memory:` section
-//!   either, no bootstrap is installed at all (byte-identical to before).
+//!   either, no bootstrap is installed at all (byte-identical to before);
+//! - containment holds at the public surface: a skills directory symlinked
+//!   out of the root is `escapes_root` and injects nothing of it, and a FIFO
+//!   in place of a skills directory is no skills at all — session creation
+//!   never blocks on it (unix).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -583,4 +587,78 @@ async fn disabled_admits_nothing_and_installs_no_bootstrap() {
     assert_eq!(admitted.len(), 2);
     assert_instructions_row(&admitted[0], &root);
     assert_eq!(admitted[1].bytes["content"], json!("hello"));
+}
+
+/// Containment at the public surface (unix: symlinks and FIFOs): a skills
+/// directory symlinked out of the root is `escapes_root` and nothing of it
+/// is injected, and a FIFO in place of an ancestor's skills directory is no
+/// skills at all — session creation never blocks on it. The walk runs on a
+/// runtime thread, so the runtime gets a second worker for the timeout to
+/// fire on should the open ever block again.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_escaping_skills_directory_is_skipped_and_a_fifo_never_blocks_creation() {
+    use std::os::unix::ffi::OsStrExt;
+
+    common::force_no_proxy();
+    let dir = common::temp_dir("instructions-containment");
+    let sqlite = dir.join("kian.sqlite");
+    let root = project_tree(&dir);
+    let outside = dir.join("outside/skills");
+    std::fs::create_dir_all(outside.join("secret")).unwrap();
+    std::fs::write(outside.join("secret/SKILL.md"), "SWAPPED SECRET").unwrap();
+    let escaping = root.join(".pi/skills");
+    std::fs::create_dir_all(escaping.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&outside, &escaping).unwrap();
+    let fifo = dir.join("repo/.pi/skills");
+    std::fs::create_dir_all(fifo.parent().unwrap()).unwrap();
+    let path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o644) }, 0);
+    let provider_base = scripted_provider().await;
+    let config_path = write_config(
+        &dir,
+        "kian.yaml",
+        &sqlite,
+        &provider_base,
+        &instructions_block(&root, true),
+        "",
+    );
+    let server = Arc::new(
+        Server::from_config_file(&config_path)
+            .await
+            .expect("server")
+            .0,
+    );
+    let control: Arc<dyn ControlPlane> = server.clone();
+
+    let session =
+        tokio::time::timeout(std::time::Duration::from_secs(20), control.create_session())
+            .await
+            .expect("a FIFO must not block session creation")
+            .expect("session");
+    let admitted = first_turn_admitted(&control, session).await;
+    assert_eq!(admitted.len(), 2, "instructions, then the input");
+    let text = admitted[0].bytes["content"]
+        .as_str()
+        .expect("instructions text");
+    assert!(
+        text.contains("Run cargo test before pushing.")
+            && text.contains("Deploy via the dsh bridge."),
+        "{text}"
+    );
+    assert!(!text.contains("SWAPPED SECRET"), "{text}");
+    assert!(text.contains("(escapes_root)"), "{text}");
+    let marker = &admitted[0].bytes["instructions"];
+    assert_eq!(marker["truncated"], json!(false));
+    assert_eq!(marker["counts"]["skipped"], json!(1));
+    assert_eq!(
+        marker["entries"].as_array().map(Vec::len),
+        Some(2),
+        "the instruction file and the one real skill: {}",
+        marker["entries"]
+    );
+    assert_eq!(
+        marker["skipped"],
+        json!([{"path": escaping.to_string_lossy(), "reason": "escapes_root"}])
+    );
 }
