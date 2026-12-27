@@ -37,6 +37,8 @@ use crate::store::WorkerCommand;
 use crate::tool::command_id_for_tool_call;
 use crate::{ExecWaitError, ExpiredRow, RemoteExecBackend, WaitPolicy};
 
+const MAX_AGENT_STATUS_WAIT_MS: u64 = 30_000;
+
 /// How this endpoint's declaration is known (an assembly fact, never a
 /// declaration itself).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,10 +128,11 @@ impl RemoteAgentTool {
             schemas.push(ToolSchema {
                 name: "agent_start".into(),
                 description: "Start a long agent run on the execution endpoint and return \
-                    immediately with a job_id; the answer arrives later as an input message \
-                    (kian async_result). Use this for anything that may outlive the sync \
-                    agent_run wait bound; do not poll for it -- the completion arrives on \
-                    its own, and stop cancels the job row."
+                    immediately with a job_id; the answer still arrives later as an input \
+                    message (kian async_result). Use this for anything that may outlive the \
+                    sync agent_run wait bound. While the job is pending or inflight, call \
+                    agent_status with wait_ms to follow its progress without busy-polling; \
+                    do not end the task before the job settles, and stop cancels the job row."
                     .into(),
                 parameters: json!({
                     "type": "object",
@@ -156,12 +159,19 @@ impl RemoteAgentTool {
                 name: "agent_status".into(),
                 description: "Read the latest progress tail of an async agent job (agent_start) \
                     from its durable job row. Returns the job status, the last phase/text, and \
-                    the session handle and usage once the job settled. No wire round trip."
+                    the session handle and usage once the job settled. Optional wait_ms \
+                    long-polls (bounded by 30000) until status or progress changes; use it to \
+                    follow a running job without busy-polling. No wire round trip."
                     .into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
-                        "job_id": {"type": "string", "description": "the id agent_start returned"}
+                        "job_id": {"type": "string", "description": "the id agent_start returned"},
+                        "wait_ms": {
+                            "type": "integer",
+                            "description": "optional long-poll bound in milliseconds (0..30000); \
+                                returns early when status or progress changes"
+                        }
                     },
                     "required": ["job_id"]
                 }),
@@ -399,7 +409,13 @@ impl RemoteAgentTool {
             .ok_or_else(|| ToolError::InvalidCall("'job_id' must be a non-empty string".into()))?;
         let id = uuid::Uuid::parse_str(job_id)
             .map_err(|_| ToolError::InvalidCall(format!("job_id {job_id:?} is not an id")))?;
-        let row = self
+        let wait_ms = call
+            .arguments
+            .get("wait_ms")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+            .min(MAX_AGENT_STATUS_WAIT_MS);
+        let mut row = self
             .backend
             .store()
             .get_async_job(id)
@@ -410,6 +426,32 @@ impl RemoteAgentTool {
             return Err(ToolError::InvalidCall(format!(
                 "async job {job_id} is not an agent run"
             )));
+        }
+        if wait_ms > 0 && !row.status.is_terminal() {
+            let initial_status = row.status;
+            let initial_progress = row.progress.clone();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+            loop {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                tokio::time::sleep(remaining.min(std::time::Duration::from_millis(250))).await;
+                let next = self
+                    .backend
+                    .store()
+                    .get_async_job(id)
+                    .await
+                    .map_err(|e| ToolError::Execution(format!("async job row: {e}")))?
+                    .ok_or_else(|| {
+                        ToolError::Execution(format!("async job {job_id} disappeared"))
+                    })?;
+                let changed = next.status != initial_status || next.progress != initial_progress;
+                row = next;
+                if changed || row.status.is_terminal() {
+                    break;
+                }
+            }
         }
         let mut output = json!({
             "job_id": job_id,

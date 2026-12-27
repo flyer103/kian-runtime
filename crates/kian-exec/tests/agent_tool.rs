@@ -761,7 +761,25 @@ async fn agent_start_settles_and_delivers_the_answer() {
         serde_json::json!("start")
     );
 
-    std::fs::write(&gate, b"go").expect("release the adapter");
+    let release_gate = gate.clone();
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        std::fs::write(&release_gate, b"go").expect("release the adapter");
+    });
+    let waited = tokio::time::timeout(
+        Duration::from_secs(5),
+        tool.invoke(call(
+            "call-status-wait",
+            "agent_status",
+            serde_json::json!({"job_id": job_id.to_string(), "wait_ms": 5000}),
+        )),
+    )
+    .await
+    .expect("agent_status wait_ms must return before its bound")
+    .unwrap();
+    release.await.expect("gate release task");
+    assert!(!waited.is_error, "was: {waited:?}");
+    assert_eq!(waited.output["status"], serde_json::json!("done"));
 
     let row = wait_for_job(rig.backend.store(), job_id, |r| r.status.is_terminal()).await;
     assert_eq!(row.status, AsyncJobStatus::Done);

@@ -307,9 +307,11 @@ What a run is not:
   worker.
 - **Not incremental to the model.** The answer arrives when the process exits. An adapter may stream
   progress objects, which the server keeps as the job's last operational telemetry and serves
-  through `agent_status`; they never enter model-visible context and never settle a row. A caller
-  that must do other work uses the asynchronous start tool and receives the answer as a job
-  completion, exactly like any other async command.
+  through `agent_status`; they never enter model-visible context on their own and never settle a
+  row. A caller that must do other work uses the asynchronous start tool and receives the answer as
+  a job completion, exactly like any other async command. A worker that wants to observe progress
+  calls `agent_status` explicitly: that tool result is ordinary model context and is recorded in
+  the worker's session stream.
 - **Not retried by the queue.** At-least-once dispatch and the worker result cache apply as they do
   to the other families; a cache miss is a second paid run, and no result is ever fabricated.
 
@@ -324,8 +326,8 @@ The tools:
 | Tool | Shape | Bounds |
 |---|---|---|
 | `agent_run` | synchronous; arguments `agent`, `prompt`, optional `cwd`, `timeout_ms`, `session_id`; the answer is the tool result, with `session_id`, `usage` and `partial` when the adapter reports them | the same sync wait bound as `exec`; a `timeout_ms` above it is refused before a row exists |
-| `agent_start` | asynchronous job; the same arguments plus optional `priority`; returns a job id | the same job semantics as the async exec tool, including `stop` and completion delivery |
-| `agent_status` | read-only; one job id | the job's status, last progress object, session handle and usage; a non-agent job id is refused like an unknown job |
+| `agent_start` | asynchronous job; the same arguments plus optional `priority`; returns a job id; long work should follow it with `agent_status` while pending/inflight | the same job semantics as the async exec tool, including `stop` and completion delivery |
+| `agent_status` | read-only; one job id plus optional `wait_ms` (0..30000, bounded long-poll) | the job's status, last progress object, session handle and usage; returns early when status or progress changes or the wait bound elapses; a non-agent job id is refused like an unknown job |
 | `agent_list` | read-only; the bound worker's declared agents | no argument beyond the worker id; a statically pinned endpoint reports an empty list with `source: "static_pin"` and refuses runs |
 
 No agent name, version, model, or declaration appears in a mounted schema or a prompt: the agent

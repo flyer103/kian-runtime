@@ -492,6 +492,12 @@ and no steering a live run ([HARNESS-BRIDGE.md](../design/HARNESS-BRIDGE.md) §0
 killed (`stop`, an expired `agent_run` wait, or an abandoned `agent_status`) — the worker kills the
 process group and reports `cancelled: true` ([ADR-130](../design/decisions/ADR-130-interrupting-a-worker-agent-run.md)).
 
+For an operator-visible long run, a worker starts work with `agent_start` and follows the job with
+`agent_status {"job_id": "...", "wait_ms": 15000}` while its status is `pending` or `inflight`.
+`wait_ms` is bounded by 30000 and returns early when the job's status or progress object changes.
+Each call is an ordinary tool result in the worker's session stream, so a read surface such as the
+DSH panel can display the progress phase and text without exposing the worker's private reasoning.
+
 A worker that sets `agents.policy` refuses a run before starting anything: the adapter is not
 allowed, the working directory is missing or outside the roots, or the requested bound exceeds the
 cap. The refusal is a settled result with a closed `refused.code`, surfaced as a tool error with a
