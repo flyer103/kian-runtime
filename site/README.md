@@ -74,9 +74,8 @@ One-time setup:
 - The workflow opens pull requests with `secrets.SITE_SYNC_TOKEN` when it is set, otherwise with
   `GITHUB_TOKEN`. Either add a fine-grained token for this repository with **Contents: write** and
   **Pull requests: write** as `SITE_SYNC_TOKEN`, or enable **Allow GitHub Actions to create and
-  approve pull requests** in the repository Actions settings. With `SITE_SYNC_TOKEN`, the opened
-  pull request runs the normal `gates` workflow; a pull request opened with `GITHUB_TOKEN` does not
-  trigger other workflows.
+  approve pull requests** in the repository Actions settings. The opened pull request runs the
+  normal `gates` workflow.
 
 ## Before going live
 
