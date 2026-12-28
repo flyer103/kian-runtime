@@ -92,10 +92,10 @@ def call_model(system: str, user: str) -> dict:
         if base_url.endswith("/chat/completions")
         else base_url + "/chat/completions"
     )
-    model = os.environ.get("SITE_SYNC_MODEL", "deepseek-chat").strip()
+    model = os.environ.get("SITE_SYNC_MODEL", "deepseek-flash").strip()
     payload = json.dumps(
         {
-            "model": model or "deepseek-chat",
+            "model": model or "deepseek-flash",
             "temperature": 0,
             "stream": False,
             "response_format": {"type": "json_object"},
