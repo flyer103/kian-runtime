@@ -62,7 +62,7 @@ One-time setup:
 
 - Add repository secret `SITE_SYNC_API_KEY` for an OpenAI-compatible chat-completions endpoint.
 - Optional repository variables: `SITE_SYNC_BASE_URL` (default `https://api.deepseek.com`) and
-  `SITE_SYNC_MODEL` (default `deepseek-chat`).
+  `SITE_SYNC_MODEL` (default `deepseek-flash`).
 - The workflow opens pull requests with `secrets.SITE_SYNC_TOKEN` when it is set, otherwise with
   `GITHUB_TOKEN`. Either add a fine-grained token for this repository with **Contents: write** and
   **Pull requests: write** as `SITE_SYNC_TOKEN`, or enable **Allow GitHub Actions to create and
