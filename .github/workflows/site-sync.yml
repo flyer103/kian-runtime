@@ -1,0 +1,77 @@
+# After every push to main (a merged pull request), compare the landing page
+# with the docs the push changed. When a page claim is stale, open a
+# site-sync/ pull request that edits site/index.html and cites evidence.
+# The live site is untouched here: release.yml still deploys only a v* tag, so
+# a merged site-sync pull request goes live with the next release.
+# See site/README.md (Automated sync).
+
+name: site-sync
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: site-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.SITE_SYNC_TOKEN || github.token }}
+
+      - name: Skip while a site-sync pull request is open
+        id: open
+        env:
+          GH_TOKEN: ${{ secrets.SITE_SYNC_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+          branches=$(gh pr list --repo "$GITHUB_REPOSITORY" --state open \
+            --json headRefName --jq '.[].headRefName' | grep '^site-sync/' || true)
+          if [ -n "$branches" ]; then
+            echo "open=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::A site-sync pull request is already open: $branches. This push is picked up after it merges."
+          else
+            echo "open=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-python@v5
+        if: steps.open.outputs.open != 'true'
+        with:
+          python-version: "3.12"
+
+      - name: Analyze merged changes
+        id: analyze
+        if: steps.open.outputs.open != 'true'
+        env:
+          SITE_SYNC_API_KEY: ${{ secrets.SITE_SYNC_API_KEY }}
+          SITE_SYNC_BASE_URL: ${{ vars.SITE_SYNC_BASE_URL }}
+          SITE_SYNC_MODEL: ${{ vars.SITE_SYNC_MODEL }}
+        run: python3 scripts/site-sync.py
+
+      - name: Open the site-sync pull request
+        if: steps.open.outputs.open != 'true' && steps.analyze.outputs.decision == 'update'
+        env:
+          GH_TOKEN: ${{ secrets.SITE_SYNC_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+          branch="site-sync/${GITHUB_SHA::7}-${GITHUB_RUN_ID}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$branch"
+          git add site/index.html
+          git commit -m "docs(site): sync landing page with merged changes"
+          git push origin "$branch"
+          gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" \
+            --title "docs(site): sync landing page with merged changes" \
+            --body-file /tmp/site-sync-pr-body.md
