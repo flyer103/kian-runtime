@@ -114,7 +114,7 @@ Four ways to install the kernel `kian`/`kiand` binaries, fastest first. Each one
 
 ```bash
 # 1. cargo (Rust stable 1.85+; installs both kernel binaries)
-cargo install kian-bin kiand
+cargo install kian-cli kiand
 
 # 2. container (no toolchain; state lives in the volume)
 docker run --rm -p 7433:7433 -e DEEPSEEK_API_KEY \
