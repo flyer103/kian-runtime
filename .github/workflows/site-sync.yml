@@ -55,8 +55,8 @@ jobs:
         if: steps.open.outputs.open != 'true'
         env:
           SITE_SYNC_API_KEY: ${{ secrets.SITE_SYNC_API_KEY }}
-          SITE_SYNC_BASE_URL: ${{ vars.SITE_SYNC_BASE_URL }}
-          SITE_SYNC_MODEL: ${{ vars.SITE_SYNC_MODEL }}
+          SITE_SYNC_BASE_URL: ${{ vars.SITE_SYNC_BASE_URL || 'https://api.deepseek.com' }}
+          SITE_SYNC_MODEL: ${{ vars.SITE_SYNC_MODEL || 'deepseek-flash' }}
         run: python3 scripts/site-sync.py
 
       - name: Open the site-sync pull request

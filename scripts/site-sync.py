@@ -84,15 +84,15 @@ def call_model(system: str, user: str) -> dict:
             "SITE_SYNC_API_KEY is not set; add it as a repository secret "
             "(see site/README.md, Automated sync)"
         )
-    base_url = os.environ.get(
-        "SITE_SYNC_BASE_URL", "https://api.deepseek.com"
+    base_url = (
+        os.environ.get("SITE_SYNC_BASE_URL") or "https://api.deepseek.com"
     ).strip().rstrip("/")
     url = (
         base_url
         if base_url.endswith("/chat/completions")
         else base_url + "/chat/completions"
     )
-    model = os.environ.get("SITE_SYNC_MODEL", "deepseek-flash").strip()
+    model = (os.environ.get("SITE_SYNC_MODEL") or "deepseek-flash").strip()
     payload = json.dumps(
         {
             "model": model or "deepseek-flash",
