@@ -48,8 +48,9 @@ Cloudflare project is the only deployment, published by the release workflow on 
 ## Automated sync after merge
 
 Every push to `main` runs `.github/workflows/site-sync.yml`. It compares the page with the
-`README.md`, `docs/` and `design/` changes merged since the last commit that touched `site/`. When
-a page claim is stale, the workflow opens a `site-sync/` pull request that edits only
+`README.md`, `docs/` and `design/` changes merged since the last commit that changed the page
+content (a version-only `softwareVersion` bump does not move this baseline). When a page claim is
+stale, the workflow opens a `site-sync/` pull request that edits only
 `site/index.html`; the pull request body cites the changed doc line for each edit. The workflow
 never changes `softwareVersion`, the `<head>` metadata, section ids or scripts, and a decision that
 needs a person (headline, `og.png`, visual copy) stops without opening a pull request. It skips
@@ -57,6 +58,13 @@ while a `site-sync` pull request is already open: that push is picked up after t
 
 The workflow does not deploy. The live site still changes only when the `release.yml` tag job
 deploys a `v*` tag, so a merged `site-sync` pull request goes live with the next release.
+
+The release workflow repeats the comparison at tag time before anything is built:
+`release.yml` runs the same script with `--release-check` against the tagged commit. A stale page,
+a `needs_human` decision or a failed model call fails the release before the binaries, the container
+image or the Cloudflare deploy run. To unblock a blocked tag, merge the `site-sync` pull request (or
+run `gh workflow run site-sync.yml --ref main` to open one), move the release tag to the synced
+commit, and re-run the tag workflow; the blocked run published nothing.
 
 One-time setup:
 

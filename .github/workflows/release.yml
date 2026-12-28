@@ -16,15 +16,19 @@ permissions:
   packages: write
 
 jobs:
-  # A tag can name a version the landing page has not caught up with. Fail
-  # before building anything, so a release never publishes stale claims.
+  # A tag can name a version the landing page has not caught up with, or
+  # documentation the page no longer matches. Fail before building anything,
+  # so a release never publishes stale claims and the site never goes live
+  # out of sync.
   version:
-    name: release version guard
+    name: release guards
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: The landing page names the released version
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
@@ -34,6 +38,13 @@ jobs:
             echo "::error::site/index.html does not declare softwareVersion ${version}; bump it in the release commit."
             exit 1
           fi
+      - name: The landing page matches the documentation at this tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          SITE_SYNC_API_KEY: ${{ secrets.SITE_SYNC_API_KEY }}
+          SITE_SYNC_BASE_URL: ${{ vars.SITE_SYNC_BASE_URL || 'https://api.deepseek.com' }}
+          SITE_SYNC_MODEL: ${{ vars.SITE_SYNC_MODEL || 'deepseek-flash' }}
+        run: python3 scripts/site-sync.py --release-check
 
   binaries:
     name: ${{ matrix.target }}
