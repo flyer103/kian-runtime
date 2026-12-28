@@ -97,6 +97,10 @@ the WHAT, `design/DESIGN.md` the HOW, `design/decisions/ADR-NNN-*.md` the WHY (a
   (~8-11 minutes); a synchronous `git push` inside a short tool call times out mid-hook and looks
   like a push failure. `KIAN_SELFCHECK` accepts only `scoped | full | quick | off` — any other
   value (e.g. `docs`) makes the hook refuse the push.
+- **A version-only release commit must not move the site-sync baseline.** `site-sync.py` derives
+  the baseline from the last commit that changed `site/index.html` content while ignoring
+  `softwareVersion`-only changes. Do not revert to `git log -1 -- site`: a release commit touching
+  the page would hide unsynced doc changes from both the merge-time sync and the tag release gate.
 
 ## Commands
 

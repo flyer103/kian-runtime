@@ -27,6 +27,7 @@ EVIDENCE_RE = re.compile(
     r"^(README\.md|(?:(?:docs|design)/[A-Za-z0-9._/-]+\.md)):(\d+)(?:-(\d+))?$"
 )
 VERSION_RE = re.compile(r'"softwareVersion"\s*:\s*"([^"]+)"')
+VERSION_VALUE_RE = re.compile(r'("softwareVersion"\s*:\s*)"[^"]+"')
 
 
 def run_git(*args: str) -> str:
@@ -59,6 +60,36 @@ def page_version(html: str) -> str:
     if not match:
         raise RuntimeError("site/index.html has no softwareVersion")
     return match.group(1)
+
+
+def normalized_page(html: str) -> str:
+    return VERSION_VALUE_RE.sub(r'\1"<version>"', html)
+
+
+def last_page_content_commit() -> str:
+    commits = [
+        line.strip()
+        for line in run_git(
+            "log", "--format=%H", "--", "site/index.html"
+        ).splitlines()
+        if line.strip()
+    ]
+    for commit in commits:
+        current = run_git("show", f"{commit}:site/index.html")
+        try:
+            parent = run_git("show", f"{commit}^:site/index.html")
+        except RuntimeError:
+            parent = ""
+        if normalized_page(current) != normalized_page(parent):
+            return commit
+    raise RuntimeError("no commit changes site/index.html")
+
+
+def release_check_requested(argv: list[str]) -> bool:
+    unknown = [arg for arg in argv if arg != "--release-check"]
+    if unknown:
+        raise RuntimeError(f"unknown arguments: {' '.join(unknown)}")
+    return "--release-check" in argv
 
 
 def parse_plan(content: str) -> dict:
@@ -322,13 +353,24 @@ def build_pr_body(
 
 def main() -> int:
     try:
-        base = run_git("log", "-1", "--format=%H", "--", "site").strip()
+        release_check = release_check_requested(sys.argv[1:])
+        base = last_page_content_commit()
         head = run_git("rev-parse", "HEAD").strip()
-        if not base:
-            raise RuntimeError("no commit touches site/ yet")
         if base == head:
-            print("site-sync: no changes since the last site change")
-            set_output("decision", "skip")
+            if release_check:
+                print(
+                    "site-sync: page content unchanged since "
+                    f"{base[:7]}; release check passes"
+                )
+                write_summary(
+                    "### site-sync: release check passed\n\n"
+                    f"The page content has not changed since `{base[:7]}`.\n"
+                )
+            else:
+                print(
+                    "site-sync: no changes since the last page content change"
+                )
+                set_output("decision", "skip")
             return 0
         changed = [
             path
@@ -347,6 +389,17 @@ def main() -> int:
             )
         ]
         if not triggered:
+            if release_check:
+                print(
+                    "site-sync: no README/docs/design changes since the last "
+                    "page content change; release check passes"
+                )
+                write_summary(
+                    "### site-sync: release check passed\n\n"
+                    "No `README.md`, `docs/` or `design/` change since the "
+                    f"last page content change (`{base[:7]}`).\n"
+                )
+                return 0
             print("site-sync: no README/docs/design changes; page untouched")
             write_summary(
                 "### site-sync\n\nNo `README.md`, `docs/` or `design/` change "
@@ -373,6 +426,33 @@ def main() -> int:
             plan, html, evidence_files
         )
         print(f"site-sync: decision={decision}: {summary}")
+        if release_check:
+            if decision == "no_change":
+                write_summary(
+                    f"### site-sync: release check passed\n\n{summary}\n"
+                )
+                return 0
+            for edit in applied:
+                print(f"  proposed edit {edit['evidence']}: {edit['why']}")
+            reason = (
+                "the landing page is stale"
+                if decision == "update"
+                else "the landing page needs a person"
+            )
+            write_summary(
+                f"### site-sync: release blocked\n\n{reason}: {summary}\n"
+            )
+            print(
+                "::error::Release blocked: "
+                + reason
+                + ": "
+                + summary.rstrip(". ")
+                + ". Merge the site-sync pull request (or run "
+                "'gh workflow run site-sync.yml --ref main' to create one), "
+                "then move the release tag to the synced commit and re-run "
+                "this workflow."
+            )
+            return 1
         if decision == "update":
             PAGE.write_text(new_html, encoding="utf-8")
             body_path = os.environ.get(
