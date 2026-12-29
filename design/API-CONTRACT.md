@@ -472,13 +472,16 @@ fresh read.
 
 ### 5.6 Live worker board — `GET /workers` (WORKER-MODEL §2.1, landed)
 
-> Change class: **additive** (§9.2) — one new path and one new `BundleRuntime` method; no existing
-> surface changes. Decision: [ADR-134](decisions/ADR-134-worker-live-read-surface.md).
+> Change class: **additive** (§9.2) — one new path, one new `BundleRuntime` method and the
+> additive `activity` row field; no existing method, status or field meaning changes. Decisions:
+> [ADR-134](decisions/ADR-134-worker-live-read-surface.md),
+> [ADR-139](decisions/ADR-139-worker-activity-on-live-board.md).
 
-Read-only snapshot of the serving process's live worker membership. The route is always present
-so its absence answer is readable: without an assembled capability bundle (`superagent:`) it
-answers 404 `worker_board_unavailable` rather than a mistyped-path 404. It reads no event stream,
-writes no inbox row, event, wake or execution fact, and adds no metrics key.
+Read-only snapshot of the serving process's live worker membership and worker activity. The route
+is always present so its absence answer is readable: without an assembled capability bundle
+(`superagent:`) it answers 404 `worker_board_unavailable` rather than a mistyped-path 404. It
+writes no inbox row, event, wake or execution fact, and adds no metrics key. Its durable reads
+are the registry projection below plus a bounded binding projection over committed streams.
 
 | Status | Code | Meaning |
 |---|---|---|
@@ -491,7 +494,7 @@ Response (HTTP 200, `application/json`):
 
 ```json
 {"view":"live","now_ms":1796473571310,"offline_after_ms":90000,
- "workers":[{"id":"mac-mini","state":"online","last_seen_ms":1796473571290,
+ "workers":[{"id":"mac-mini","state":"online","activity":"busy","last_seen_ms":1796473571290,
    "protocol_version":7,"description":"macOS worker","capabilities":["exec"],
    "agents":[{"name":"dsh"}],"declaration_stale":false}]}
 ```
@@ -503,19 +506,33 @@ Response (HTTP 200, `application/json`):
 - `state` is the membership predicate of WORKER-MODEL §2 evaluated at `now_ms`
   (`online | draining | offline`). A registry-only id is `offline`; after a serve restart every
   id is `offline` until it re-registers.
+- `activity` is the binding overlay (`busy | idle | unknown`, ADR-139), orthogonal to `state`:
+  `busy` means at least one live bound worker session holds the worker, or a never-started
+  reservation is still inside its per-id queue timeout; `idle` means no live binding holds it;
+  `unknown` means the binding projection could not be read for this row. `failed`/`interrupted`/
+  `awaiting_input`/`awaiting_budget` still hold the worker (`busy`); `completed`/`cancelled`/
+  `rotated` release it (`idle`). An offline worker with a live bound session is `offline` +
+  `busy`. Display-only, never authority.
 - `last_seen_ms`, `protocol_version`, `description`, `capabilities` and `agents` come from the
   live accepted declaration when a member exists and from the durable registry display cache
   otherwise; `declaration_stale` is `true` for the latter. `protocol_version` and `description`
   are `null` until a worker declares them (a static pin never does).
 - The row shape is the `kian workers --json` row shape **minus** `bound_session`/`bound_thread`:
-  those need a store projection per request and stay CLI/`list_workers` only.
+  those two identifiers stay CLI/`list_workers` only; the board carries only the boolean-like
+  `activity` outcome of the same binding projection.
 - The body is additive-only (§9.2) and `view` names the shape; a client must not fail on an extra
   key.
 - This is a display overlay, never authority: admission, routing, busy checks and release
   eligibility read the live directory in-process and never this response.
 - Cost per request is one indexed `endpoint_registry` read (O(members), the same read
-  `list_workers` does) plus O(members) over process memory; no event-stream read, no cache, so a
-  10 s panel poll is the intended rate.
+  `list_workers` does), one indexed `thread/started` kind read per stream for the binding lineage,
+  and the bounded liveness-kind reads for candidate worker sessions — never a stream replay, so it
+  is bounded by stream count rather than store bytes. No cache; a 10 s panel poll is the intended
+  rate. If a measured deployment exceeds that budget, a serve-process derived cache may be added
+  without changing the row shape.
+- A failed liveness read for one candidate marks that row `activity: "unknown"`; it is never
+  reported as `idle` and does not fail the board. A failed registry read still answers 500
+  `worker_board_unreadable`.
 
 ## 6. Metrics — `GET /metrics`
 
@@ -1025,7 +1042,7 @@ pin the current bytes. KiandProto carries its own `PROTOCOL_VERSION`. There is n
 | Webhook verification order and status matrix | `kian-cli/tests/webhook_receiver.rs` |
 | Liveness response (always 200, `ok` stable) | `kian-cli/tests/e2e_serve.rs` |
 | Ops error mapping | `kian-cli/tests/ops_commands.rs` |
-| Live worker board (bundle gate 404/code, row shape, live-vs-cache fields) | `kian-cli/src/server.rs` mapping unit tests, `kian-cli/src/superagent.rs` row test, `kian-cli/tests/worker_board.rs`; the populated board against the real bundle is an out-of-tree run (ADR-123) |
+| Live worker board (bundle gate 404/code, row shape, live-vs-cache fields, `activity` matrix and read-failure `unknown`) | `kian-cli/src/server.rs` mapping unit tests, `kian-cli/src/superagent.rs` row test, `kian-cli/tests/worker_board.rs`; the populated board against the real bundle is an out-of-tree run (ADR-123) |
 | Iron rule (no execution symbols in handler modules) | `kian-cli/tests/iron_rule.rs` |
 | KiandProto frames | `kian-exec` and `kian-endpoint` golden tests (dual, same commit) |
 

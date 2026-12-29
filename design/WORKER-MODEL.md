@@ -72,16 +72,24 @@ Replacement is serialized per id; two registrations cannot create two live route
 ### 2.1 The live board read surface (serve only)
 
 The serving process exposes one read-only projection of the live directory at `GET /workers`
-([API-CONTRACT §5.6](API-CONTRACT.md), [ADR-134](decisions/ADR-134-worker-live-read-surface.md)).
-It is a display overlay:
+([API-CONTRACT §5.6](API-CONTRACT.md), [ADR-134](decisions/ADR-134-worker-live-read-surface.md),
+[ADR-139](decisions/ADR-139-worker-activity-on-live-board.md)). It is a display overlay:
 
 - `state` is the §2 predicate computed at the request's `now_ms`; a registry-only id is
   `offline`, and after a serve restart every id is `offline` until a new registration.
+- `activity` is the binding overlay of §3.2 sampled at `now_ms`, orthogonal to `state`:
+  `busy | idle | unknown`. `busy` means at least one live bound worker session holds the id, or a
+  never-started reservation is still inside its per-id queue timeout; `idle` means no live binding
+  holds it; `unknown` means the binding projection could not be read for that row. An offline
+  worker with a live bound session is still `busy`. It is display-only and never moves admission,
+  routing, busy checks or release eligibility onto the read plane.
 - Display fields come from the live accepted declaration when a member exists and from the
   durable registry cache otherwise (`declaration_stale`).
-- It reads no event stream and writes no inbox row, event, wake or execution fact, and adds no
-  metrics key; its one durable read is the same indexed `endpoint_registry` projection
-  `list_workers` performs.
+- It writes no inbox row, event, wake or execution fact, and adds no metrics key. Its durable
+  reads are the indexed `endpoint_registry` projection `list_workers` performs plus a bounded
+  binding projection: the `thread/started` lineage (one indexed kind read per stream) and the
+  liveness kinds of candidate worker sessions — never a stream replay, bounded by stream count
+  rather than store bytes.
 - The route is always present; without an assembled `superagent:` bundle it answers 404
   `worker_board_unavailable` (never an empty board), and a bundle with no worker surface answers
   503 `worker_board_unconfigured`.
@@ -90,7 +98,7 @@ It is a display overlay:
 
 The `kian workers` CLI board stays the durable view (its process has no live connection, so its
 state is always `offline`), and `list_workers` stays the model view. `bound_session`/
-`bound_thread` appear only in those two; the HTTP board omits them in v1.
+`bound_thread` appear only in those two; the HTTP board omits them and exposes only `activity`.
 
 ## 3. Binding and release
 

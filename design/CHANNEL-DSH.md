@@ -333,7 +333,8 @@ GET  /dsh-kian/api/runs?limit=<1..100>              (run/trajectory fold)
   `503 workers_unavailable` with `retry_safe: true` and no body echo, because the panel's only
   honest rendering of all four is `unknown`, never a zero count. The kernel's status code is not
   passed through: the panel has no use for the distinction and the plugin must not leak upstream
-  bodies.
+  bodies. The 200 body is passed through verbatim, including each row's additive `activity` field
+  (`busy | idle | unknown`, ADR-139); no second route or bridge field is involved.
 - The bridge token never reaches the browser: the client bundle talks only to `/dsh-kian/api/*`.
 - `stats` and `runs` read only the kian deployment's documented read surfaces at `kian_url`
   (`/metrics`, `/sessions/{id}/events`, `/workers`); they carry no bridge token. `runs` correlates
@@ -387,7 +388,11 @@ cross-instance coordination (rows are `seq`-ordered and deduplicated by `seq`). 
 - A worker badge in the panel header polls `workers` every 10 s and shows `online`/`draining`
   counts plus the worker list on hover; it is display-only (no release, no interrupt), shows sample
   age from the response's `now_ms`, and reads `unknown` — never zero — while the proxy or the
-  tunnel is down. A worker poll failure never changes the bridge status line.
+  tunnel is down. Each row also shows the additive `activity` (`busy | idle | unknown`, ADR-139),
+  orthogonal to `state`: an offline worker with a live binding reads `offline · busy`; a failed or
+  absent projection reads `unknown`, never `idle`. The badge's busy count appears only when
+  activity is known and does not change its liveness tone. A worker poll failure never changes the
+  bridge status line.
 - New rows scroll into view only when the view is already at the bottom; a "jump to latest"
   affordance appears otherwise.
 - An `in` message carries a Run Card derived from `runs`: state (`sent`, `accepted`, `routing`,
@@ -610,8 +615,9 @@ Read-only preflight, mirroring `kian-ext-host imessage check`:
   owns what a trusted input may authorise. Contrast: WeChat/iMessage are untrusted because remote
   third parties can send to them; the dsh channel has no remote sender path.
 - The worker board (§4.1, ADR-134) crosses the same boundary: it exposes worker ids, descriptions,
-  capabilities and agents over the same loopback-plus-tunnel path, never a token or a prompt; the
-  kian route itself is unauthenticated inside v0's deployment boundary (API-CONTRACT §2.4).
+  capabilities, agents and the `activity` enum (ADR-139) over the same loopback-plus-tunnel path,
+  never a token, a prompt, or a bound session/thread id; the kian route itself is unauthenticated
+  inside v0's deployment boundary (API-CONTRACT §2.4).
 - Residual risks: DSH plugin API unversioned (§2.3); Electron `Origin` behaviour unverified
   (§13.3); a compromised DSH renderer would speak with owner authority unless the plugin route
   guard is enforced — it is, and it never exposes the token to the renderer.
@@ -786,6 +792,17 @@ a reader can separate what was observed from what is still inference.
     registry cache answers `online` with a fresh heartbeat, so the honest states are
     `declaration_stale: true` then `false`, never a fabricated offline; (c) a live
     `online -> draining -> offline` transition, because no worker was draining during the run.
+12. **Worker activity rendering and its transitions** — *closed 2026-12-29 for the main-panel
+    inspector and the board, partially for the compact badge.* The deployed host returned the
+    additive `activity` field; sampling `GET /workers` observed `mac-mini` move
+    `online/idle → online/busy → online/idle` during a real delegation while
+    `vultr-container-1` read `offline · busy` (a queued reservation inside its queue timeout),
+    and steady-state server-loopback latency was ~50 ms on the 825 MB production store. In a live
+    DSH desktop window (0.4.1-alpha.1) the Kian main-panel inspector rendered `online · idle`
+    for both online workers and switched `mac-mini` to `online · busy` in step with the board.
+    Not observed live: the compact right-sidebar badge's busy text (helper tests cover it), an
+    `offline · busy` label in the inspector (the live offline-busy row was a `pool.ephemeral`
+    worker the panel hides while offline), and a worker `draining` transition.
 
 ## 14. Delivery slices
 

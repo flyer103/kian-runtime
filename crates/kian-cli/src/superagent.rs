@@ -58,6 +58,7 @@ use kian_superagent::{
 };
 
 use crate::config::EndpointConfig;
+use crate::worker_activity::{WorkerActivity, WorkerBindingState};
 
 // ---------------------------------------------------------------------------
 // Startup order log (per-assembly; the acceptance assertion)
@@ -760,13 +761,19 @@ pub fn worker_board_payload(
     now_ms: u64,
     offline_after_ms: u64,
     members: Vec<MemberView>,
+    activities: &BTreeMap<String, WorkerActivity>,
 ) -> serde_json::Value {
     let workers: Vec<serde_json::Value> = members
         .into_iter()
         .map(|member| {
+            let activity = activities
+                .get(&member.id)
+                .copied()
+                .unwrap_or(WorkerActivity::Unknown);
             serde_json::json!({
                 "id": member.id,
                 "state": member.state.as_str(),
+                "activity": activity.as_str(),
                 "last_seen_ms": member.last_seen_ms,
                 "protocol_version": member.version,
                 "description": member.description,
@@ -782,6 +789,28 @@ pub fn worker_board_payload(
         "offline_after_ms": offline_after_ms,
         "workers": workers,
     })
+}
+
+fn member_activities(
+    members: &[MemberView],
+    states: Option<&BTreeMap<String, WorkerBindingState>>,
+) -> BTreeMap<String, WorkerActivity> {
+    match states {
+        Some(states) => members
+            .iter()
+            .map(|member| {
+                let activity = states
+                    .get(&member.id)
+                    .map(|state| state.activity())
+                    .unwrap_or(WorkerActivity::Idle);
+                (member.id.clone(), activity)
+            })
+            .collect(),
+        None => members
+            .iter()
+            .map(|member| (member.id.clone(), WorkerActivity::Unknown))
+            .collect(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2873,6 +2902,7 @@ impl crate::bundle::BundleRuntime for SuperAgentRuntime {
     /// once. No write, no wake, no event.
     fn worker_board<'a>(
         &'a self,
+        store: &'a EventStore,
     ) -> BoxFuture<'a, Result<serde_json::Value, crate::bundle::WorkerBoardError>> {
         Box::pin(async move {
             let Some(remote) = self.remote.as_ref() else {
@@ -2899,7 +2929,30 @@ impl crate::bundle::BundleRuntime for SuperAgentRuntime {
                 .members()
                 .await
                 .map_err(|error| crate::bundle::WorkerBoardError::Registry(error.to_string()))?;
-            Ok(worker_board_payload(now_ms, offline_after_ms, members))
+            let activities = if members.is_empty() {
+                BTreeMap::new()
+            } else {
+                let queue_timeout_for = |id: &str| {
+                    remote
+                        .endpoints
+                        .iter()
+                        .find(|ep| ep.id == id)
+                        .map(|ep| ep.queue_timeout_ms)
+                        .or_else(|| remote.workers.as_ref().map(|w| w.queue_timeout_ms))
+                        .unwrap_or(kian_superagent::DEFAULT_WORKER_QUEUE_TIMEOUT_MS)
+                };
+                let states =
+                    crate::worker_activity::binding_states(store, now_ms, queue_timeout_for)
+                        .await
+                        .ok();
+                member_activities(&members, states.as_ref())
+            };
+            Ok(worker_board_payload(
+                now_ms,
+                offline_after_ms,
+                members,
+                &activities,
+            ))
         })
     }
 
@@ -2965,7 +3018,13 @@ mod tests {
             state: kian_superagent::MemberState::Offline,
             last_seen_ms: 0,
         };
-        let board = worker_board_payload(1_700_000_000_100, 30_000, vec![live, registry_only]);
+        let activities = BTreeMap::from([("mac-mini".to_string(), WorkerActivity::Idle)]);
+        let board = worker_board_payload(
+            1_700_000_000_100,
+            30_000,
+            vec![live, registry_only],
+            &activities,
+        );
         assert_eq!(board["view"], "live");
         assert_eq!(board["now_ms"], 1_700_000_000_100u64);
         assert_eq!(board["offline_after_ms"], 30_000u64);
@@ -2973,15 +3032,69 @@ mod tests {
         assert_eq!(workers.len(), 2);
         assert_eq!(workers[0]["id"], "mac-mini");
         assert_eq!(workers[0]["state"], "online");
+        assert_eq!(workers[0]["activity"], "idle");
         assert_eq!(workers[0]["last_seen_ms"], 1_700_000_000_000u64);
         assert_eq!(workers[0]["protocol_version"], 7);
         assert_eq!(workers[0]["declaration_stale"], false);
         assert_eq!(workers[1]["state"], "offline");
+        assert_eq!(workers[1]["activity"], "unknown");
         assert_eq!(workers[1]["declaration_stale"], true);
         assert!(workers[1]["description"].is_null());
         assert!(workers[1]["protocol_version"].is_null());
         assert!(workers[0].get("bound_session").is_none());
         assert!(workers[0].get("bound_thread").is_none());
+    }
+
+    #[test]
+    fn an_offline_worker_can_still_read_busy() {
+        let offline = MemberView {
+            id: "mac-mini".into(),
+            description: None,
+            version: None,
+            capabilities: Vec::new(),
+            agents: Vec::new(),
+            declaration_stale: true,
+            state: kian_superagent::MemberState::Offline,
+            last_seen_ms: 0,
+        };
+        let activities = BTreeMap::from([("mac-mini".to_string(), WorkerActivity::Busy)]);
+        let board = worker_board_payload(1_700_000_000_100, 30_000, vec![offline], &activities);
+        let row = &board["workers"][0];
+        assert_eq!(row["state"], "offline");
+        assert_eq!(row["activity"], "busy");
+    }
+
+    #[test]
+    fn member_activities_keep_absent_bindings_idle_and_failed_reads_unknown() {
+        let member = |id: &str| MemberView {
+            id: id.into(),
+            description: None,
+            version: None,
+            capabilities: Vec::new(),
+            agents: Vec::new(),
+            declaration_stale: false,
+            state: kian_superagent::MemberState::Online,
+            last_seen_ms: 0,
+        };
+        let members = vec![member("busy-id"), member("idle-id")];
+        let states = BTreeMap::from([(
+            "busy-id".to_string(),
+            WorkerBindingState {
+                live: vec![kian_superagent::BoundThread {
+                    thread_id: uuid::Uuid::new_v4(),
+                    worker_session: SessionId::new(),
+                    started_ts: 0,
+                }],
+                ..WorkerBindingState::default()
+            },
+        )]);
+        let activities = member_activities(&members, Some(&states));
+        assert_eq!(activities["busy-id"], WorkerActivity::Busy);
+        assert_eq!(activities["idle-id"], WorkerActivity::Idle);
+
+        let failed = member_activities(&members, None);
+        assert_eq!(failed["busy-id"], WorkerActivity::Unknown);
+        assert_eq!(failed["idle-id"], WorkerActivity::Unknown);
     }
 
     #[test]
