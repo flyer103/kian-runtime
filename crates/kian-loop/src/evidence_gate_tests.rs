@@ -152,6 +152,56 @@ fn check_predicate_table() -> Vec<Case> {
             stream: vec![],
             passes: false,
         },
+        Case {
+            label: "tool-since-input: synthetic wrap-up notice does not reset the slice",
+            check: CheckSpec::ToolResultSinceLastUserInput,
+            stream: vec![
+                input("do it"),
+                assistant_tool_call(),
+                tool_result(false),
+                ev(
+                    EventKind::InputAdmitted,
+                    json!({
+                        "role": "user",
+                        "content": "[kian-final-turn] tools disabled; write the report",
+                        "synthetic": true,
+                        "kian_wrap_up": true,
+                    }),
+                ),
+                assistant_final("done"),
+            ],
+            passes: true,
+        },
+        Case {
+            label: "tool-since-input: async result after the final notice does not reset the slice",
+            check: CheckSpec::ToolResultSinceLastUserInput,
+            stream: vec![
+                input("do it"),
+                assistant_tool_call(),
+                tool_result(false),
+                ev(
+                    EventKind::InputAdmitted,
+                    json!({
+                        "role": "user",
+                        "content": "[kian-final-turn] tools disabled; write the report",
+                        "synthetic": true,
+                        "kian_wrap_up": true,
+                    }),
+                ),
+                ev(
+                    EventKind::InputAdmitted,
+                    json!({
+                        "role": "user",
+                        "content": {
+                            "kian": {"type": "async_result", "job_id": "job-1", "status": "done"},
+                            "text": "async job finished",
+                        },
+                    }),
+                ),
+                assistant_final("done"),
+            ],
+            passes: true,
+        },
         // no_error_tool_result_tail(k) -------------------------------------
         Case {
             label: "tail(2): clean tail passes",

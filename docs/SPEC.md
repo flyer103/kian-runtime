@@ -624,6 +624,19 @@ later channel inputs were admitted but never consumed.
 | Empty episode | A resident iteration with no eligible input and a context ending on an assistant message settles without a provider call (ADR-027); tool-result continuations and newly taken inputs proceed; non-resident loops unchanged. This removes the empty-batch `reasoning_content` 400 that could follow a no-reasoning assistant turn | landed |
 | Explicit terminal ends | cancel/fatal still end terminally; the boot-time re-arm remains the recovery. Runtime re-arm for explicit ends is a recorded deferred follow-up (needs a runtime-rebindable Router binding across subscriptions, driver, tools and worker reports) | landed (boundary) |
 
+### Lifetime iteration budget — wrap-up and wait parking (ADR-138)
+
+Scope: worker and plain lifetime loops (`BudgetScope::Lifetime`), not the per-episode resident
+loops above. A worker also parks when its completed turn waited on its own live agent job.
+
+| Item | Contents | Status |
+|------|----------|--------|
+| Wait-only park | A completed worker turn whose tool calls are all successful `agent_status` calls for this worker's still-pending `agent_start` jobs returns `AwaitingAsync`; the worker ends `awaiting_input` and the `async_result` resumes it | landed |
+| Wrap-up window | Lifetime loops with `max_iterations >= 3` reserve `clamp(max/8, 2, 8)` turns (capped at `max-1`); a synthetic `[kian-budget-notice]` input asks the model to checkpoint and prepare a report, then the final `[kian-final-turn]` turn clears tools, refuses tool dispatch, requires a text final report, and allows at most four final-report turns after the notice | landed |
+| No-progress convergence | A lifetime turn is no-progress when every `(tool name, arguments, error, output)` signature repeats the immediately previous tool turn; three consecutive no-progress comparisons trigger the tools-disabled final report early | landed |
+| Fallback and honesty | The hard `LoopOutcome::Stopped`/interrupted path remains for `max_iterations < 3`, resident loops, or the four-turn final bound; a final report that cannot be produced (empty or tool-call-only) settles `SoftFailed`/failed; a completed wrap-up still reports honestly when work remains | landed |
+| Surface | Synthetic `input/admitted` notices carry the additive `kian_wrap_up: true` marker, which the evidence gate's last-user-input slice ignores; no new event kind, wire field, config or migration; resident ADR-024 behavior is unchanged | landed |
+
 ### Durable confirmation plane (phase 1 landed)
 
 Scope: a tool call the agent may *request* but a person must decide (`permissions.<tool>: ask`).

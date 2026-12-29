@@ -130,12 +130,13 @@ impl RemoteAgentTool {
                 description: "Start a long agent run on the execution endpoint and return \
                     immediately with a job_id; the answer still arrives later as an input \
                     message (kian async_result). Use this for anything that may outlive the \
-                    sync agent_run wait bound, and set timeout_ms for long work. While the \
-                    job is pending or inflight, call agent_status with wait_ms to follow its \
-                    progress without busy-polling; if you end your turn instead, the worker \
-                    session parks awaiting the completion and resumes when it arrives. Do not \
-                    report the task complete before you have received and verified the job \
-                    result, and stop cancels the job row."
+                    sync agent_run wait bound, and set timeout_ms for long work. After \
+                    agent_start, end your turn: the worker session parks as awaiting_input \
+                    and resumes automatically when the async_result arrives. Do not poll \
+                    agent_status in a loop: each call consumes a worker iteration, and a \
+                    wait-only status turn parks. One agent_status call is fine for a progress \
+                    snapshot, then end your turn. Do not report the task complete before you \
+                    have received and verified the job result, and stop cancels the job row."
                     .into(),
                 parameters: json!({
                     "type": "object",
@@ -169,8 +170,10 @@ impl RemoteAgentTool {
                 description: "Read the latest progress tail of an async agent job (agent_start) \
                     from its durable job row. Returns the job status, the last phase/text, and \
                     the session handle and usage once the job settled. Optional wait_ms \
-                    long-polls (bounded by 30000) until status or progress changes; use it to \
-                    follow a running job without busy-polling. No wire round trip."
+                    long-polls (bounded by 30000) until status or progress changes. Use it for \
+                    a single progress snapshot, not as a polling loop: each call consumes a \
+                    worker iteration. The worker parks and resumes when the async_result \
+                    arrives, so prefer ending your turn after agent_start. No wire round trip."
                     .into(),
                 parameters: json!({
                     "type": "object",

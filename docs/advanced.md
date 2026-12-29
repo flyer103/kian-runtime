@@ -492,21 +492,31 @@ and no steering a live run ([HARNESS-BRIDGE.md](../design/HARNESS-BRIDGE.md) §0
 killed (`stop`, an expired `agent_run` wait, or an abandoned `agent_status`) — the worker kills the
 process group and reports `cancelled: true` ([ADR-130](../design/decisions/ADR-130-interrupting-a-worker-agent-run.md)).
 
-For an operator-visible long run, a worker starts work with `agent_start` and follows the job with
-`agent_status {"job_id": "...", "wait_ms": 15000}` while its status is `pending` or `inflight`.
-`wait_ms` is bounded by 30000 and returns early when the job's status or progress object changes.
-Each call is an ordinary tool result in the worker's session stream, so a read surface such as the
-DSH panel can display the progress phase and text without exposing the worker's private reasoning.
-Set `timeout_ms` on `agent_start` for long implementations: it is the worker-side kill bound and
-also lets the server size the async execution wait to the run. When omitted, the server allows the
-agent default (30 minutes) instead of deriving the wait from `workers.queue_timeout_ms`.
+For an operator-visible long run, a worker starts work with `agent_start` and then **ends its
+turn**; the worker session parks as `awaiting_input` (resumable) and resumes with the
+`async_result` when the job completes. The runtime also parks a wait-only turn whose tool calls are
+solely `agent_status` for that worker's still-pending `agent_start` jobs, so a wait-only polling
+turn parks instead of spending another iteration; a turn that also performs other work is not
+wait-only and keeps its iteration cost. `agent_status {"job_id": "...", "wait_ms": 15000}` remains
+available for one snapshot (`wait_ms` is bounded by 30000 and returns early when the job's status
+or progress object changes). Each call is an ordinary tool result in the worker's session stream,
+so a read surface such as the DSH panel can display the progress phase and text without exposing
+the worker's private reasoning. Set `timeout_ms` on `agent_start` for long implementations: it is
+the worker-side kill bound and also lets the server size the async execution wait to the run. When
+omitted, the server allows the agent default (30 minutes) instead of deriving the wait from
+`workers.queue_timeout_ms`.
 
 A worker with a live `agent_start` job does not become terminal when its loop settles or stops:
 it parks as `awaiting_input` (resumable) without writing `thread/completed` or a parent report.
 The arrived `async_result` input resumes the same worker session and wakes it to continue, so a
 multi-step implementation need not complete inside the iteration that started the job. Keep
-`drain.max_iterations` high enough for the worker's research and implementation turns (the default
-is 32; a long multi-step delegation can exhaust it before the result arrives).
+`drain.max_iterations` sized for the worker's research and implementation turns. Lifetime loops
+with at least three allowed turns reserve a wrap-up window: a synthetic budget notice asks the
+model to stop exploring and checkpoint its work, the last allowed turn has tools disabled and must
+produce a final report, and four identical tool turns in a row (three no-progress comparisons)
+trigger the same report early; at most four final-report turns follow the final notice, and tools
+do not return once it is issued
+([ADR-138](../design/decisions/ADR-138-worker-budget-wrap-up-and-wait-parking.md)).
 
 A worker that sets `agents.policy` refuses a run before starting anything: the adapter is not
 allowed, the working directory is missing or outside the roots, or the requested bound exceeds the

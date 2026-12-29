@@ -214,6 +214,7 @@ fn router_turn(req: &ModelRequest) -> ScriptedChunks {
 /// never arrive; the explicit finish row ends the watch instead.
 fn worker_turn(train_len: usize) -> DynamicTurn {
     let markers: Vec<String> = (1..=train_len).map(ci_marker).collect();
+    let reads = AtomicUsize::new(0);
     Arc::new(move |req: &ModelRequest| {
         let body = body_text(req);
         let all_seen = markers.iter().all(|m| body.contains(m.as_str()));
@@ -223,11 +224,13 @@ fn worker_turn(train_len: usize) -> DynamicTurn {
             )];
         }
         // The watch keeps reading; the loop's `max_iterations` is the
-        // honest bail-out if a marker were ever lost.
+        // honest bail-out if a marker were ever lost. The offset keeps
+        // this test fixture distinct from ADR-138's no-progress wrap-up.
+        let offset = reads.fetch_add(1, Ordering::SeqCst);
         vec![tool_call_chunk(
             "call-read",
             "fs_read",
-            json!({"path": "stage.log"}),
+            json!({"path": "stage.log", "offset": offset}),
         )]
     })
 }

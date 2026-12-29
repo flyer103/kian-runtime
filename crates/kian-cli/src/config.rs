@@ -559,7 +559,8 @@ pub struct DrainConfig {
     #[serde(default = "default_heartbeat")]
     pub heartbeat_interval_ms: u64,
     /// ReAct iteration budget per session; resident loops (Router/watchdog) budget it per
-    /// episode instead (ADR-024).
+    /// episode instead (ADR-024). A lifetime loop with at least three allowed turns wraps up
+    /// with a final report instead of stopping abruptly (ADR-138).
     #[serde(default = "default_max_iterations")]
     pub max_iterations: usize,
     /// The model slot `serve` drives.

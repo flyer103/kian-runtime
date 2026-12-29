@@ -206,13 +206,30 @@ pub fn verdict_payload(gate: &str, verdict: &GateVerdict) -> Value {
 // Predicate support (pure stream slices)
 // ---------------------------------------------------------------------------
 
-/// The events after the last `input/admitted`; empty when no user input
-/// exists (nothing has been asked — presence checks fail).
+/// The events after the last real `input/admitted`; empty when no user
+/// input exists (nothing has been asked — presence checks fail). Synthetic
+/// wrap-up notices (ADR-138) are not user input. After a final wrap-up
+/// notice, tools are disabled for the rest of the loop, so later inputs
+/// (an async result waking the report, a steer) do not reset the evidence
+/// window either.
 fn slice_after_last_input(events: &[Event]) -> &[Event] {
-    match events
+    let boundary = events
         .iter()
-        .rposition(|ev| matches!(ev.kind, EventKind::InputAdmitted))
-    {
+        .rposition(|ev| {
+            ev.kind == EventKind::InputAdmitted
+                && ev.bytes.get("synthetic").and_then(Value::as_bool) == Some(true)
+                && ev.bytes.get("kian_wrap_up").and_then(Value::as_bool) == Some(true)
+                && ev
+                    .bytes
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| text.starts_with(crate::react::FINAL_TURN_PREFIX))
+        })
+        .unwrap_or(events.len());
+    match events[..boundary].iter().rposition(|ev| {
+        matches!(ev.kind, EventKind::InputAdmitted)
+            && ev.bytes.get("kian_wrap_up").and_then(Value::as_bool) != Some(true)
+    }) {
         Some(i) => &events[i + 1..],
         None => &[],
     }
