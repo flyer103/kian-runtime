@@ -2821,7 +2821,7 @@ async fn worker_board_handler(
             "this server mounts no capability bundle, so it has no worker board",
         );
     };
-    worker_board_reply(bundle.worker_board().await)
+    worker_board_reply(bundle.worker_board(&server.store).await)
 }
 
 /// The three honest outcomes of a board sample, split from the handler so the

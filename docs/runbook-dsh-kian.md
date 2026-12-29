@@ -298,7 +298,7 @@ without one the route answers `503 worker_board_unconfigured`, and a kernel-only
 `404 worker_board_unavailable` — neither is an empty board):
 
 ```bash
-curl -s --noproxy 127.0.0.1 http://127.0.0.1:7433/workers | jq '{view, workers: [.workers[] | {id, state, declaration_stale}]}'
+curl -s --noproxy 127.0.0.1 http://127.0.0.1:7433/workers | jq '{view, workers: [.workers[] | {id, state, activity, declaration_stale}]}'
 ```
 
 ## 5. Verify end to end
@@ -349,9 +349,13 @@ on the server.
 6. **Banner honesty.** The panel's bridge-unreachable banner shows only while the bridge is actually
    down; it clears after the SSE stream reconnects (history is re-read from the bridge, never
    fabricated).
-7. **Worker badge.** The status bar shows the live count (`2 workers online`); hover it for the
-   per-member rows. Stop the `-L 7433` forward (or the tunnel) and the badge turns `workers
-   unknown` while chat keeps working — an unreachable board must never render as `0`.
+7. **Worker badge and activity.** The status bar shows the live count (`2 workers online`) and a
+   busy count when the board reports `activity: "busy"`; hover it for the per-member rows. Start a
+   delegation to a worker: its row turns `busy` while the worker session is live and returns to
+   `idle` after the session is released; a worker whose connection drops while its session is
+   still live reads `offline` + `busy`, never `idle`. Stop the `-L 7433` forward (or the
+   tunnel) and the badge turns `workers unknown` while chat keeps working — an unreachable board
+   must never render as `0`.
 
 Server-side evidence commands:
 

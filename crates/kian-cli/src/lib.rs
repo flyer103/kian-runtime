@@ -91,6 +91,7 @@ pub mod usage_metrics;
 pub mod views;
 pub mod voice_edge;
 pub mod webhook;
+pub mod worker_activity;
 pub mod worker_binding;
 pub mod worker_release;
 pub mod worker_release_tick;

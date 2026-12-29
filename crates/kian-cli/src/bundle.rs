@@ -70,7 +70,10 @@ pub trait BundleRuntime: Send + Sync + 'static {
     /// membership directory plus the durable registry display cache. The
     /// kernel serializes it and names no execution symbol; the bundle owns
     /// every membership fact.
-    fn worker_board<'a>(&'a self) -> BoxFuture<'a, Result<serde_json::Value, WorkerBoardError>>;
+    fn worker_board<'a>(
+        &'a self,
+        store: &'a EventStore,
+    ) -> BoxFuture<'a, Result<serde_json::Value, WorkerBoardError>>;
 
     /// Recover the concrete runtime type. The kernel itself never names
     /// it; an embedder or e2e test that assembled the bundle owns it.
