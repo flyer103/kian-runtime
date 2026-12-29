@@ -46,9 +46,39 @@ jobs:
           SITE_SYNC_MODEL: ${{ vars.SITE_SYNC_MODEL || 'deepseek-flash' }}
         run: python3 scripts/site-sync.py --release-check
 
+  # The GitHub Release is the record of change: its title is the notes H1 and
+  # its body is the notes file. Creating it here fails the tag before any
+  # build when the notes are missing, and leaves the binaries job to attach
+  # the archives to the release this job created.
+  release:
+    name: GitHub Release
+    needs: version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create the release from docs/releases/<tag>.md
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          notes="docs/releases/${GITHUB_REF_NAME}.md"
+          if [ ! -f "$notes" ]; then
+            echo "::error::${notes} is missing; write the release notes in the release commit."
+            exit 1
+          fi
+          title="$(head -n1 "$notes" | sed 's/^#[[:space:]]*//')"
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release edit "$GITHUB_REF_NAME" --title "$title" --notes-file "$notes"
+          else
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "$title" --notes-file "$notes"
+          fi
+
   binaries:
     name: ${{ matrix.target }}
-    needs: version
+    needs: [version, release]
     strategy:
       fail-fast: false
       matrix:
@@ -109,7 +139,7 @@ jobs:
 
   image:
     name: container image (ghcr.io)
-    needs: version
+    needs: [version, release]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
