@@ -251,10 +251,19 @@ run it also sends `agent_cancel` (§4.6) so the caller's give-up stops paying fo
 
 ### 4.5 Budget stop and caller attachment
 
-Iteration-budget exhaustion is an intentional stop. The worker records
-`thread/completed{status: "interrupted"}` with the stop reason as the summary. It never records
-`completed`, because the last assistant turn may be only a pending tool call with empty text. The
-following `session/ended{completed}` decides binding liveness and may release the worker.
+For lifetime loops with at least three allowed turns, the iteration budget wraps up instead of
+stopping abruptly: near the limit a synthetic budget notice asks the model to checkpoint its work
+and prepare a report; the last allowed turn removes the tools and requires a final text report,
+which settles the loop normally and yields `thread/completed{status: "completed"}` carrying that
+report. Four identical tool turns in a row (three no-progress comparisons) trigger the same
+tools-disabled final turn early. The final notice is a latch: tools do not return after it, and
+at most four final-report turns are allowed after it. `LoopOutcome::Stopped` — and the worker's
+`thread/completed{status: "interrupted"}` with the stop reason as the summary — remains for tiny
+budgets (fewer than three turns), for resident loops, or when the four-turn final bound is
+reached. A final turn that produces no report (empty response, or tool calls without text)
+settles `SoftFailed` and the worker records `thread/completed{status: "failed"}`, never
+`completed`. The following `session/ended{completed}` decides binding liveness and may release
+the worker ([ADR-138](decisions/ADR-138-worker-budget-wrap-up-and-wait-parking.md)).
 
 A resumable interrupted end that does not release the worker holds it until explicit release or
 automatic reclaim. It is never silently released while it can resume.
@@ -326,13 +335,19 @@ The tools:
 | Tool | Shape | Bounds |
 |---|---|---|
 | `agent_run` | synchronous; arguments `agent`, `prompt`, optional `cwd`, `timeout_ms`, `session_id`; the answer is the tool result, with `session_id`, `usage` and `partial` when the adapter reports them | the same sync wait bound as `exec`; a `timeout_ms` above it is refused before a row exists |
-| `agent_start` | asynchronous job; the same arguments plus optional `priority`; returns a job id; long work should follow it with `agent_status` while pending/inflight | the same job semantics as the async exec tool, including `stop` and completion delivery |
+| `agent_start` | asynchronous job; the same arguments plus optional `priority`; returns a job id; long work should end the turn to park and resume on completion, with at most one `agent_status` snapshot | the same job semantics as the async exec tool, including `stop` and completion delivery |
 | `agent_status` | read-only; one job id plus optional `wait_ms` (0..30000, bounded long-poll) | the job's status, last progress object, session handle and usage; returns early when status or progress changes or the wait bound elapses; a non-agent job id is refused like an unknown job |
 | `agent_list` | read-only; the bound worker's declared agents | no argument beyond the worker id; a statically pinned endpoint reports an empty list with `source: "static_pin"` and refuses runs |
 
 No agent name, version, model, or declaration appears in a mounted schema or a prompt: the agent
 name is an argument value validated at call time, so a worker with six adapters and a worker with
 none present the same bytes to the model. Progress is telemetry attached to the job, never schema.
+
+A completed turn whose only tool calls are `agent_status` for this worker's still-pending
+`agent_start` jobs is wait-only: `WorkerLoopDriver` parks the worker as `awaiting_input` instead of
+starting another iteration, and the `async_result` resumes it. A wait-only polling loop therefore
+parks instead of consuming one iteration per poll; a turn that also performs other work keeps its
+ordinary iteration cost.
 
 An agent job started by `agent_start` outlives the worker's loop outcome: while a started job has
 not admitted its `async_result` input, a worker that settles or stops (other than an explicit

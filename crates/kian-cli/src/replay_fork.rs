@@ -357,10 +357,10 @@ fn episode_inputs(tail: &[Event], anchor_seq: u64) -> CmdResult<Vec<EpisodeInput
         ));
     }
     let mut rows = Vec::new();
-    for ev in tail
-        .iter()
-        .filter(|e| matches!(e.kind, EventKind::InputAdmitted))
-    {
+    for ev in tail.iter().filter(|e| {
+        matches!(e.kind, EventKind::InputAdmitted)
+            && e.bytes.get("kian_wrap_up").and_then(Value::as_bool) != Some(true)
+    }) {
         if let Some(turn) = first_turn.filter(|turn| ev.seq > *turn) {
             return Err(format!(
                 "the episode at seq {anchor_seq} admits input after its first turn/start (input/admitted at seq {}, turn/start at seq {turn}); a mid-episode steer is not replayable in phase 1 — replay an earlier episode",
@@ -1426,6 +1426,27 @@ mod tests {
         assert_eq!(rows[0].row.admitted_at, 1_700_000_000_011);
         assert_eq!(rows[0].row.idempotency_key.as_deref(), Some("replay:11"));
         assert_eq!(rows[1].row.payload, json!("hi"));
+    }
+
+    #[test]
+    fn episode_inputs_skips_wrap_up_notices_even_after_the_first_turn() {
+        let tail = vec![
+            claimed(10),
+            admitted(11, json!({"role": "user", "content": "hi"})),
+            ev(12, EventKind::TurnStart, json!({"iteration": 1})),
+            admitted(
+                13,
+                json!({
+                    "role": "user",
+                    "content": "[kian-budget-notice] wrap up",
+                    "synthetic": true,
+                    "kian_wrap_up": true,
+                }),
+            ),
+        ];
+        let rows = episode_inputs(&tail, 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].seq, 11);
     }
 
     #[test]

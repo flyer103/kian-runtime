@@ -823,6 +823,282 @@ async fn iteration_budget_stops_the_loop_after_max_turns() {
     cleanup_db(&h.db_path);
 }
 
+/// A lifetime loop with a real wrap-up window turns the last allowed
+/// provider call into a tools-disabled report turn. It first gets one
+/// budget notice with room left to checkpoint work, then a final notice.
+#[tokio::test]
+async fn iteration_budget_near_limit_wraps_up_with_a_final_report() {
+    let turns = vec![
+        vec![tool_call_chunk("call-0", "hook", json!({}))],
+        vec![tool_call_chunk("call-1", "hook", json!({}))],
+        vec![tool_call_chunk("call-2", "hook", json!({}))],
+        vec![text_chunk("FINAL-REPORT")],
+    ];
+    let (tools, _seen) = HookTools::ok(json!({"ok": true}));
+    let (h, provider) = harness(
+        turns,
+        Arc::new(tools),
+        Arc::new(crate::test_support::NoopPolicy),
+        ReActConfig {
+            slot: SlotName("main".into()),
+            max_iterations: 4,
+            budget_scope: crate::react::BudgetScope::Lifetime,
+            vision: crate::react::VisionBudget::default(),
+            max_request_bytes: Default::default(),
+            permissions: std::collections::BTreeMap::new(),
+        },
+    )
+    .await;
+    let sid = h.engine.create_session().await.expect("create");
+    let reason = submit_and_wait(&h, sid, json!("long task")).await;
+    assert_eq!(reason, EndReason::Completed);
+    let events = events_of(&h.store, sid).await;
+    let turns_started = events
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::TurnStart))
+        .count();
+    assert_eq!(
+        turns_started, 4,
+        "the budget still bounds the provider turns"
+    );
+    let last_assistant = events
+        .iter()
+        .rev()
+        .find(|event| matches!(event.kind, EventKind::AssistantMessage))
+        .and_then(|event| event.bytes.pointer("/content/text"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(
+        last_assistant.contains("FINAL-REPORT"),
+        "the last assistant turn is the final report, got {last_assistant:?}"
+    );
+    let notices: Vec<&str> = events
+        .iter()
+        .filter(|event| event.kind == EventKind::InputAdmitted)
+        .filter_map(|event| event.bytes.get("content").and_then(Value::as_str))
+        .collect();
+    assert!(
+        notices
+            .iter()
+            .any(|text| text.starts_with("[kian-budget-notice]"))
+    );
+    assert!(
+        notices
+            .iter()
+            .any(|text| text.starts_with("[kian-final-turn]"))
+    );
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 4);
+    assert!(
+        requests[2]["messages"]
+            .to_string()
+            .contains("[kian-budget-notice]"),
+        "the wrap-up notice flies with tools still available"
+    );
+    assert!(
+        requests[3]["messages"]
+            .to_string()
+            .contains("[kian-final-turn]")
+    );
+    assert!(
+        requests[3].get("tools").is_none(),
+        "the final report turn sends no tools"
+    );
+    cleanup_db(&h.db_path);
+}
+
+/// A lifetime loop that repeats the same tool call and gets the same result
+/// for four identical turns (three no-progress comparisons) stops exploring
+/// and writes a final report before the iteration budget is exhausted.
+#[tokio::test]
+async fn repeated_no_progress_turns_wrap_up_before_the_budget() {
+    let turns = vec![
+        vec![tool_call_chunk("call-0", "hook", json!({}))],
+        vec![tool_call_chunk("call-1", "hook", json!({}))],
+        vec![tool_call_chunk("call-2", "hook", json!({}))],
+        vec![tool_call_chunk("call-3", "hook", json!({}))],
+        vec![text_chunk("STALLED-REPORT")],
+    ];
+    let (tools, _seen) = HookTools::ok(json!({"ok": true}));
+    let (h, provider) = harness(
+        turns,
+        Arc::new(tools),
+        Arc::new(crate::test_support::NoopPolicy),
+        ReActConfig {
+            slot: SlotName("main".into()),
+            max_iterations: 20,
+            budget_scope: crate::react::BudgetScope::Lifetime,
+            vision: crate::react::VisionBudget::default(),
+            max_request_bytes: Default::default(),
+            permissions: std::collections::BTreeMap::new(),
+        },
+    )
+    .await;
+    let sid = h.engine.create_session().await.expect("create");
+    let reason = submit_and_wait(&h, sid, json!("stuck task")).await;
+    assert_eq!(reason, EndReason::Completed);
+    let events = events_of(&h.store, sid).await;
+    let turns_started = events
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::TurnStart))
+        .count();
+    assert_eq!(
+        turns_started, 5,
+        "four repeated tool turns plus the final-report turn"
+    );
+    let last_assistant = events
+        .iter()
+        .rev()
+        .find(|event| matches!(event.kind, EventKind::AssistantMessage))
+        .and_then(|event| event.bytes.pointer("/content/text"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(
+        last_assistant.contains("STALLED-REPORT"),
+        "the stalled loop ends with a report, got {last_assistant:?}"
+    );
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 5);
+    let final_request = requests[4]["messages"].to_string();
+    assert!(final_request.contains("No progress was detected"));
+    assert!(
+        !final_request.contains("[kian-budget-notice]"),
+        "no budget reminder is needed far from the limit"
+    );
+    assert!(
+        requests[4].get("tools").is_none(),
+        "the stalled final turn sends no tools"
+    );
+    cleanup_db(&h.db_path);
+}
+
+/// The final report turn is tools-disabled at runtime, not only by its
+/// schema: a provider that still returns a tool call cannot execute it.
+/// Its text still becomes the final report.
+#[tokio::test]
+async fn final_report_turn_ignores_tool_calls_and_keeps_its_text() {
+    let final_turn = vec![Ok::<_, kian_core::seams::ProviderError>(
+        kian_core::seams::ModelChunk::new(json!({
+            "content": "FINAL-WITH-IGNORED-TOOL-CALL",
+            "tool_calls": [{
+                "index": 0,
+                "id": "call-final",
+                "function": {"name": "hook", "arguments": "{}"}
+            }]
+        })),
+    )];
+    let turns = vec![
+        vec![tool_call_chunk("call-0", "hook", json!({}))],
+        vec![tool_call_chunk("call-1", "hook", json!({}))],
+        vec![tool_call_chunk("call-2", "hook", json!({}))],
+        final_turn,
+    ];
+    let (tools, seen) = HookTools::ok(json!({"ok": true}));
+    let (h, provider) = harness(
+        turns,
+        Arc::new(tools),
+        Arc::new(crate::test_support::NoopPolicy),
+        ReActConfig {
+            slot: SlotName("main".into()),
+            max_iterations: 4,
+            budget_scope: crate::react::BudgetScope::Lifetime,
+            vision: crate::react::VisionBudget::default(),
+            max_request_bytes: Default::default(),
+            permissions: std::collections::BTreeMap::new(),
+        },
+    )
+    .await;
+    let sid = h.engine.create_session().await.expect("create");
+    let reason = submit_and_wait(&h, sid, json!("long task")).await;
+    assert_eq!(reason, EndReason::Completed);
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        3,
+        "the final turn's tool call must not execute"
+    );
+    let events = events_of(&h.store, sid).await;
+    assert!(
+        events.iter().all(|event| {
+            !(event.kind == EventKind::ToolCall
+                && event.bytes.pointer("/content/id") == Some(&json!("call-final")))
+        }),
+        "the ignored tool call is not logged as a executed tool/call"
+    );
+    let last_assistant = events
+        .iter()
+        .rev()
+        .find(|event| matches!(event.kind, EventKind::AssistantMessage))
+        .and_then(|event| event.bytes.pointer("/content/text"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(last_assistant.contains("FINAL-WITH-IGNORED-TOOL-CALL"));
+    assert_eq!(provider.requests().len(), 4);
+    assert!(provider.requests()[3].get("tools").is_none());
+    cleanup_db(&h.db_path);
+}
+
+/// A tools-disabled final turn that returns only a tool call cannot loop:
+/// it reports a soft failure and makes no further provider request.
+#[tokio::test]
+async fn final_report_turn_without_text_stops_without_executing_tools() {
+    let final_turn = vec![Ok::<_, kian_core::seams::ProviderError>(
+        kian_core::seams::ModelChunk::new(json!({
+            "tool_calls": [{
+                "index": 0,
+                "id": "call-final",
+                "function": {"name": "hook", "arguments": "{}"}
+            }]
+        })),
+    )];
+    let turns = vec![
+        vec![tool_call_chunk("call-0", "hook", json!({}))],
+        vec![tool_call_chunk("call-1", "hook", json!({}))],
+        vec![tool_call_chunk("call-2", "hook", json!({}))],
+        final_turn,
+    ];
+    let (tools, seen) = HookTools::ok(json!({"ok": true}));
+    let (h, provider) = harness(
+        turns,
+        Arc::new(tools),
+        Arc::new(crate::test_support::NoopPolicy),
+        ReActConfig {
+            slot: SlotName("main".into()),
+            max_iterations: 4,
+            budget_scope: crate::react::BudgetScope::Lifetime,
+            vision: crate::react::VisionBudget::default(),
+            max_request_bytes: Default::default(),
+            permissions: std::collections::BTreeMap::new(),
+        },
+    )
+    .await;
+    let sid = h.engine.create_session().await.expect("create");
+    let reason = submit_and_wait(&h, sid, json!("long task")).await;
+    assert_eq!(reason, EndReason::Failed);
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        3,
+        "the final turn's tool call must not execute"
+    );
+    assert_eq!(
+        provider.requests().len(),
+        4,
+        "the report turn fails instead of looping beyond the budget"
+    );
+    let events = events_of(&h.store, sid).await;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event.kind, EventKind::TurnStart))
+            .count(),
+        4
+    );
+    assert!(events.iter().all(|event| {
+        !(event.kind == EventKind::ToolCall
+            && event.bytes.pointer("/content/id") == Some(&json!("call-final")))
+    }));
+    cleanup_db(&h.db_path);
+}
+
 // -- session token budget gate (ADR-055) ------------------------------------
 
 /// A pinned session token budget refuses the next request BEFORE the

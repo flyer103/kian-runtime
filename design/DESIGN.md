@@ -1373,6 +1373,15 @@ row cannot re-wake the session. A **soft failure** (`session/ended{failed}`) is 
 it projects back to `idle` (§2.2) and the *next admitted input* re-opens the same session — no
 re-arm needed and none happens.
 
+**Lifetime budget wrap-up and wait parking (ADR-138):** non-resident loops with at least three
+allowed turns do not stop abruptly at the iteration ceiling. Near the limit the ReAct loop appends
+a synthetic budget notice; the last allowed turn clears the tools and requires a text final
+report, so the worker's ordinary `thread/completed{completed}` carries it. Four identical tool
+turns in a row (three no-progress comparisons) trigger the same final report early. A worker
+whose completed turn is wait-only `agent_status` for its own pending `agent_start` jobs parks as
+`awaiting_input` before another iteration and resumes on the `async_result`. Residents keep the
+per-episode park above.
+
 Re-arm semantics (zero new event kinds; the chain is derivable from persisted state):
 
 - **Successor chain.** `successor(s) = uuid5(s, "kian:resident:re-arm")` — the name string is

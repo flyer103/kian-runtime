@@ -65,7 +65,7 @@
 //! status nobody observed. The `interrupted` status value remains
 //! reserved for callers that can observe it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
@@ -1761,13 +1761,13 @@ pub fn thread_liveness(worker_events: &[Event]) -> ThreadLiveness {
     liveness
 }
 
-/// Counts agent jobs started by this stream (`agent_start` tool results)
+/// Returns the ids of agent jobs started by this stream (`agent_start` tool results)
 /// whose `async_result` completion input has not been admitted yet. The
 /// completion envelope's `job_id` is the same id the `agent_start` result
 /// carried, so the stream itself is the source of truth — no process state
 /// or execution-store dependency is needed here.
 #[must_use]
-pub fn pending_async_jobs(events: &[Event]) -> usize {
+pub fn pending_async_job_ids(events: &[Event]) -> BTreeSet<String> {
     let mut calls: BTreeMap<String, String> = BTreeMap::new();
     let mut pending: BTreeMap<String, ()> = BTreeMap::new();
     for event in events {
@@ -1823,7 +1823,97 @@ pub fn pending_async_jobs(events: &[Event]) -> usize {
             _ => {}
         }
     }
-    pending.len()
+    pending.into_keys().collect()
+}
+
+/// Counts agent jobs started by this stream whose `async_result` is not admitted yet.
+#[must_use]
+pub fn pending_async_jobs(events: &[Event]) -> usize {
+    pending_async_job_ids(events).len()
+}
+
+/// Whether the last completed turn was a wait-only poll of this worker's
+/// own live `agent_start` jobs. Such a turn spends a provider call to learn
+/// nothing new; the worker can park (`awaiting_input`) and resume on the
+/// async completion instead.
+#[must_use]
+pub fn last_turn_waits_for_async(events: &[Event]) -> bool {
+    let pending = pending_async_job_ids(events);
+    if pending.is_empty() {
+        return false;
+    }
+    let Some(start) = events
+        .iter()
+        .rposition(|event| event.kind == EventKind::TurnStart)
+    else {
+        return false;
+    };
+    let turn = &events[start..];
+    if !turn.iter().any(|event| event.kind == EventKind::TurnEnd) {
+        return false;
+    }
+    let mut calls: BTreeMap<String, String> = BTreeMap::new();
+    let mut results: BTreeMap<String, (bool, Option<String>)> = BTreeMap::new();
+    for event in turn {
+        match event.kind {
+            EventKind::ToolCall => {
+                let Some(content) = event.bytes.get("content") else {
+                    continue;
+                };
+                let (Some(id), Some(name)) = (
+                    content.get("id").and_then(Value::as_str),
+                    content.get("name").and_then(Value::as_str),
+                ) else {
+                    continue;
+                };
+                if name != "agent_status" {
+                    return false;
+                }
+                let job_id = content
+                    .get("arguments")
+                    .and_then(|arguments| arguments.get("job_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                calls.insert(id.to_owned(), job_id);
+            }
+            EventKind::ToolResult => {
+                let Some(content) = event.bytes.get("content") else {
+                    continue;
+                };
+                let Some(call_id) = content.get("call_id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let is_error = content
+                    .get("is_error")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let job_id = content
+                    .get("output")
+                    .and_then(|output| output.get("job_id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                results.insert(call_id.to_owned(), (is_error, job_id));
+            }
+            _ => {}
+        }
+    }
+    if calls.is_empty() {
+        return false;
+    }
+    calls.iter().all(|(call_id, argument_job)| {
+        let Some((is_error, output_job)) = results.get(call_id) else {
+            return false;
+        };
+        if *is_error {
+            return false;
+        }
+        let job_id = output_job
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .unwrap_or(argument_job.as_str());
+        pending.contains(job_id)
+    })
 }
 
 /// The live owner a busy refusal names (I3): the owning worker
@@ -2116,15 +2206,29 @@ where
                             mut stream,
                         } => {
                             return match stream.next().await {
-                                Some(outcome) if !is_terminal(&outcome) => Some((
-                                    outcome,
-                                    Phase::Inner {
-                                        ctx,
-                                        port,
-                                        thread_id,
-                                        stream,
-                                    },
-                                )),
+                                Some(outcome) if !is_terminal(&outcome) => {
+                                    if matches!(&outcome, LoopOutcome::TurnDone)
+                                        && let Some(thread_id) = thread_id
+                                        && let Ok(events) = port.read_stream().await
+                                        && last_turn_waits_for_async(&events)
+                                    {
+                                        tracing::info!(
+                                            session = %port.session().0,
+                                            thread_id = %thread_id,
+                                            "worker parked awaiting async completion after a wait-only status turn"
+                                        );
+                                        return Some((LoopOutcome::AwaitingAsync, Phase::Done));
+                                    }
+                                    Some((
+                                        outcome,
+                                        Phase::Inner {
+                                            ctx,
+                                            port,
+                                            thread_id,
+                                            stream,
+                                        },
+                                    ))
+                                }
                                 Some(outcome) => match thread_id {
                                     // Not a worker stream: transparent
                                     // pass-through of the terminal outcome.
@@ -2862,7 +2966,7 @@ mod tests {
     use crate::multiagent;
     use kian_core::model::Epoch;
     use kian_core::seams::LoopOutcome;
-    use serde_json::json;
+    use serde_json::{Value, json};
     use std::sync::Arc;
 
     use super::{
@@ -4664,6 +4768,16 @@ mod tests {
         }
     }
 
+    struct TurnDoneDriver;
+
+    impl LoopDriver for TurnDoneDriver {
+        type Ctx = ();
+
+        fn drive(&self, _ctx: ()) -> futures::stream::BoxStream<'static, LoopOutcome> {
+            futures::stream::iter(vec![LoopOutcome::TurnDone]).boxed()
+        }
+    }
+
     /// A stream port over a shared, mutable event list.
     #[derive(Clone)]
     struct FakePort {
@@ -4800,6 +4914,50 @@ mod tests {
                 }),
                 version: 0,
             });
+        }
+
+        fn seed_wait_turn(&self, job_id: &str, status: &str) {
+            let mut events = self.events.lock().unwrap();
+            let mut push = |kind: EventKind, bytes: Value| {
+                let seq = events.len() as u64 + 1;
+                events.push(Event {
+                    seq,
+                    session: self.session,
+                    epoch: Epoch(1),
+                    ts: seq,
+                    kind,
+                    bytes,
+                    version: 0,
+                });
+            };
+            push(EventKind::TurnStart, json!({"iteration": 7}));
+            push(
+                EventKind::ToolCall,
+                json!({
+                    "role": "assistant",
+                    "content": {
+                        "id": "call-agent-status",
+                        "name": "agent_status",
+                        "arguments": {"job_id": job_id, "wait_ms": 30000},
+                    },
+                }),
+            );
+            push(
+                EventKind::ToolResult,
+                json!({
+                    "role": "tool",
+                    "content": {
+                        "call_id": "call-agent-status",
+                        "is_error": false,
+                        "output": {
+                            "job_id": job_id,
+                            "status": status,
+                            "progress": {"phase": "tool", "text": "still working"},
+                        },
+                    },
+                }),
+            );
+            push(EventKind::TurnEnd, json!({"iteration": 7, "tool_calls": 1}));
         }
 
         /// A **bound** delegation (D4): the wrapper carries the additive
@@ -5430,6 +5588,72 @@ mod tests {
         port.seed_async_result("job-1");
         let events = port.events.lock().unwrap().clone();
         assert_eq!(super::pending_async_jobs(&events), 0);
+    }
+
+    #[test]
+    fn a_wait_only_agent_status_turn_is_detected_until_the_completion_arrives() {
+        let worker_session = sid(0x8b);
+        let port = FakePort::new(worker_session);
+        port.seed_delegation();
+        port.seed_async_start("job-wait");
+        port.seed_wait_turn("job-wait", "inflight");
+        let events = port.events.lock().unwrap().clone();
+        assert_eq!(super::pending_async_jobs(&events), 1);
+        assert!(
+            super::last_turn_waits_for_async(&events),
+            "a status-only turn on a live agent job is waiting, not work"
+        );
+        port.seed_async_result("job-wait");
+        let events = port.events.lock().unwrap().clone();
+        assert!(
+            !super::last_turn_waits_for_async(&events),
+            "once the completion is admitted there is nothing left to wait for"
+        );
+
+        let foreign = FakePort::new(sid(0x8d));
+        foreign.seed_delegation();
+        foreign.seed_wait_turn("foreign-job", "inflight");
+        let events = foreign.events.lock().unwrap().clone();
+        assert!(
+            !super::last_turn_waits_for_async(&events),
+            "a job this worker did not start has no completion to wake it"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wait_only_status_turn_parks_without_a_completion_pair() {
+        let worker_session = sid(0x8c);
+        let port = FakePort::new(worker_session);
+        port.seed_delegation();
+        port.seed_async_start("job-park-wait");
+        port.seed_wait_turn("job-park-wait", "inflight");
+        let inbox = CapturingInbox::shared();
+        let port_for = {
+            let port = port.clone();
+            Arc::new(move |_: &()| Arc::new(port.clone()) as Arc<dyn super::StreamPort>)
+                as Arc<dyn Fn(&()) -> Arc<dyn super::StreamPort> + Send + Sync>
+        };
+        let driver = super::WorkerLoopDriver::new(
+            Arc::new(TurnDoneDriver),
+            inbox.clone(),
+            gate_config(),
+            port_for,
+        );
+
+        let outcomes: Vec<LoopOutcome> = driver.drive(()).collect().await;
+        assert_eq!(outcomes, vec![LoopOutcome::AwaitingAsync], "{outcomes:?}");
+        assert!(
+            inbox.admits.lock().unwrap().is_empty(),
+            "a parked worker writes no parent completion report"
+        );
+        assert!(
+            port.events
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|event| event.kind != EventKind::ThreadCompleted),
+            "a parked worker writes no thread/completed"
+        );
     }
 
     #[tokio::test]

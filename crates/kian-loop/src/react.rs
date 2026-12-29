@@ -48,7 +48,7 @@
 //! `completed` with a failed gate. The gate makes no provider call and
 //! never mutates context. Default-off (built-in behavior unchanged).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use futures::stream::{BoxStream, StreamExt};
@@ -84,6 +84,17 @@ pub const CLASS_EMPTY_RESPONSE: &str = "empty_response";
 
 /// Iteration budget default: stops honest loops that never converge.
 pub const DEFAULT_MAX_ITERATIONS: usize = 32;
+
+/// Lifetime loops with at least this budget reserve a wrap-up window.
+const WRAP_UP_MIN_MAX_ITERATIONS: usize = 3;
+const WRAP_UP_RESERVE_MIN_TURNS: usize = 2;
+const WRAP_UP_RESERVE_MAX_TURNS: usize = 8;
+/// Consecutive identical tool turns before a Lifetime loop wraps up.
+const STALLED_TURN_LIMIT: usize = 3;
+/// Upper bound on final-report turns once a wrap-up notice is committed.
+const WRAP_UP_MAX_FINAL_TURNS: usize = 4;
+const BUDGET_NOTICE_PREFIX: &str = "[kian-budget-notice]";
+pub(crate) const FINAL_TURN_PREFIX: &str = "[kian-final-turn]";
 
 /// How many maintenance compactions one drain episode may run (ADR-058).
 /// The loop never compacts in a cycle: each fold is bounded, and two are
@@ -586,6 +597,24 @@ impl Inner {
         }
     }
 
+    async fn append_synthetic_input(
+        &self,
+        ctx: &DrainCtx,
+        content: String,
+    ) -> Result<(), LoopError> {
+        ctx.append(
+            EventKind::InputAdmitted,
+            json!({
+                "role": "user",
+                "content": content,
+                "synthetic": true,
+                "kian_wrap_up": true,
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
     /// The evidence gate on the loop's stop path. Evaluates the
     /// configured checks as pure predicates over the session's own event
     /// stream — never a provider call, never a context mutation — and
@@ -902,7 +931,7 @@ impl Inner {
         }
 
         let binding = self.binding_for(ctx, &mut events).await?;
-        let messages = derive_model_context(&events)?;
+        let mut messages = derive_model_context(&events)?;
 
         // (ADR-025) A resident episode with no eligible input and a context
         // that ends on an assistant message has nothing to judge: settle
@@ -929,7 +958,20 @@ impl Inner {
             .filter(|ev| matches!(ev.kind, EventKind::TurnStart))
             .count();
         let used = self.config.budget_scope.used(iteration, *drain_iterations);
-        if used >= self.config.max_iterations {
+        let final_notice_seen = synthetic_notice_seen(&events, FINAL_TURN_PREFIX);
+        let wrap_up_capable = self.config.budget_scope == BudgetScope::Lifetime
+            && self.config.max_iterations >= WRAP_UP_MIN_MAX_ITERATIONS;
+        let final_turns_used = if wrap_up_capable {
+            final_turns_after_notice(&events)
+        } else {
+            0
+        };
+        if wrap_up_capable && final_notice_seen && final_turns_used >= WRAP_UP_MAX_FINAL_TURNS {
+            return Ok(Flow::Stopped(format!(
+                "wrap-up final report did not settle after {WRAP_UP_MAX_FINAL_TURNS} final turns"
+            )));
+        }
+        if used >= self.config.max_iterations && !(wrap_up_capable && final_notice_seen) {
             let reason = match self.config.budget_scope {
                 BudgetScope::Lifetime => {
                     format!("iteration budget exhausted after {iteration} turns")
@@ -943,6 +985,44 @@ impl Inner {
         }
         if self.config.budget_scope == BudgetScope::PerEpisode {
             *drain_iterations += 1;
+        }
+        let idle_streak = if self.config.budget_scope == BudgetScope::Lifetime {
+            idle_turn_streak(&events)
+        } else {
+            0
+        };
+        let wrap_up = plan_wrap_up(
+            used,
+            self.config.max_iterations,
+            self.config.budget_scope,
+            idle_streak,
+            final_notice_seen,
+        );
+        let final_turn = matches!(wrap_up, WrapUpPlan::Final { .. });
+        match wrap_up {
+            WrapUpPlan::Final { reason, .. } => {
+                if !final_notice_seen {
+                    self.append_synthetic_input(
+                        ctx,
+                        final_turn_notice_text(reason, used, self.config.max_iterations),
+                    )
+                    .await?;
+                    events = ctx.events().await?;
+                    messages = derive_model_context(&events)?;
+                }
+            }
+            WrapUpPlan::Remind { remaining } => {
+                if !synthetic_notice_seen(&events, BUDGET_NOTICE_PREFIX) {
+                    self.append_synthetic_input(
+                        ctx,
+                        budget_notice_text(remaining, self.config.max_iterations),
+                    )
+                    .await?;
+                    events = ctx.events().await?;
+                    messages = derive_model_context(&events)?;
+                }
+            }
+            WrapUpPlan::None => {}
         }
 
         // 4. Preventive compaction (ADR-058): when the declared window says
@@ -962,7 +1042,9 @@ impl Inner {
         //     provider bound. The gate runs before the turn exists, so an
         //     over-bound body is never persisted and never sent; ADR-068
         //     stays the last defense when no fold can relieve the request.
-        let prepared = self.prepare_request(ctx, &binding, &messages).await;
+        let prepared = self
+            .prepare_request(ctx, &binding, &messages, final_turn)
+            .await;
         if let Some(limit) = self
             .config
             .max_request_bytes
@@ -1004,7 +1086,7 @@ impl Inner {
         //    soft failures) so turn events stay balanced in the stream.
         ctx.begin_turn_with(json!({"iteration": iteration})).await?;
         let turn = self
-            .provider_turn(ctx, &binding, &prepared, iteration)
+            .provider_turn(ctx, &binding, &prepared, iteration, final_turn)
             .await;
         let usage = turn.usage.as_ref();
         let flow = match turn.result {
@@ -1317,11 +1399,16 @@ impl Inner {
         ctx: &DrainCtx,
         binding: &SlotBinding,
         messages: &[Message],
+        final_turn: bool,
     ) -> PreparedRequest {
         let target = &binding.target;
         // Deterministic tool order (the request body freezes the tools
         // array order — serialization contract).
-        let mut schemas = self.tools.schemas();
+        let mut schemas = if final_turn {
+            Vec::new()
+        } else {
+            self.tools.schemas()
+        };
         schemas.sort_by(|a, b| a.name.cmp(&b.name));
         let chat = self
             .chat_messages(ctx, target.profile.as_ref(), messages)
@@ -1345,6 +1432,7 @@ impl Inner {
         binding: &SlotBinding,
         prepared: &PreparedRequest,
         iteration: usize,
+        final_turn: bool,
     ) -> TurnResult {
         let target = binding.target.clone();
 
@@ -1564,6 +1652,45 @@ impl Inner {
         }
 
         let tool_calls: Vec<ToolCall> = calls.into_values().map(CallAcc::finish).collect();
+        if final_turn && !tool_calls.is_empty() && text.trim().is_empty() {
+            let audit = recovery_audit(
+                self.policy.as_ref(),
+                kian_orchestrator::recovery::ErrorClass::EmptyResponse,
+            );
+            self.observe_recover(ctx, iteration, step_request_seq, &audit)
+                .await;
+            self.observe_response(
+                ctx,
+                iteration,
+                step_request_seq,
+                "soft_failure",
+                0,
+                text_bytes,
+                reasoning_bytes,
+                usage.as_ref(),
+                Some(&audit),
+            )
+            .await;
+            return TurnResult {
+                result: Err(TurnError::Soft {
+                    reason: "final wrap-up turn returned tool calls without a text report".into(),
+                    audit,
+                }),
+                usage,
+            };
+        }
+        let tool_calls = if final_turn {
+            if !tool_calls.is_empty() {
+                tracing::warn!(
+                    session = %ctx.session().0,
+                    dropped = tool_calls.len(),
+                    "final wrap-up turn returned tool calls; tools are disabled, using its text as the final report"
+                );
+            }
+            Vec::new()
+        } else {
+            tool_calls
+        };
         let mut content = json!({"text": text});
         if !tool_calls.is_empty() {
             content["tool_calls"] = Value::Array(
@@ -2724,6 +2851,206 @@ fn resident_empty_batch(scope: BudgetScope, taken_empty: bool, last_role: Option
     scope == BudgetScope::PerEpisode && taken_empty && last_role == Some("assistant")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WrapUpReason {
+    Budget,
+    Stall,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WrapUpPlan {
+    None,
+    Remind {
+        remaining: usize,
+    },
+    Final {
+        remaining: usize,
+        reason: WrapUpReason,
+    },
+}
+
+fn wrap_up_reserve(max_iterations: usize) -> usize {
+    (max_iterations / 8)
+        .clamp(WRAP_UP_RESERVE_MIN_TURNS, WRAP_UP_RESERVE_MAX_TURNS)
+        .min(max_iterations.saturating_sub(1))
+}
+
+fn plan_wrap_up(
+    used: usize,
+    max_iterations: usize,
+    scope: BudgetScope,
+    idle_streak: usize,
+    final_notice_seen: bool,
+) -> WrapUpPlan {
+    if scope != BudgetScope::Lifetime || max_iterations < WRAP_UP_MIN_MAX_ITERATIONS {
+        return WrapUpPlan::None;
+    }
+    let remaining = max_iterations.saturating_sub(used);
+    if final_notice_seen {
+        return WrapUpPlan::Final {
+            remaining,
+            reason: WrapUpReason::Budget,
+        };
+    }
+    if idle_streak >= STALLED_TURN_LIMIT {
+        return WrapUpPlan::Final {
+            remaining,
+            reason: WrapUpReason::Stall,
+        };
+    }
+    if remaining <= 1 {
+        return WrapUpPlan::Final {
+            remaining,
+            reason: WrapUpReason::Budget,
+        };
+    }
+    if remaining <= wrap_up_reserve(max_iterations) {
+        return WrapUpPlan::Remind { remaining };
+    }
+    WrapUpPlan::None
+}
+
+fn budget_notice_text(remaining: usize, max_iterations: usize) -> String {
+    format!(
+        "{BUDGET_NOTICE_PREFIX} Only {remaining} of {max_iterations} provider turns remain. \
+         Stop starting new exploration and do not repeat agent_status polling. Use the remaining \
+         turns to finish or checkpoint current work (commit/push changes or save findings), then \
+         be ready to write a concise final report with what is done, evidence, and what remains. \
+         The final turn has tools disabled and must be a report."
+    )
+}
+
+fn final_turn_notice_text(reason: WrapUpReason, used: usize, max_iterations: usize) -> String {
+    let cause = match reason {
+        WrapUpReason::Budget => {
+            format!("The iteration budget is at its limit ({used}/{max_iterations} turns used).")
+        }
+        WrapUpReason::Stall => format!(
+            "No progress was detected for {STALLED_TURN_LIMIT} consecutive no-progress turns: \
+             repeated tool calls returned identical results."
+        ),
+    };
+    format!(
+        "{FINAL_TURN_PREFIX} {cause} Tools are disabled for this final turn. Do not call tools. \
+         Write the final report now from the work already completed: outcomes, evidence, \
+         files/commits/PRs, and what remains unfinished. Be honest about incomplete or blocked \
+         work."
+    )
+}
+
+fn synthetic_notice_seen(events: &[Event], prefix: &str) -> bool {
+    synthetic_notice_seq(events, prefix).is_some()
+}
+
+fn synthetic_notice_seq(events: &[Event], prefix: &str) -> Option<u64> {
+    events
+        .iter()
+        .rev()
+        .find(|event| {
+            event.kind == EventKind::InputAdmitted
+                && event.bytes.get("synthetic").and_then(Value::as_bool) == Some(true)
+                && event
+                    .bytes
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| text.starts_with(prefix))
+        })
+        .map(|event| event.seq)
+}
+
+fn final_turns_after_notice(events: &[Event]) -> usize {
+    synthetic_notice_seq(events, FINAL_TURN_PREFIX).map_or(0, |notice_seq| {
+        events
+            .iter()
+            .filter(|event| {
+                event.kind == EventKind::TurnStart
+                    && event.seq > notice_seq
+                    && event.bytes.get("purpose").and_then(Value::as_str) != Some("compact")
+            })
+            .count()
+    })
+}
+
+fn turn_tool_signatures(events: &[Event]) -> Vec<Vec<String>> {
+    let mut turns = Vec::new();
+    let mut calls: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut signatures: Vec<String> = Vec::new();
+    let mut in_turn = false;
+    for event in events {
+        match event.kind {
+            EventKind::TurnStart => {
+                in_turn = true;
+                calls.clear();
+                signatures.clear();
+            }
+            EventKind::ToolCall if in_turn => {
+                let Some(content) = event.bytes.get("content") else {
+                    continue;
+                };
+                let (Some(id), Some(name)) = (
+                    content.get("id").and_then(Value::as_str),
+                    content.get("name").and_then(Value::as_str),
+                ) else {
+                    continue;
+                };
+                let arguments = content
+                    .get("arguments")
+                    .map(Value::to_string)
+                    .unwrap_or_default();
+                calls.insert(id.to_owned(), (name.to_owned(), arguments));
+            }
+            EventKind::ToolResult if in_turn => {
+                let Some(content) = event.bytes.get("content") else {
+                    continue;
+                };
+                let Some(call_id) = content.get("call_id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some((name, arguments)) = calls.get(call_id) else {
+                    continue;
+                };
+                let is_error = content
+                    .get("is_error")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let output = content
+                    .get("output")
+                    .map(Value::to_string)
+                    .unwrap_or_default();
+                signatures.push(format!("{name}|{arguments}|{is_error}|{output}"));
+            }
+            EventKind::TurnEnd if in_turn => {
+                in_turn = false;
+                if !signatures.is_empty() {
+                    turns.push(std::mem::take(&mut signatures));
+                }
+                calls.clear();
+            }
+            _ => {}
+        }
+    }
+    turns
+}
+
+fn idle_turn_streak(events: &[Event]) -> usize {
+    let turns = turn_tool_signatures(events);
+    let mut streak = 0;
+    let mut index = turns.len();
+    while index >= 2 {
+        let previous: BTreeSet<&String> = turns[index - 2].iter().collect();
+        if turns[index - 1]
+            .iter()
+            .all(|signature| previous.contains(signature))
+        {
+            streak += 1;
+            index -= 1;
+        } else {
+            break;
+        }
+    }
+    streak
+}
+
 /// Maps a provider error onto the classifier's class names (
 /// vocabulary) for the policy lookup.
 fn error_class(e: &ProviderError) -> &'static str {
@@ -3268,6 +3595,185 @@ mod tests {
         assert_eq!(BudgetScope::Lifetime.used(0, 9), 0);
         assert_eq!(BudgetScope::PerEpisode.used(9, 2), 2);
         assert_eq!(BudgetScope::PerEpisode.used(0, 0), 0);
+    }
+
+    #[test]
+    fn wrap_up_plan_reserves_a_tools_disabled_final_report_turn() {
+        use super::{WrapUpPlan, WrapUpReason, plan_wrap_up, wrap_up_reserve};
+
+        assert_eq!(wrap_up_reserve(128), 8);
+        assert_eq!(wrap_up_reserve(32), 4);
+        assert_eq!(wrap_up_reserve(3), 2);
+        assert_eq!(
+            plan_wrap_up(119, 128, BudgetScope::Lifetime, 0, false),
+            WrapUpPlan::None
+        );
+        assert_eq!(
+            plan_wrap_up(120, 128, BudgetScope::Lifetime, 0, false),
+            WrapUpPlan::Remind { remaining: 8 }
+        );
+        assert_eq!(
+            plan_wrap_up(127, 128, BudgetScope::Lifetime, 0, false),
+            WrapUpPlan::Final {
+                remaining: 1,
+                reason: WrapUpReason::Budget
+            }
+        );
+        assert_eq!(
+            plan_wrap_up(128, 128, BudgetScope::Lifetime, 0, true),
+            WrapUpPlan::Final {
+                remaining: 0,
+                reason: WrapUpReason::Budget
+            },
+            "a parked wrap-up report may be regenerated after the async result arrives"
+        );
+        assert_eq!(
+            plan_wrap_up(0, 2, BudgetScope::Lifetime, 0, false),
+            WrapUpPlan::None,
+            "tiny legacy budgets keep the hard stop"
+        );
+        assert_eq!(
+            plan_wrap_up(120, 128, BudgetScope::PerEpisode, 0, false),
+            WrapUpPlan::None,
+            "resident loops keep their per-episode park behavior"
+        );
+        assert_eq!(
+            plan_wrap_up(4, 20, BudgetScope::Lifetime, 3, false),
+            WrapUpPlan::Final {
+                remaining: 16,
+                reason: WrapUpReason::Stall
+            }
+        );
+    }
+
+    fn loop_event(seq: u64, kind: EventKind, content: serde_json::Value) -> Event {
+        let role = if matches!(kind, EventKind::ToolResult) {
+            "tool"
+        } else {
+            "assistant"
+        };
+        Event {
+            seq,
+            session: SessionId::new(),
+            epoch: kian_core::model::Epoch(1),
+            ts: seq,
+            kind,
+            bytes: json!({"role": role, "content": content}),
+            version: 0,
+        }
+    }
+
+    fn push_tool_turn(
+        events: &mut Vec<Event>,
+        seq: &mut u64,
+        call_id: &str,
+        arguments: serde_json::Value,
+        output: serde_json::Value,
+    ) {
+        *seq += 1;
+        events.push(loop_event(*seq, EventKind::TurnStart, json!({})));
+        *seq += 1;
+        events.push(loop_event(
+            *seq,
+            EventKind::ToolCall,
+            json!({"id": call_id, "name": "hook", "arguments": arguments}),
+        ));
+        *seq += 1;
+        events.push(loop_event(
+            *seq,
+            EventKind::ToolResult,
+            json!({"call_id": call_id, "output": output, "is_error": false}),
+        ));
+        *seq += 1;
+        events.push(loop_event(*seq, EventKind::TurnEnd, json!({})));
+    }
+
+    #[test]
+    fn idle_turn_streak_requires_identical_tool_results_as_well_as_calls() {
+        use super::idle_turn_streak;
+
+        let mut events = Vec::new();
+        let mut seq = 0;
+        push_tool_turn(
+            &mut events,
+            &mut seq,
+            "call-1",
+            json!({}),
+            json!({"ok": true}),
+        );
+        assert_eq!(idle_turn_streak(&events), 0);
+        push_tool_turn(
+            &mut events,
+            &mut seq,
+            "call-2",
+            json!({}),
+            json!({"ok": true}),
+        );
+        assert_eq!(idle_turn_streak(&events), 1);
+        push_tool_turn(
+            &mut events,
+            &mut seq,
+            "call-3",
+            json!({}),
+            json!({"ok": true}),
+        );
+        assert_eq!(idle_turn_streak(&events), 2);
+        push_tool_turn(
+            &mut events,
+            &mut seq,
+            "call-4",
+            json!({}),
+            json!({"ok": true}),
+        );
+        assert_eq!(idle_turn_streak(&events), 3);
+        push_tool_turn(
+            &mut events,
+            &mut seq,
+            "call-5",
+            json!({}),
+            json!({"ok": false}),
+        );
+        assert_eq!(idle_turn_streak(&events), 0, "a changed result is progress");
+    }
+
+    #[test]
+    fn final_turns_after_notice_counts_only_turn_starts_after_it() {
+        use super::final_turns_after_notice;
+
+        let mut events = vec![
+            loop_event(1, EventKind::TurnStart, json!({})),
+            loop_event(2, EventKind::TurnEnd, json!({})),
+            Event {
+                seq: 5,
+                session: SessionId::new(),
+                epoch: kian_core::model::Epoch(1),
+                ts: 5,
+                kind: EventKind::InputAdmitted,
+                bytes: json!({
+                    "role": "user",
+                    "content": "[kian-final-turn] write the report",
+                    "synthetic": true,
+                    "kian_wrap_up": true,
+                }),
+                version: 0,
+            },
+            loop_event(6, EventKind::TurnStart, json!({})),
+            loop_event(7, EventKind::TurnEnd, json!({})),
+            loop_event(8, EventKind::TurnStart, json!({})),
+            Event {
+                seq: 9,
+                session: SessionId::new(),
+                epoch: kian_core::model::Epoch(1),
+                ts: 9,
+                kind: EventKind::TurnStart,
+                bytes: json!({"iteration": 4, "purpose": "compact"}),
+                version: 0,
+            },
+            loop_event(10, EventKind::TurnEnd, json!({})),
+        ];
+        assert_eq!(final_turns_after_notice(&events), 2);
+        events.push(loop_event(11, EventKind::TurnEnd, json!({})));
+        assert_eq!(final_turns_after_notice(&events), 2);
     }
 
     #[test]
