@@ -10193,6 +10193,26 @@ schedules:
         assert!(err.contains("horizon"), "{err}");
     }
 
+    /// A leap-day shape loads on any day of the cycle: the §2.5 horizon spans a
+    /// whole leap cycle, so only a never-matching shape refuses.
+    #[test]
+    fn cron_leap_day_shape_loads_any_day_of_the_cycle() {
+        // The fixture `now` (2027-01-15) is 410 days before the next Feb 29 — past a
+        // one-year horizon, well inside the leap-cycle one.
+        let schedules = cron_section_from(
+            "schedules:\n  - id: leap\n    expr: \"0 0 29 2 *\"\n    tz: UTC\n    \
+             target: { channel: cron-jobs, topic: audit }\n    prompt: audit\n",
+        )
+        .unwrap();
+        assert_eq!(schedules.len(), 1);
+        assert_eq!(schedules[0].id, "leap");
+        let next = schedules[0].next_fire_after(cron_now()).unwrap();
+        assert_eq!(
+            next,
+            chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2028, 2, 29, 0, 0, 0).unwrap()
+        );
+    }
+
     /// An unknown `@`-alias refuses load (§2.2).
     #[test]
     fn cron_unknown_alias_refuses() {
