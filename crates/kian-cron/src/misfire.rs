@@ -444,6 +444,82 @@ mod tests {
     }
 
     #[test]
+    fn leap_day_schedule_fires_on_its_own_day() {
+        // `0 0 29 2 *` is due on 2028-02-29T00:00Z and the slot after it is 2032-02-29, four
+        // years out. The cursor must reach that far: a horizon shorter than a leap cycle fails
+        // the whole plan here, so the schedule never fires on its day.
+        let expr = expr("0 0 29 2 *");
+        let tz = UTC_TZ();
+        let plan = plan_fire(DueInput {
+            expr: &expr,
+            tz: &tz,
+            now: utc(2028, 2, 29, 0, 0) + TimeDelta::seconds(30),
+            next_fire_at: utc(2028, 2, 29, 0, 0),
+            last_fire_at: Some(utc(2024, 2, 29, 0, 0)),
+            catch_up: CatchUp::Latest,
+            coalesce: TimeDelta::seconds(60),
+        })
+        .expect("plan");
+        assert_eq!(plan.kind, DueKind::OnTime);
+        assert_eq!(plan.fire, Some(utc(2028, 2, 29, 0, 0)));
+        assert_eq!(plan.next_fire_at, utc(2032, 2, 29, 0, 0));
+        assert!(plan.skipped.is_empty());
+        assert_eq!(plan.missed, 0);
+    }
+
+    #[test]
+    fn leap_day_misfire_fires_the_latest_slot_across_the_gap() {
+        // One day late the slot is a misfire. Stepping past the missed slot, and then past
+        // the firing, both have to span the four-year gap.
+        let expr = expr("0 0 29 2 *");
+        let tz = UTC_TZ();
+        let plan = plan_fire(DueInput {
+            expr: &expr,
+            tz: &tz,
+            now: utc(2028, 3, 1, 0, 0),
+            next_fire_at: utc(2028, 2, 29, 0, 0),
+            last_fire_at: None,
+            catch_up: CatchUp::Latest,
+            coalesce: TimeDelta::seconds(60),
+        })
+        .expect("plan");
+        assert_eq!(plan.kind, DueKind::CatchUpLatest);
+        assert_eq!(plan.fire, Some(utc(2028, 2, 29, 0, 0)));
+        assert!(plan.skipped.is_empty());
+        assert_eq!(plan.missed, 0);
+        assert_eq!(plan.next_fire_at, utc(2032, 2, 29, 0, 0));
+    }
+
+    #[test]
+    fn leap_day_misfire_with_catch_up_skip_jumps_the_cursor_across_the_gap() {
+        // `catch_up: skip` takes the no-firing arm: the cursor jumps past `now` to the next
+        // Feb 29 instead of failing the plan.
+        let expr = expr("0 0 29 2 *");
+        let tz = UTC_TZ();
+        let plan = plan_fire(DueInput {
+            expr: &expr,
+            tz: &tz,
+            now: utc(2028, 3, 1, 0, 0),
+            next_fire_at: utc(2028, 2, 29, 0, 0),
+            last_fire_at: None,
+            catch_up: CatchUp::Skip,
+            coalesce: TimeDelta::seconds(60),
+        })
+        .expect("plan");
+        assert_eq!(plan.kind, DueKind::PolicySkip);
+        assert_eq!(plan.fire, None);
+        assert_eq!(
+            plan.skipped,
+            vec![SkippedSlot {
+                fire_time: utc(2028, 2, 29, 0, 0),
+                reason: SkipReason::PolicySkip,
+            }]
+        );
+        assert_eq!(plan.missed, 1);
+        assert_eq!(plan.next_fire_at, utc(2032, 2, 29, 0, 0));
+    }
+
+    #[test]
     fn missed_count_is_exact_even_when_the_skip_list_is_truncated() {
         let expr = expr("* * * * *");
         let tz = UTC_TZ();

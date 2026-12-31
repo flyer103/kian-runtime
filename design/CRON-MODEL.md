@@ -136,10 +136,12 @@ twice (overlap); take the earliest UTC instant strictly after the cursor.
 returns the earliest UTC instant strictly after `after` matching the expression in `tz`, subject
 to §2.4. Required properties, each a test (§13): **monotonicity** (`next_fire(a2) >= next_fire(a1)`
 for `a2 >= a1`); **boundary idempotence** (`next_fire(x - 1ns) == x` when `x` matches);
-**termination** (bounded forward scan of at most 366 days, then a `no_fire_within_horizon` config
-error — reachable only for valid-but-never-matching shapes like `0 0 30 2 *`). The scheduler
-calls it at most once per tick per due schedule and never re-derives a fire time from the wall
-clock during a firing (§4.3).
+**termination** (bounded forward scan of at most 2922 days, then a `no_fire_within_horizon` config
+error — reachable only for valid-but-never-matching shapes like `0 0 30 2 *`). The bound spans one
+leap cycle: consecutive Feb 29s are at most eight years apart (across a non-leap century year), so
+a valid `0 0 29 2 *` finds its next fire from any day of the gap and the cursor always reaches
+across it. The scheduler calls it at most once per tick per due schedule and never re-derives a
+fire time from the wall clock during a firing (§4.3).
 
 ## 3. Declaration
 
@@ -756,9 +758,11 @@ document does not trigger that path.
 | Unit (next-fire) | spring gap, `30 2 * * *`, `America/New_York` | gap day skipped; next fire the following day |
 | Unit (next-fire) | fall-back overlap, `30 1 * * *`, `America/New_York` | fires once at the pre-transition instant; second 01:30 suppressed |
 | Unit (next-fire) | `0 0 30 2 *` | `no_fire_within_horizon`; bounded scan terminates |
+| Unit (next-fire) | `0 0 29 2 *` from the day after a Feb 29, and from 2096-02-29 | the next fire is the following Feb 29, four years out (eight across the non-leap century): the horizon spans a leap cycle |
 | Unit (tz) | typo'd `tz`, zone absent from the database | hard config error; no UTC fallback |
 | Unit (misfire) | clock jumps 3h, `catch_up: latest`, 15m window | exactly one firing (latest slot), the skipped list reports the missed slots, `outside_coalesce` |
 | Unit (misfire) | same with `catch_up: skip` | zero firings, one `skipped_misfire`/`policy_skip`, cursor past the gap |
+| Unit (misfire) | `0 0 29 2 *` due on its day, then one day late, `catch_up: latest` / `skip` | fires on time with the cursor moved to the next Feb 29; the late plan still resolves (latest slot / `policy_skip`) instead of failing on the horizon |
 | Integration (catch-up) | kill the server across two fire times, restart | resume pass fires at most once per schedule; lateness recorded |
 | Integration (restart idempotency) | SIGKILL between admit and cursor advance | one turn, not two; duplicate insert detected; cursor repaired |
 | Integration (single-writer) | two `kian serve` on one store | each slot dispatches once — the claim arbitrates; `run-now` still admits its own slot |

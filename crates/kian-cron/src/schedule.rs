@@ -24,16 +24,18 @@ use std::str::FromStr;
 use crate::error::CronError;
 use crate::expr::CronExpr;
 
-/// Bounded forward-scan horizon in days (CRON-MODEL §2.5).
+/// Bounded forward-scan horizon in days (CRON-MODEL §2.5), sized to one leap cycle.
 ///
-/// Exhausting it is a [`CronError::NoFireWithinHorizon`] config error, reachable only for
-/// valid-but-never-matching shapes such as `0 0 30 2 *`.
+/// The rarest valid-and-ever-matching shape is `0 0 29 2 *`: consecutive Feb 29s are four years
+/// apart, or eight across a non-leap century year (2100 is not a leap year, so 2096-02-29 →
+/// 2104-02-29 is 2921 days). A scan of 2922 days therefore reaches the next match of every valid
+/// shape from any starting day, which is what lets the scheduler's cursor step off a Feb 29 and
+/// what makes exhausting the horizon a [`CronError::NoFireWithinHorizon`] config error reachable
+/// only for valid-but-never-matching shapes such as `0 0 30 2 *`.
 ///
-/// Note: 366 days cannot reach a `29 2 *` leap-day schedule declared more than a year before
-/// the next leap year; call [`CronExpr::next_fire_after_with_horizon`] with a longer horizon
-/// (e.g. `2922`, eight years) if that shape must be supported. This is the only place where the
-/// spec's 366-day bound shows through.
-pub const MAX_SCAN_DAYS: i64 = 366;
+/// The cost stays bounded: the scan stops two local days past the first match, so only a
+/// never-matching shape walks the whole horizon.
+pub const MAX_SCAN_DAYS: i64 = 2922;
 
 /// Resolve an IANA timezone name (`Europe/Berlin`, `America/Los_Angeles`, `UTC`).
 ///
@@ -279,18 +281,28 @@ mod tests {
                 .expect("next fire"),
             utc(2028, 2, 29, 0, 0)
         );
-        // From just after a leap day the next one is four years out: the default 366-day scan
-        // refuses rather than looping forever.
-        assert!(matches!(
-            expr.next_fire_after(&zone, utc(2028, 3, 1, 0, 0)),
-            Err(CronError::NoFireWithinHorizon { .. })
-        ));
-        // ... and a deliberate eight-year horizon finds it.
+        // From just after a leap day the next one is four years out: the default horizon spans
+        // a whole leap cycle, so the schedule's own cursor reaches it.
         assert_eq!(
-            expr.next_fire_after_with_horizon(&zone, utc(2028, 3, 1, 0, 0), 2922)
+            expr.next_fire_after(&zone, utc(2028, 3, 1, 0, 0))
                 .expect("next fire"),
             utc(2032, 2, 29, 0, 0)
         );
+        // Across a non-leap century the gap is eight years (2100 is not a leap year) and still
+        // inside the horizon, which is what makes exhausting the horizon mean "never matches".
+        assert_eq!(
+            expr.next_fire_after(&zone, utc(2096, 2, 29, 0, 0))
+                .expect("next fire"),
+            utc(2104, 2, 29, 0, 0)
+        );
+        // A shorter explicit horizon still refuses rather than looping forever.
+        assert!(matches!(
+            expr.next_fire_after_with_horizon(&zone, utc(2028, 3, 1, 0, 0), 366),
+            Err(CronError::NoFireWithinHorizon {
+                horizon_days: 366,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -298,7 +310,10 @@ mod tests {
         // February 30 never exists.
         assert!(matches!(
             expr("0 0 30 2 *").next_fire_after(&tz("UTC"), utc(2026, 1, 1, 0, 0)),
-            Err(CronError::NoFireWithinHorizon { .. })
+            Err(CronError::NoFireWithinHorizon {
+                horizon_days: MAX_SCAN_DAYS,
+                ..
+            })
         ));
     }
 
