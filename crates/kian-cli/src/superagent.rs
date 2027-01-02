@@ -37,7 +37,7 @@ use std::time::Duration;
 
 use futures::future::BoxFuture;
 use futures::stream::{BoxStream, StreamExt};
-use kian_core::events::{Event, EventKind};
+use kian_core::events::{EndReason, Event, EventKind};
 use kian_core::model::SessionId;
 use kian_core::seams::{
     ChannelAdapter, LoopDriver, LoopOutcome, ToolCall, ToolError, ToolProvider, ToolResult,
@@ -1990,6 +1990,7 @@ pub fn spawn_watchdog_bridge(
         let mut health = watchdog.health();
         // endpoint → (offline since ts_ms, detail) — the live sweep set.
         let mut offline: BTreeMap<String, (u64, Option<String>)> = BTreeMap::new();
+        let mut terminal: BTreeSet<SessionId> = BTreeSet::new();
         let mut ticker = tokio::time::interval(Duration::from_millis(250));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -2022,6 +2023,7 @@ pub fn spawn_watchdog_bridge(
                             &exec_store,
                             &event_store,
                             inbox.as_ref(),
+                            &mut terminal,
                             &endpoint,
                             ts_ms,
                             detail.as_deref(),
@@ -2034,12 +2036,42 @@ pub fn spawn_watchdog_bridge(
     })
 }
 
+/// Whether the session stream is terminal: its tail event is a terminal
+/// session/ended (completed, cancelled, or rotated). Terminal streams are
+/// frozen and refuse input admission; non-terminal end reasons release the
+/// session back to idle and stay admissible.
+async fn session_is_terminal(event_store: &EventStore, session: SessionId) -> Result<bool, String> {
+    let head = event_store
+        .head(session)
+        .await
+        .map_err(|e| format!("terminal-state head read: {e}"))?;
+    if head.next_seq <= 1 {
+        return Ok(false);
+    }
+    let tail = head.next_seq - 1;
+    let events = event_store
+        .scan(session, tail..tail + 1)
+        .await
+        .map_err(|e| format!("terminal-state tail read: {e}"))?;
+    Ok(matches!(
+        events.last().map(|event| &event.kind),
+        Some(EventKind::SessionEnded { reason })
+            if matches!(
+                reason,
+                EndReason::Completed | EndReason::Cancelled | EndReason::Rotated
+            )
+    ))
+}
+
 /// One idempotent sweep of a currently-offline endpoint: sessions
 /// holding queued commands on it get one durable health input row.
+/// Terminal sessions are skipped (and remembered in the terminal set)
+/// because their frozen streams can never admit the health input.
 async fn sweep_offline_endpoint(
     exec_store: &ExecStore,
     event_store: &EventStore,
     inbox: &dyn InboxWriter,
+    terminal: &mut BTreeSet<SessionId>,
     endpoint_id: &str,
     offline_since_ms: u64,
     detail: Option<&str>,
@@ -2066,6 +2098,28 @@ async fn sweep_offline_endpoint(
         }
     };
     for session in sessions {
+        if terminal.contains(&session) {
+            continue;
+        }
+        match session_is_terminal(event_store, session).await {
+            Ok(true) => {
+                terminal.insert(session);
+                tracing::info!(
+                    session = %session.0,
+                    endpoint = %endpoint_id,
+                    "watchdog bridge: skipping terminal session"
+                );
+                continue;
+            }
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    session = %session.0,
+                    "watchdog bridge: terminal-state check failed"
+                );
+            }
+        }
         let payload =
             endpoint_health_payload(endpoint_id, "offline", detail, refs.len(), offline_since_ms);
         let key = format!("endpoint-health:{endpoint_id}:offline:{offline_since_ms}");
@@ -3208,6 +3262,193 @@ mod tests {
         assert_eq!(payload["kian"]["status"], "offline");
         assert_eq!(payload["kian"]["queued_commands"], 2);
         assert!(payload["text"].as_str().unwrap().contains("ep1"));
+    }
+
+    #[tokio::test]
+    async fn watchdog_sweep_skips_terminal_sessions_and_admits_live_ones() {
+        use kian_core::events::SCHEMA_VERSION;
+        use kian_core::model::Epoch;
+        use kian_core::seams::ExecCommand;
+        use kian_store::AppendGuard;
+        use std::sync::Mutex as StdMutex;
+        use uuid::Uuid;
+
+        struct RecordingInbox {
+            admits: StdMutex<Vec<SessionId>>,
+        }
+        impl InboxWriter for RecordingInbox {
+            fn admit(
+                &self,
+                session: SessionId,
+                _payload: serde_json::Value,
+                _key: Option<String>,
+            ) -> BoxFuture<'static, Result<AdmitReceipt, InboxWriteError>> {
+                self.admits.lock().unwrap().push(session);
+                Box::pin(async {
+                    Ok(AdmitReceipt {
+                        deduplicated: false,
+                    })
+                })
+            }
+            fn wake(&self, _session: SessionId) -> WakeOutcome {
+                WakeOutcome::Folded
+            }
+        }
+
+        async fn append(
+            store: &EventStore,
+            session: SessionId,
+            seq: u64,
+            epoch: Epoch,
+            kind: EventKind,
+            bytes: serde_json::Value,
+        ) {
+            store
+                .append(
+                    session,
+                    Event {
+                        seq,
+                        session,
+                        epoch,
+                        ts: seq,
+                        kind,
+                        bytes,
+                        version: SCHEMA_VERSION,
+                    },
+                    AppendGuard {
+                        epoch,
+                        expected_seq: seq,
+                    },
+                )
+                .await
+                .expect("seed append");
+        }
+
+        let dir = std::env::temp_dir().join(format!("kian-watchdog-sweep-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let event_store = EventStore::open(&dir.join("events.sqlite"))
+            .await
+            .expect("open event store");
+        let exec_store = ExecStore::open(&dir.join("exec.sqlite"))
+            .await
+            .expect("open exec store");
+        let epoch = Epoch(1);
+
+        let live = SessionId::new();
+        append(
+            &event_store,
+            live,
+            1,
+            epoch,
+            EventKind::SessionCreated,
+            serde_json::json!({}),
+        )
+        .await;
+        append(
+            &event_store,
+            live,
+            2,
+            epoch,
+            EventKind::DrainClaimed,
+            serde_json::json!({}),
+        )
+        .await;
+        append(
+            &event_store,
+            live,
+            3,
+            epoch,
+            EventKind::ToolCall,
+            serde_json::json!({"content": {"id": "call-live"}}),
+        )
+        .await;
+
+        let ended = SessionId::new();
+        append(
+            &event_store,
+            ended,
+            1,
+            epoch,
+            EventKind::SessionCreated,
+            serde_json::json!({}),
+        )
+        .await;
+        append(
+            &event_store,
+            ended,
+            2,
+            epoch,
+            EventKind::DrainClaimed,
+            serde_json::json!({}),
+        )
+        .await;
+        append(
+            &event_store,
+            ended,
+            3,
+            epoch,
+            EventKind::ToolCall,
+            serde_json::json!({"content": {"id": "call-ended"}}),
+        )
+        .await;
+        append(
+            &event_store,
+            ended,
+            4,
+            epoch,
+            EventKind::SessionEnded {
+                reason: EndReason::Completed,
+            },
+            serde_json::json!({}),
+        )
+        .await;
+
+        let command = ExecCommand {
+            argv: vec!["true".into()],
+            env: BTreeMap::new(),
+            cwd: None,
+            timeout_ms: None,
+        };
+        for call in ["call-live", "call-ended"] {
+            exec_store
+                .enqueue(Uuid::new_v4(), "ep-offline", command.clone(), Some(call))
+                .await
+                .expect("enqueue");
+        }
+
+        let inbox = Arc::new(RecordingInbox {
+            admits: StdMutex::new(Vec::new()),
+        });
+        let mut terminal = BTreeSet::new();
+        sweep_offline_endpoint(
+            &exec_store,
+            &event_store,
+            inbox.as_ref(),
+            &mut terminal,
+            "ep-offline",
+            42,
+            None,
+        )
+        .await;
+        assert_eq!(inbox.admits.lock().unwrap().as_slice(), &[live]);
+        assert!(terminal.contains(&ended));
+
+        sweep_offline_endpoint(
+            &exec_store,
+            &event_store,
+            inbox.as_ref(),
+            &mut terminal,
+            "ep-offline",
+            42,
+            None,
+        )
+        .await;
+        assert_eq!(
+            inbox.admits.lock().unwrap().len(),
+            2,
+            "the cached terminal session stays skipped on the next sweep"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
