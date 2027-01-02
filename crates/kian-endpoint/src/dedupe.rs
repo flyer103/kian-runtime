@@ -21,7 +21,7 @@
 //! it can only answer a command this endpoint already ran, never choose
 //! the next command).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -320,16 +320,22 @@ impl ResultCache {
         }
     }
 
+    /// The live records in eviction order (oldest first), one per id, so a
+    /// reload rebuilds `order` as it was rather than in hash order.
     fn snapshot(&self) -> Vec<Record> {
         let state = self.state.lock().unwrap();
+        let mut seen = HashSet::new();
         state
-            .entries
+            .order
             .iter()
-            .map(|(id, entry)| Record {
-                v: 1,
-                id: *id,
-                at: entry.at_ms,
-                frame: entry.frame.clone(),
+            .filter_map(|id| {
+                let entry = state.entries.get(id)?;
+                seen.insert(*id).then(|| Record {
+                    v: 1,
+                    id: *id,
+                    at: entry.at_ms,
+                    frame: entry.frame.clone(),
+                })
             })
             .collect()
     }
@@ -417,6 +423,18 @@ mod tests {
 
     fn cache(path: &Path, options: CacheOptions) -> Arc<ResultCache> {
         ResultCache::load(path, options)
+    }
+
+    fn fresh_ids(n: usize) -> Vec<CommandId> {
+        (0..n).map(|_| Uuid::new_v4()).collect()
+    }
+
+    async fn settle(cache: &Arc<ResultCache>, id: CommandId) {
+        let Claim::Owner(mut guard) = cache.claim(id) else {
+            panic!("a fresh id must own its execution");
+        };
+        cache.record(id, frame(id, "done")).await;
+        guard.disarm();
     }
 
     #[tokio::test]
@@ -581,5 +599,63 @@ mod tests {
             "the oldest record is evicted once the entry bound is reached"
         );
         assert!(matches!(cache.claim(second), Claim::Cached(_)));
+    }
+
+    #[tokio::test]
+    async fn snapshot_walks_the_eviction_order() {
+        let path = temp_path("results.jsonl");
+        let cache = cache(&path, CacheOptions::default());
+        let ids = fresh_ids(16);
+        for id in &ids {
+            settle(&cache, *id).await;
+        }
+        // What `claim` does to an expired record: the entry goes, its slot in
+        // `order` stays. ids[1] stays expired; ids[2] is recorded again and so
+        // is listed twice in `order`.
+        cache.state.lock().unwrap().entries.remove(&ids[1]);
+        cache.state.lock().unwrap().entries.remove(&ids[2]);
+        settle(&cache, ids[2]).await;
+        let mut expected = ids.clone();
+        expected.remove(1);
+        let snapshot: Vec<CommandId> = cache.snapshot().iter().map(|record| record.id).collect();
+        assert_eq!(snapshot, expected, "one record per live id, oldest first");
+    }
+
+    #[tokio::test]
+    async fn eviction_order_survives_reloads() {
+        let path = temp_path("results.jsonl");
+        let options = CacheOptions {
+            max_entries: 8,
+            ..CacheOptions::default()
+        };
+        let ids = fresh_ids(9);
+        {
+            let cache = cache(&path, options);
+            for id in &ids {
+                settle(&cache, *id).await;
+            }
+        }
+        drop(cache(&path, options)); // the first reload rewrites the file
+        let reloaded = cache(&path, options); // the second reads that rewrite
+        let newcomers = fresh_ids(ids.len() - 1);
+        for (i, (newcomer, evicted)) in newcomers.iter().zip(&ids[1..]).enumerate() {
+            settle(&reloaded, *newcomer).await;
+            assert!(
+                matches!(reloaded.claim(*evicted), Claim::Owner(_)),
+                "after two reloads the oldest survivor is still evicted first"
+            );
+            assert!(
+                ids[i + 2..]
+                    .iter()
+                    .all(|id| matches!(reloaded.claim(*id), Claim::Cached(_))),
+                "a younger survivor is kept"
+            );
+        }
+        assert!(
+            newcomers
+                .iter()
+                .all(|id| matches!(reloaded.claim(*id), Claim::Cached(_))),
+            "every record made after the reloads is kept"
+        );
     }
 }
