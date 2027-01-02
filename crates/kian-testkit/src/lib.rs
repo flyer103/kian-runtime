@@ -292,6 +292,8 @@ providers:
 tools:
   root: "{}"
   exec_timeout_ms: {}
+instructions:
+  user_dir: ""
 recovery:
   budget:
     tokens: 16

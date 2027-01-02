@@ -62,6 +62,8 @@ drain:
   heartbeat_interval_ms: 400
 tools:
   root: "{}"
+instructions:
+  user_dir: ""
 recovery:
   budget:
     tokens: 16

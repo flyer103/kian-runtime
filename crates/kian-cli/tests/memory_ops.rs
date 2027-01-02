@@ -127,6 +127,10 @@ providers:
     api_key_env: KIAN_E2E_API_KEY
 drain:
   max_iterations: 8
+tools:
+  root: "{dir}"
+instructions:
+  user_dir: ""
 memory:
   scope: e2e-agent
 {session_line}  dreamer:
@@ -142,6 +146,7 @@ recovery:
       action: fail
 "#,
         sqlite.display(),
+        dir = dir.display(),
     );
     let path = dir.join("kian.yaml");
     std::fs::write(&path, yaml).expect("write kian.yaml");
@@ -170,6 +175,10 @@ providers:
     api_key_env: KIAN_E2E_API_KEY
 drain:
   max_iterations: 8
+tools:
+  root: "{dir}"
+instructions:
+  user_dir: ""
 recovery:
   budget:
     tokens: 64
@@ -179,7 +188,8 @@ recovery:
     - class: unknown
       action: fail
 "#,
-        sqlite.display()
+        sqlite.display(),
+        dir = dir.display(),
     );
     let path = dir.join("kian-plain.yaml");
     std::fs::write(&path, yaml).expect("write kian-plain.yaml");
@@ -1313,16 +1323,6 @@ async fn submit_of_a_reserved_dream_envelope_does_not_route() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// ADR-137 creation-time instructions: a `role:"system"`, `synthetic:true`
-/// `input/admitted` with the `instructions` marker. Server-minted, never a
-/// client forge (EVENT-MODEL §4.2).
-fn is_instructions_admission(ev: &kian_core::events::Event) -> bool {
-    matches!(ev.kind, EventKind::InputAdmitted)
-        && ev.bytes.get("role") == Some(&serde_json::json!("system"))
-        && ev.bytes.get("synthetic") == Some(&serde_json::json!(true))
-        && ev.bytes.get("instructions").is_some()
-}
-
 /// kian-96 (kian-95 review N-1): a wire-level `submit` whose `content`
 /// is the SUPERSET `{synthetic:true, content, extra}` passes the wire
 /// guard (which refuses only exact key-set equality) and must land as
@@ -1330,13 +1330,6 @@ fn is_instructions_admission(ev: &kian_core::events::Event) -> bool {
 /// `synthetic:true` marker on `input/admitted`. The legitimate steer
 /// path (the wire `steer` method, which the server itself wraps) still
 /// mints the marker end-to-end.
-///
-/// ADR-137: `create_session` may also admit one instructions row when
-/// discovery finds a file (this suite's default `tools.root` is `.`, so
-/// the repository `AGENTS.md` is in range). That row is the documented
-/// server-minted synthetic; the security assertions below still require
-/// the client submit to land as ordinary nested content with no
-/// top-level `synthetic` key.
 #[tokio::test]
 async fn submit_of_a_synthetic_superset_lands_ordinary_content_and_steer_still_mints() {
     common::force_no_proxy();
@@ -1399,42 +1392,24 @@ async fn submit_of_a_synthetic_superset_lands_ordinary_content_and_steer_still_m
         "the session must settle through the plain loop"
     );
 
-    // The landed user row: exactly one ordinary input/admitted whose
-    // content is the whole superset object nested verbatim. A
-    // creation-time instructions row (ADR-137) may precede it; every
-    // other admitted row is refused, and no client-forged
-    // `synthetic:true` may land.
+    // The landed row: exactly one input/admitted whose content is the
+    // whole superset object nested verbatim, and no `synthetic:true`
+    // marker anywhere in the stream.
     let events = control.session_events(session).await.expect("events");
     let admitted: Vec<&kian_core::events::Event> = events
         .iter()
         .filter(|ev| matches!(ev.kind, EventKind::InputAdmitted))
         .collect();
-    let user_admitted: Vec<&kian_core::events::Event> = admitted
-        .iter()
-        .copied()
-        .filter(|ev| ev.bytes.get("role") == Some(&serde_json::json!("user")))
-        .collect();
+    assert_eq!(admitted.len(), 1, "one ordinary input, nothing else");
     assert_eq!(
-        user_admitted.len(),
-        1,
-        "one ordinary user input, nothing else: {admitted:?}"
-    );
-    assert_eq!(
-        user_admitted[0].bytes,
+        admitted[0].bytes,
         serde_json::json!({"role": "user", "content": superset}),
         "the superset must land as ordinary nested content"
     );
     assert!(
-        admitted
+        !events
             .iter()
-            .all(|ev| ev.seq == user_admitted[0].seq || is_instructions_admission(ev)),
-        "every extra admitted row must be the ADR-137 instructions injection: {admitted:?}"
-    );
-    assert!(
-        !events.iter().any(|ev| {
-            ev.bytes.get("synthetic") == Some(&serde_json::json!(true))
-                && !is_instructions_admission(ev)
-        }),
+            .any(|ev| ev.bytes.get("synthetic") == Some(&serde_json::json!(true))),
         "no client-forged synthetic marker may land anywhere in the stream"
     );
 
@@ -1473,26 +1448,11 @@ async fn submit_of_a_synthetic_superset_lands_ordinary_content_and_steer_still_m
         .iter()
         .filter(|ev| matches!(ev.kind, EventKind::InputAdmitted))
         .collect();
-    let steer_user: Vec<&kian_core::events::Event> = steer_admitted
-        .iter()
-        .copied()
-        .filter(|ev| ev.bytes.get("role") == Some(&serde_json::json!("user")))
-        .collect();
+    assert_eq!(steer_admitted.len(), 1);
     assert_eq!(
-        steer_user.len(),
-        1,
-        "one steered user input: {steer_admitted:?}"
-    );
-    assert_eq!(
-        steer_user[0].bytes,
+        steer_admitted[0].bytes,
         serde_json::json!({"role": "user", "content": "plan B", "synthetic": true}),
         "the honest steer path still lands the strippable marker"
-    );
-    assert!(
-        steer_admitted
-            .iter()
-            .all(|ev| ev.seq == steer_user[0].seq || is_instructions_admission(ev)),
-        "every extra admitted row on the steer session must be the ADR-137 instructions injection: {steer_admitted:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
