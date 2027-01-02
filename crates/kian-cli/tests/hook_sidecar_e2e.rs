@@ -241,6 +241,8 @@ drain:
 tools:
   root: "{root}"
   exec_timeout_ms: 30000
+instructions:
+  user_dir: ""
 recovery:
   budget:
     tokens: 16

@@ -82,6 +82,10 @@ drain:
   max_iterations: 8
   lease_ttl_ms: 1500
   heartbeat_interval_ms: 500
+tools:
+  root: "{}"
+instructions:
+  user_dir: ""
 recovery:
   budget:
     tokens: 16
@@ -94,7 +98,8 @@ storage:
   event_store: postgres
   postgres:
     url_env: KIAN_C52_PG_URL
-"#
+"#,
+        dir.display(),
     );
     let path = dir.join(file);
     std::fs::write(&path, yaml).expect("write replica kian.yaml");

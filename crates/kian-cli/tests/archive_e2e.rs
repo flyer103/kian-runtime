@@ -54,6 +54,10 @@ providers:
     api_key_env: KIAN_E2E_UNUSED
 drain:
   max_iterations: 8
+tools:
+  root: "{}"
+instructions:
+  user_dir: ""
 recovery:
   budget:
     tokens: 16
@@ -65,6 +69,7 @@ recovery:
 {extra}
 "#,
         sqlite.display(),
+        dir.display(),
     );
     let path = dir.join("kian.yaml");
     std::fs::write(&path, yaml).expect("write kian.yaml");

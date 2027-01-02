@@ -65,6 +65,7 @@ async fn live_provider_session_completes_with_stable_prefix() {
     std::fs::create_dir_all(&dir).expect("temp dir");
     let sqlite = dir.join("live.db");
     let sqlite_path = sqlite.display().to_string();
+    let root = dir.display();
     let yaml = format!(
         r#"listen: "127.0.0.1:0"
 storage:
@@ -82,6 +83,10 @@ providers:
     api_key_env: KIAN_LIVE_KEY
 drain:
   max_iterations: 8
+tools:
+  root: "{root}"
+instructions:
+  user_dir: ""
 recovery:
   budget:
     tokens: 16

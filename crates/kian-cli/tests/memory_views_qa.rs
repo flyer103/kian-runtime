@@ -683,6 +683,10 @@ providers:
     api_key_env: KIAN_E2E_API_KEY
 drain:
   max_iterations: 8
+tools:
+  root: "{}"
+instructions:
+  user_dir: ""
 memory:
   scope: e2e-agent
   dreamer:
@@ -698,6 +702,7 @@ recovery:
       action: fail
 "#,
         sqlite.display(),
+        dir.display(),
     );
     let path = dir.join("kian.yaml");
     std::fs::write(&path, yaml).unwrap();

@@ -127,6 +127,10 @@ providers:
     api_key_env: KIAN_E2E_API_KEY
 drain:
   max_iterations: 8
+tools:
+  root: "{dir}"
+instructions:
+  user_dir: ""
 memory:
   scope: e2e-agent
 {session_line}  dreamer:
@@ -142,6 +146,7 @@ recovery:
       action: fail
 "#,
         sqlite.display(),
+        dir = dir.display(),
     );
     let path = dir.join("kian.yaml");
     std::fs::write(&path, yaml).expect("write kian.yaml");
@@ -170,6 +175,10 @@ providers:
     api_key_env: KIAN_E2E_API_KEY
 drain:
   max_iterations: 8
+tools:
+  root: "{dir}"
+instructions:
+  user_dir: ""
 recovery:
   budget:
     tokens: 64
@@ -179,7 +188,8 @@ recovery:
     - class: unknown
       action: fail
 "#,
-        sqlite.display()
+        sqlite.display(),
+        dir = dir.display(),
     );
     let path = dir.join("kian-plain.yaml");
     std::fs::write(&path, yaml).expect("write kian-plain.yaml");

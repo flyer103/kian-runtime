@@ -52,6 +52,8 @@ drain:
   max_iterations: 8
 tools:
   root: "{}"
+instructions:
+  user_dir: ""
 recovery:
   budget:
     tokens: 16

@@ -20,6 +20,10 @@ providers:
   openai:
     base_url: "http://127.0.0.1:9/v1"
     api_key_env: KIAN_C51_TEST_KEY
+tools:
+  root: "/tmp"
+instructions:
+  user_dir: ""
 recovery:
   budget:
     tokens: 16
